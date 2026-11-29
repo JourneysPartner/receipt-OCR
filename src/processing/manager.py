@@ -4,6 +4,7 @@
 顧客ごとの処理結果を集計し、マスターF列に詳細な状態を書き戻す。
 """
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 from src.ai.base import AiExtractor
@@ -34,6 +35,7 @@ from src.processing.duplicates import (
     same_file_duplicate_indices,
     source_of,
 )
+from src.processing.reading import FileReading, ReadResources, read_file_dual
 from src.processing.reconcile import (
     LABEL_COUNT,
     LABEL_DATE,
@@ -42,7 +44,6 @@ from src.processing.reconcile import (
     ItemDecision,
     assign_review_amounts,
     merge_second_reader,
-    needs_second_reader,
     readings_text,
     reconcile,
     second_reader_reason,
@@ -78,6 +79,7 @@ class ProcessingManager:
         ai: AiExtractor,
         corrector: RuleCorrector,
         second_ai: AiExtractor | None = None,
+        read_resources_factory: Callable[[], ReadResources] | None = None,
     ):
         self._config = config
         self._drive = drive
@@ -87,6 +89,9 @@ class ProcessingManager:
         self._corrector = corrector
         # 形 B のもう 1 人の読み手。None なら今までどおり（N1）。
         self._second_ai = second_ai
+        # 並行の道（§5.3）で、読みの係がスレッドごとに作る資源の工場。None のときは
+        # 並行の道を通らない（P1）。この歩ではまだ使わない。
+        self._read_resources_factory = read_resources_factory
         self._second_reader_called_files = 0
         self._second_reader_matched_items = 0
 
@@ -860,54 +865,60 @@ class ProcessingManager:
                 file, cb, processed_keys, today, now, known_receipts=known
             )
 
-        # ダウンロード
-        try:
-            file = self._drive.download_file(file)
-        except Exception as e:
-            self._manual_entry(file, cb, f"DL失敗: {e}", today, now)
+        # 前の回の印は、読みの前に数えても値は同じ（processed_keys は変わらない）
+        has_marks = _has_numbered_marks(file.file_id, processed_keys)
+        reading = read_file_dual(file, self._own_read_resources(), has_marks=has_marks)
+        return self._book_file_dual(
+            file,
+            reading,
+            cb,
+            processed_keys,
+            today,
+            now,
+            known=known,
+            has_marks=has_marks,
+            wait_ms=0,
+        )
+
+    def _own_read_resources(self) -> ReadResources:
+        """主スレッドの実体から、読みの口をその場で作る（§5.2）。"""
+        return ReadResources(self._drive, self._ocr, self._ai, self._second_ai)
+
+    def _book_file_dual(
+        self,
+        file: DriveFile,
+        reading: FileReading,
+        cb: CashbookClient,
+        processed_keys: set[str],
+        today: str,
+        now: str,
+        *,
+        known: list[ReceiptSource],
+        has_marks: bool,
+        wait_ms: int,
+    ) -> CustomerResult:
+        """読みの結果から、判定・重複・予約・書き・rename を行う（主スレッドだけ）。
+
+        `wait_ms` は §8 の所要ログ（第 4 歩）で使う。この歩では使わない。
+        """
+        result = CustomerResult()
+        # 書き込み・判断は、ダウンロードした実体（読みの係が返したもの）で今までどおり行う。
+        file = reading.file
+
+        # ダウンロード失敗 → 今と同じ文の要手入力
+        if reading.download_error is not None:
+            self._manual_entry(file, cb, f"DL失敗: {reading.download_error}", today, now)
             result.manual_entry = 1
             return result
 
-        # OCR（失敗か空でも止めず、文字は空として進む）
-        ocr = self._ocr.extract_text(file)
-        ocr_ok = not ocr.error and bool(ocr.raw_text.strip())
-        ocr_text = ocr.raw_text if ocr_ok else ""
-
-        # 画像から（1 回だけ。先に呼ぶ）
-        try:
-            image_items = self._ai.extract_from_file(file)
-            image_error = self._ai.last_extraction_error
-        except Exception as e:
-            logger.error(
-                f"両読み 画像からの抽出例外: {file.file_name}: {e}",
-                extra={"step": "dual_image_error", "file_id": file.file_id},
-            )
-            image_items = []
-            image_error = "api_error"
-
-        # 文字から（OCR が失敗か空なら呼ばない。1 回だけ）
-        if ocr_ok:
-            try:
-                text_items = self._ai.extract_receipt_data(ocr, file.file_name)
-                text_error = self._ai.last_extraction_error
-            except Exception as e:
-                logger.error(
-                    f"両読み 文字からの抽出例外: {file.file_name}: {e}",
-                    extra={"step": "dual_text_error", "file_id": file.file_id},
-                )
-                text_items = []
-                text_error = "api_error"
-        else:
-            text_items = []
-            text_error = "ocr_failed"
-
         # どちらも空 → 今の「抽出失敗」と同じ要確認の行を 1 行
-        if not image_items and not text_items:
-            reason_label = "※OCR/抽出要確認" if not ocr_ok else "※AI抽出要確認"
+        if not reading.image_items and not reading.text_items:
+            reason_label = "※OCR/抽出要確認" if not reading.ocr_ok else "※AI抽出要確認"
             self._manual_entry(
                 file,
                 cb,
-                f"AI抽出失敗（両読み）: 画像={image_error or 'none'}, 文字={text_error or 'none'}",
+                f"AI抽出失敗（両読み）: 画像={reading.image_error or 'none'}, "
+                f"文字={reading.text_error or 'none'}",
                 today,
                 now,
                 short_label=reason_label,
@@ -916,49 +927,33 @@ class ProcessingManager:
             return result
 
         # 画像からが空で文字からがある → 文字からの明細を全部要確認
-        d0: list[ItemDecision] | None = None
-        if not image_items:
-            items = text_items
+        d0 = reading.d0
+        items: list[ReceiptItem]
+        decisions: list[ItemDecision]
+        if not reading.image_items:
+            items = reading.text_items
             decisions = [
                 ItemDecision(False, LABEL_READ, "画像からの読みが無い", None) for _ in items
             ]
         else:
-            items = image_items
-            d0 = reconcile(image_items, text_items, ocr_text)
-            decisions = d0
+            items = reading.image_items
+            decisions = d0 if d0 is not None else []
 
         # 未処理明細（番号は使う明細の並び順）
         pending = [i for i in range(len(items)) if f"{file.file_id}:{i}" not in processed_keys]
-        has_marks = _has_numbered_marks(file.file_id, processed_keys)
 
         # もう 1 人（形 B）。§5.1 の 5 つの条件を満たすファイルだけ、1 回だけ呼ぶ。
         # D0 を作った後、行の予約と重複の記録より前に呼ぶ（§5.2）。
-        second_called = False
+        second_called = reading.second_called
         second_items: list[ReceiptItem] = []
         second_error: str | None = None
         second_decisions: list[ItemDecision] = []
         second_matched: set[int] = set()
-        if (
-            self._second_ai is not None
-            and d0 is not None
-            and ocr_ok
-            and not has_marks
-            and needs_second_reader(image_items, d0)
-        ):
-            second_called = True
-            try:
-                second_items = list(self._second_ai.extract_from_file(file) or [])
-                second_error = self._second_ai.last_extraction_error
-            except Exception as e:
-                # 例外の文には鍵などが混ざりうるので、型の名前だけを出す（N10）。
-                logger.error(
-                    f"両読み もう1人の抽出例外: {file.file_name}: {type(e).__name__}",
-                    extra={"step": "second_reader_error", "file_id": file.file_id},
-                )
-                second_items = []
-                second_error = "api_error"
+        if second_called:
+            second_items = reading.second_items
+            second_error = reading.second_error
             # もう 1 人も、必ず本物の OCR の文字で桁の検査に掛ける（N4）。
-            second_decisions = reconcile(image_items, second_items, ocr_text)
+            second_decisions = reconcile(reading.image_items, second_items, reading.ocr_text)
             decisions, second_matched = merge_second_reader(d0, second_decisions)
             self._second_reader_called_files += 1
             self._second_reader_matched_items += len(second_matched)
@@ -972,9 +967,11 @@ class ProcessingManager:
 
         corrected = [self._corrector.apply(it) for it in items]
         # 金額検証（記録用。合ったかどうかの判断には使わない）
-        validations = [validate_amount(it.amount, ocr_text) for it in items]
-        summary = readings_text(image_items, text_items, second_items if second_called else None)
-        fallback_items = text_items if image_items else []
+        validations = [validate_amount(it.amount, reading.ocr_text) for it in items]
+        summary = readings_text(
+            reading.image_items, reading.text_items, second_items if second_called else None
+        )
+        fallback_items = reading.text_items if reading.image_items else []
         details_by_index = self._details_for_items(items, fallback_items, decisions)
         same_file_duplicates = same_file_duplicate_indices(items)
 
@@ -1082,12 +1079,12 @@ class ProcessingManager:
                 and decisions[i].label not in (LABEL_REREAD, LABEL_COUNT)
             ]
             review_amounts = assign_review_amounts(
-                image_items,
-                text_items,
+                reading.image_items,
+                reading.text_items,
                 second_items if second_called else [],
                 d0,
                 second_decisions if second_called else None,
-                ocr_text,
+                reading.ocr_text,
                 eligible,
             )
 
@@ -1119,7 +1116,7 @@ class ProcessingManager:
                         row,
                         rid,
                         cb,
-                        ocr,
+                        reading.ocr,
                         now,
                         today,
                         validation=validations[idx],
@@ -1161,7 +1158,7 @@ class ProcessingManager:
                     dx_decision = second_decisions[idx] if idx < len(second_decisions) else None
                     second_reason = second_reader_reason(
                         second_items,
-                        len(image_items),
+                        len(reading.image_items),
                         dx_decision,
                         second_error,
                     )
@@ -1177,7 +1174,7 @@ class ProcessingManager:
                     row,
                     rid,
                     cb,
-                    ocr,
+                    reading.ocr,
                     now,
                     today,
                     summary,
