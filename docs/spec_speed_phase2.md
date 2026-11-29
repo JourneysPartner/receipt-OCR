@@ -1,0 +1,376 @@
+# レシート OCR 速くする 第 2 段（書き込みを数ファイル分まとめる）仕様・設計
+
+版 1.0（2026-11-29）。対象は直下 `src/`（Python の Cloud Run Job）。クレカ明細自動仕訳には触れない。
+
+前提のコード: 第 1 段（`docs/spec_speed_phase1.md`）が入った main（`e3b7c22` より後）。行番号でなく関数名で指す。
+
+リスク: **高**（二重記帳の防止・状態の移り変わり・行の予約・追記に触る）。監査は Opus 5.5 xhigh。
+
+---
+
+## 1. 目的と、変えないもの
+
+第 1 段の試し（`spec_speed_phase1.md` §12.5）で、並行 4 本の読みは 60 本を 3 分 36 秒で終えたが、本番は Sheets の**書き込み**の上限（利用者ごとに 1 分 60 回）に当たって止まった。今は 1 明細につき書き込みが 6 回ある。
+
+| 今の書き込み（1 明細） | 回数 |
+|---|---|
+| 予約の追記（処理管理） | 1 |
+| 数式の写し（入力用） | 1 |
+| 行の値（入力用） | 1 |
+| 状態 → `written` | 1 |
+| AI 詳細ログの追記 | 1 |
+| 状態 → 完了（`success` など） | 1 |
+
+これを、**数ファイル分をまとめて 1 組にし、1 組につき 5 回**にする。10 ファイルを 1 組にすると、60 本（約 65 明細）で 約 390 回 → 約 30 回。
+
+**変えないもの**: 読み（第 1 段のまま）・判定（`reconcile`／`merge_second_reader`／`review_amount`／重複）・補正・**書くマスと値**・状態の名前と順（`reserved` → `written` → 完了）・処理管理と AI 詳細ログの行の並び・`【済】`／`【重複】`／説明欄を付ける条件。
+
+この仕様に入れないもの:
+
+- 並行でない道（`READ_WORKERS=1`）・`text_first` の流れ・`dry_run` の書き方（どれも今のコードをそのまま通す）
+- 書き込みの回数を数えて待つ仕組み（まとめれば上限に遠いので作らない）
+- `cleanup_stale_reservations`・`recover_stale_written` の動き
+- 出納帳にフィルターが掛かっているときの止め方、HEIC
+
+## 2. 全体の形
+
+```
+今（並行の道）:
+  ファイルごとに  [判定 → 重複の記録 → 予約 → (写し → 行 → written → ログ → 完了)×明細 → rename]
+
+後（まとめ G 本）:
+  ファイルごとに  [判定だけ＝計画を作る（書かない）]   … G 本たまるまで
+  1 組ごとに      [重複の記録＋予約を 1 回で追記 → 確かめ → 写しを 1 回 → 行＋written を 1 回
+                   → ログを 1 回で追記 → 完了を 1 回]
+  その後、ファイルの順に [説明欄・rename]
+```
+
+- 計画（判定）は主スレッドで `files` の順に 1 本ずつ作る。書き込みは主スレッドだけ（第 1 段の P3・P4 のまま）。
+- 「まとめ 1 本」（`WRITE_GROUP_FILES=1`）は**今のコードの道をそのまま通る**。
+
+## 3. 安全の条件（すべてテストで確かめる）
+
+| 番号 | 条件 |
+|---|---|
+| W1 | `WRITE_GROUP_FILES=1`、並行の道でない、または `dry_run` のときは、まとめの道を通らない。外への呼び出しの順・回数・引数は今と同じ |
+| W2 | 読みの結果が同じなら、まとめ N 本で最後に残る中身は、まとめ 1 本と同じ: 「入力用」の各マスの値、処理管理の行の並びと値（`processedAt`・`reservationId` を除く）、AI 詳細ログの行の並びと値、Drive の rename・説明欄の呼び出しの順と引数、`CustomerResult` |
+| W3 | 1 つの予約の状態は `reserved` → `written` → 完了 の順。行の値は、予約の確かめ（ぶつかり無し）が済んでから書く。`written` は行の値と**同じ 1 回の要求**で書く。完了は行の値より後 |
+| W4 | 追記（`values.append`）は 5xx・通信の例外で送り直さない（第 1 段 P13 のまま）。重複の記録（状態 `duplicate`）は、予約がぶつかってやり直すときも**1 回しか追記しない** |
+| W5 | 組の「追記・確かめ・数式の写し・行＋`written`」のどれかが例外なら、そのまま上へ上げる（顧客の処理が止まる）。その組と後ろのファイルには、rename・説明欄・以後の書き込みを 1 つもしない |
+| W6 | 組の「AI 詳細ログの追記」「完了の状態」が例外でも、例外を外へ出さない・行を書き直さない・要手入力に上書きしない。ログに型の名前だけ出して先へ進む（状態は `written` のまま残りうる＝処理済みの印として数えられる） |
+| W7 | rename（`【済】`・`【重複】`）と説明欄は、その組の「完了の状態」を試みた後に、ファイルの順で行う。条件は今と同じ |
+| W8 | 記帳の順は `files` の順。`:-1` の印のファイル・画像からに使えない MIME のファイルに来たら、**先にたまっている組を書き終えてから**今の入口を呼ぶ |
+| W9 | 状態を書き換える行は、自分の予約 ID で確かめた行だけ（第 1 段 P12）。覚えの無い予約 ID は、今の「読み直して探す」（`update_reservation_status`）へ 1 件ずつ回す |
+| W10 | 数式の写しは、行番号の小さい順に並べた 1 回の要求（上の行から写す連なりを保つ） |
+| W11 | 同じ組の中でも、別ファイルの重複は今と同じ向きで見つかる（前のファイルが元、後ろのファイルが重複） |
+| W12 | 顧客の処理が例外で終わるとき、まだ書いていない計画は捨てる（何も書かない）。読みのスレッドの片付けは第 1 段 P7 のまま |
+| W13 | ログ・例外の文に鍵・ファイルの中身・OCR の文字を足さない（今ある文はそのまま）。新しい文はファイル名と数字と型の名前だけ |
+
+## 4. 設定
+
+### 4.1 環境変数 `WRITE_GROUP_FILES`
+
+- 整数 1〜20。無し・空は **1**（この仕様の実装コミットでは既定 1。既定を 10 にするのは §10 の別コミット）。
+- 範囲外・整数でない値は `ValueError`（`READ_WORKERS` と同じ流儀。`main` が終了コード 1）。
+- `RUN_MODE=compare` では読まない（値があっても 1）。
+- 効くのは並行の道（`AI_FLOW=dual`・`READ_WORKERS` が 2 以上・読みの資源の工場あり）で、`dry_run` でないときだけ。
+
+### 4.2 `src/config.py`
+
+```python
+def _parse_write_group_files(raw: str | None) -> int:
+    """WRITE_GROUP_FILES を 1〜20 の整数にする。無し・空は 1。"""
+
+@dataclass(frozen=True)
+class AppConfig:
+    ...
+    write_group_files: int = 1     # 末尾（read_workers の後ろ）に足す
+```
+
+`load_config()` で `write_group_files=1 if runtime.is_compare else _parse_write_group_files(os.environ.get("WRITE_GROUP_FILES"))`。
+
+### 4.3 `src/main.py`
+
+`ai_config` のログの文の末尾（` 並行={n}` の後ろ）に ` まとめ={config.write_group_files}` を足す。
+
+## 5. `src/sheets/client.py`（足す関数。今ある関数の動きは変えない）
+
+### 5.1 行を作る関数に切り出す
+
+今の関数の中身を「値を作る」部分と「送る」部分に分ける。今の関数は、作る関数を呼んでから送る形にする（送る要求は今と 1 バイトも変えない）。
+
+```python
+def _process_record_row(self, record: ProcessRecord) -> tuple[list, bool]:
+    """処理管理の 1 行（A..K の 11 個＋L..Q の 6 個）と、L..Q に値があるか。"""
+
+def _ai_log_row(self, record: AiLogRecord) -> list:
+    """AI 詳細ログの 1 行（17 個）。"""
+
+def _cashbook_row_data(self, row: int, item: CorrectedItem, file_link: str,
+                       *, error_detail: str | None = None) -> list[dict]:
+    """write_cashbook_row が送る data（range と values の並び）。"""
+
+def _manual_entry_row_data(self, row: int, file_link: str, date_hint: str, error_hint: str,
+                           *, corrected: CorrectedItem | None = None,
+                           short_label: str | None = None,
+                           amount: int | None = None) -> list[dict]:
+    """write_manual_entry_row が送る data。"""
+```
+
+- `append_process_record`・`append_ai_log`・`write_cashbook_row`・`write_manual_entry_row` は、上の関数を使う形に書き換える。`append_process_record` の「L..Q が全部空なら `A:K` へ 11 個」も今のまま。
+
+### 5.2 型
+
+```python
+@dataclass(frozen=True)
+class RowRequest:
+    """予約したい 1 行。"""
+    file_id: str
+    file_name: str
+    receipt_index: int
+    details: ReceiptDetails = field(default_factory=ReceiptDetails)
+
+@dataclass(frozen=True)
+class RowWrite:
+    """「入力用」の 1 行に書く中身。kind は "item"（通常の行）か "manual"（要手入力の行）。"""
+    kind: str
+    file_link: str
+    item: CorrectedItem | None = None        # kind="item" のとき必須
+    error_detail: str | None = None          # kind="item": O 列の注記
+    date_hint: str = ""                      # 以下は kind="manual"
+    error_hint: str = ""
+    corrected: CorrectedItem | None = None
+    short_label: str | None = None
+    amount: int | None = None
+```
+
+### 5.3 `append_process_records(records: list[ProcessRecord]) -> None`
+
+- 空なら何も送らない。
+- 1 回の `values().append`（`range="'{処理管理}'!A:Q"`・`USER_ENTERED`・`INSERT_ROWS`・`idempotent=False`）。`values` は各 record の 17 個（L..Q が空の record は `""` を 6 個）を、渡された順に。
+
+### 5.4 `reserve_rows_group(entries: list[RowRequest | ProcessRecord]) -> list[tuple[int, str]]`
+
+`entries` は、処理管理に足す行を**足したい順**に並べたもの。`ProcessRecord` はそのまま足す行（重複の記録）、`RowRequest` は予約する行。戻り値は `RowRequest` の順の `(出納帳の行, 予約 ID)`。
+
+処理の順（今の `reserve_rows` と同じ考え方。違いは追記が 1 回・複数ファイル分であること）:
+
+1. `requests = [e for e in entries if isinstance(e, RowRequest)]`。
+2. `requests` が空: `append_process_records([ProcessRecord だけ])` を呼んで `[]` を返す（`entries` も空なら何もしない）。
+3. `now = datetime.now(JST).isoformat()`。`attempt` を 0・1・2 で:
+   1. `rows = self.find_available_rows(len(requests))`。
+   2. `requests` の順に `rid = str(uuid.uuid4())` を作り、予約の `ProcessRecord`（`status=reserved`・`cashbook_row=row`・`reservation_id=rid`・`processed_at=now`・`details`。ほかの欄は今の `reserve_rows` と同じ既定）を作る。
+   3. 追記する並び: `attempt == 0` なら `entries` の順で、`RowRequest` の所を予約の record に置き換えたもの。**`attempt >= 1` なら予約の record だけ**（重複の記録は足さない。W4）。`append_process_records(...)` を 1 回。
+   4. `occupied, log = self._read_occupied_and_log()`、`active = self._active_from_log(log)`。ぶつかりの判断は今と同じ（自分の行が `occupied` にある、またはその行に自分のでない有効な予約がある）。
+   5. ぶつかり無し: `self._remember_reservation_rows(my_rids, active)`、`logger.info("行予約成功: {rows}", step="row_reserve")`、`[(row, rid), …]` を返す。
+   6. ぶつかり: この回の自分の予約を `expired` にする。`active` から自分の予約 ID の `sheet_row` が 1 つだけ見つかったものは、1 回の `values().batchUpdate`（`RAW`・`'{処理管理}'!F{n}`・`idempotent=True`）にまとめる。見つからないものは `update_reservation_status(rid, "expired")` を 1 件ずつ。
+4. 3 回ぶつかった後は、今と同じく確かめをしない最後の予約: `find_available_rows` → 予約の record だけを `append_process_records` で 1 回 → 返す（行は覚えない）。
+
+読みが失敗したら例外をそのまま上げる（第 1 段 P11）。
+
+### 5.5 `copy_formulas_to_rows(rows: list[int]) -> None`
+
+- `formula_copy_columns` が空、または `rows` が空なら何も送らない。
+- `rows` を小さい順に並べ、行ごとに今の `copy_formulas_to_row` と同じ `copyPaste` の要求（`src = max(row - 1, data_start_row)`、`src == row` の行は飛ばす）を作ってつなげる。要求が 1 つも無ければ送らない。
+- 1 回の `spreadsheets().batchUpdate`（`idempotent=True`）。
+
+### 5.6 `write_rows_and_mark_written(writes: list[tuple[int, str, RowWrite]]) -> None`
+
+`writes` は `(出納帳の行, 予約 ID, 書く中身)`。空なら何も送らない。
+
+1. `data` を作る: `writes` の順に、`kind="item"` は `_cashbook_row_data(...)`、`kind="manual"` は `_manual_entry_row_data(...)`。それ以外の `kind` は `ValueError`。
+2. 予約 ID のうち `self._reservation_rows` に行がある物について、`{"range": "'{処理管理}'!F{n}", "values": [["written"]]}` を `data` の**後ろ**に足す。
+3. 1 回の `values().batchUpdate`（`USER_ENTERED`・`idempotent=True`）。`written` は文字なので `USER_ENTERED` でも値は変わらない。
+4. `self._reservation_rows` に行が無かった予約 ID は、その後 `update_reservation_status(rid, "written")` を 1 件ずつ（W9）。
+
+### 5.7 `append_ai_logs(records: list[AiLogRecord]) -> None`
+
+空なら送らない。1 回の `values().append`（今の `append_ai_log` と同じ範囲・選び方・`idempotent=False`）で、渡された順に。
+
+### 5.8 `update_reservation_statuses(updates: list[tuple[str, str]]) -> None`
+
+`(予約 ID, 新しい状態)` の並び。覚えのある予約 ID は 1 回の `values().batchUpdate`（`RAW`・`F{n}`・`idempotent=True`）。覚えの無い物は `update_reservation_status` を 1 件ずつ。空なら送らない。
+
+### 5.9 回数の見込み（1 組）
+
+| | 書き | 読み |
+|---|---|---|
+| 予約（空き行・追記・確かめ） | 1 | 2 |
+| 数式の写し | 1 | 0 |
+| 行＋`written` | 1 | 0 |
+| AI 詳細ログ | 1 | 0 |
+| 完了の状態 | 1 | 0 |
+| 合計 | **5** | 2 |
+
+## 6. 計画（`src/processing/planning.py`・新しいファイル）
+
+```python
+@dataclass
+class PlannedRow:
+    """予約して書く 1 行。"""
+    receipt_index: int                 # 明細の番号。ファイル単位の要手入力は -1
+    write: RowWrite                    # 「入力用」に書く中身（行番号は予約の後に決まる）
+    ai_log: AiLogRecord | None         # AI 詳細ログの 1 行。ファイル単位の要手入力は None
+    final_status: str                  # success / low_confidence / manual_entry
+    details: ReceiptDetails            # 予約の追記の L..P
+
+@dataclass
+class FilePlan:
+    file: DriveFile                    # reading.file（ダウンロードした実体）
+    reading: FileReading
+    has_marks: bool
+    wait_ms: int
+    plan_ms: int = 0                   # 計画を作るのに掛かった時間
+    rows: list[PlannedRow] = field(default_factory=list)
+    duplicate_records: list[ProcessRecord] = field(default_factory=list)   # 状態 duplicate
+    cross_file: dict[int, ReceiptSource] = field(default_factory=dict)     # 重複で外した明細 → 元
+    item_count: int = 0                # 使う明細の数（len(items)）
+    skipped: int = 0                   # 今の result.skipped と同じ値
+```
+
+このファイルには型だけを置く（判定のコードは `manager.py`）。
+
+## 7. `ProcessingManager`（`src/processing/manager.py`）
+
+### 7.1 `_plan_file_dual`
+
+```python
+def _plan_file_dual(self, file, reading, cb, processed_keys, today, now, *,
+                    known: list[ReceiptSource], has_marks: bool, wait_ms: int) -> FilePlan:
+    """読みの結果から、書く中身を全部決める。Sheets・Drive には 1 回も書かない。"""
+```
+
+今の `_book_file_dual_body` の `dry_run` でない道を、**書き込みの手前まで**同じ順で行う。値の作り方（文・ラベル・メモ）は今のコードの文字列と 1 文字も変えない。
+
+1. `file = reading.file`。
+2. ダウンロード失敗: 今の `_manual_entry` と同じ警告ログを出し、`PlannedRow(receipt_index=-1, write=RowWrite(kind="manual", file_link=file.drive_link, date_hint=today, error_hint=f"{file.file_name}: DL失敗: {…}", short_label=None), ai_log=None, final_status="manual_entry", details=ReceiptDetails())` の 1 行だけの計画を返す。
+3. 画像からも文字からも空: 同じく、今の文（`AI抽出失敗（両読み）: …`）とラベル（`※OCR/抽出要確認`／`※AI抽出要確認`）で 1 行の計画。
+4. それ以外: 今と同じ順で `items`・`decisions`・`pending`・もう 1 人（`reconcile`・`merge_second_reader`・数の足し込み・`second_reader` のログ）・`corrected`・`validations`・`summary`・`details_by_index`・`same_file_duplicates`・`has_marks` のときの読み直しの置き換え。
+5. 別ファイルの重複: 今と同じ（`reread_cross`／`cross_file`／`bookable`／`skipped`／`_log_duplicate_decisions`）。
+6. `cross_file` の明細ごとに、今の `_append_duplicate_records` が作るのと同じ `ProcessRecord`（状態 `duplicate`）を `duplicate_records` に入れる（**追記はしない**）。
+7. `review_amounts` を今と同じ条件・引数で作る（行番号に依らないので、予約の前に作ってよい）。
+8. `bookable` の順に `PlannedRow` を作る:
+   - 合った明細（`decision.matched`）: `write=RowWrite(kind="item", item=corrected[idx], file_link=file.drive_link, error_detail=duplicate_note)`。`ai_log` は今の `_write_item` が作るのと同じ `AiLogRecord`（メモの組み立ても同じ）。`final_status` は `low_confidence`（`corrected[idx].needs_review`）か `success`。
+   - 合わなかった明細: 今の `_write_dual_review` と同じ `error_msg`・警告ログ・`short_label`・`amount`・`AiLogRecord`（`needs_review=True`・`memo=error_msg`）。`write=RowWrite(kind="manual", file_link=…, date_hint=corrected.date or today, error_hint=error_msg, corrected=corrected, short_label=…, amount=…)`。`final_status="manual_entry"`。
+   - `details=details_by_index[idx]`。
+9. `self._remember_booked(known, file, details_by_index, bookable)`（**計画の時点で**覚える。W11。組が例外で止まれば顧客ごと止まるので、覚えが先に進んでいても書き込みには出ない）。
+10. `FilePlan` を返す（`plan_ms` は 1〜9 の所要）。
+
+`_book_file_dual_body`・`_write_item`・`_write_dual_review`・`_manual_entry` は**変えない**（まとめ 1 本と並行でない道が使う）。
+
+### 7.2 `_commit_group`
+
+```python
+def _commit_group(self, plans: list[FilePlan], cb: CashbookClient) -> CustomerResult:
+    """たまった計画を 1 組として書く。戻り値は組の合計。"""
+```
+
+1. `plans` が空なら空の `CustomerResult` を返す。
+2. `entries` を作る: 計画の順に、`plan.duplicate_records` を全部、続けて `plan.rows` の順に `RowRequest(file.file_id, file.file_name, row.receipt_index, row.details)`。
+3. `reservations = cb.reserve_rows_group(entries)`（`entries` が空なら呼ばない）。例外はそのまま上げる（W5）。
+4. `cb.copy_formulas_to_rows([row for row, _ in reservations])`。例外はそのまま。
+5. `cb.write_rows_and_mark_written([(row, rid, planned.write), …])`。例外はそのまま。
+6. `cb.append_ai_logs([planned.ai_log for … if planned.ai_log is not None])`。例外は `logger.error("AI詳細ログの追記に失敗（まとめ）: 明細={n} {type(e).__name__}", step="group_ai_log_error")` を出して続ける（W6）。
+7. `cb.update_reservation_statuses([(rid, planned.final_status), …])`。例外は `logger.error("完了の状態にできない（まとめ）: 明細={n} {type(e).__name__}", step="group_final_status_error")` を出して続ける（W6）。
+8. 計画の順に、ファイルごとの後始末（今の `_book_file_dual_body` の終わりと同じ条件。`failed` は常に 0＝追記が失敗すれば 3 で止まっている）:
+   - `result.skipped = plan.skipped`、行ごとに `final_status` で `success`／`low_confidence`／`manual_entry` を数える。
+   - `self._write_duplicate_descriptions(plan.file, plan.cross_file)`。
+   - `plan.cross_file` が全明細（`item_count > 0` で `len(cross_file) == item_count`）なら `self._rename_as_duplicate(plan.file)`。
+   - そうでなく、`success + low_confidence > 0` かつ `manual_entry == 0` なら `self._drive.rename_file_as_done(plan.file)`（失敗は今と同じ `rename_failed` のログ）。
+   - `file_timing` の行を出す（§8）。
+9. `group_timing` の行を出し（§8）、合計を返す。
+
+### 7.3 並行の道に組み込む（`_process_files_parallel`）
+
+```python
+group = self._config.write_group_files
+grouped = group > 1 and not self._config.dry_run
+plans: list[FilePlan] = []
+
+def flush() -> None:
+    if not plans:
+        return
+    batch = list(plans)
+    plans.clear()
+    total に self._commit_group(batch, cb) を足す
+```
+
+ファイルのループの中:
+
+- `kind == "dual"` で `grouped`: `plans.append(self._plan_file_dual(...))`、`len(plans) >= group` なら `flush()`。
+- `kind == "dual"` で `grouped` でない: 今のまま `_book_file_dual`。
+- `kind` が `skip`・`text_first`: **先に `flush()`**（W8）、それから今のまま `_process_file`。
+- ループを抜けたら `flush()`（`try` の中。`finally` の `executor.shutdown` は今のまま）。
+
+例外で抜けるときは `flush()` を呼ばない（W12）。
+
+## 8. 所要時間のログ
+
+- `file_timing`（ファイルごと、今の文のまま）: まとめの道では `書き` に `plan_ms`（計画を作る時間）を入れる。
+- 新しい行。`step="group_timing"`: `所要（まとめ）: ファイル={n} 明細={m} 書き={ms}ms`（`_commit_group` の 2〜7 の所要。`m` は予約した行の数）。
+- `customer_timing` の `書き合計` は、`plan_ms` の合計に組の所要の合計を足したもの。文の末尾に ` まとめ={G}` を足す（まとめの道を通らないときは 1）。
+
+## 9. テスト（pytest。ネットワークを使わない。API は偽物。実際のレシートの値・店名を使わない）
+
+新しいテスト: `tests/test_sheets_group.py`・`tests/test_manager_group.py`、設定は `tests/test_config.py` に足す。既存のテストは**変えずに通ること**（変えてよいのは `ai_config` の文の末尾に ` まとめ=1` が付くことによる期待の文と、`customer_timing` の文だけ。変えたテストは報告に 1 本ずつ挙げる）。
+
+| 番号 | 確かめること | 条件 |
+|---|---|---|
+| U1 | §5.1 の切り出しの後も、`append_process_record`・`append_ai_log`・`write_cashbook_row`・`write_manual_entry_row` が送る要求（範囲・選び方・値）が切り出す前と同じ（既存の `test_sheets.py` が変えずに通る） | W1 |
+| U2 | `append_process_records`: 3 件で `append` は 1 回・17 個ずつ・渡した順。L..Q が空の record は `""` 6 個。空の並びは 0 回。503 → すぐ例外で `execute` は 1 回、429 → 待って送り直す | W4 |
+| U3 | `reserve_rows_group`: 2 ファイル 3 行＋重複の記録 2 件で、`append` は 1 回・`entries` の順。戻り値は `RowRequest` の順で、行は空き行の小さい順。確かめの後、自分の予約 ID の行を覚えている | W2・W9 |
+| U4 | `reserve_rows_group` がぶつかる（別の実行の有効な予約が同じ行）: 自分の予約は `expired`、2 回目の `append` には**重複の記録が入っていない**、3 回ぶつかれば確かめなしの予約で `append` は計 4 回・重複の記録は最初の 1 回だけ | W4 |
+| U5 | `reserve_rows_group`: `RowRequest` が無く重複の記録だけ → `append` 1 回・戻り値 `[]`・`batchGet` 0 回。確かめの `batchGet` が `HttpError` → 例外 | W5 |
+| U6 | `copy_formulas_to_rows([9, 7, 8])`: `batchUpdate` 1 回で、要求の並びは 7・8・9 の順、各行は今の 1 行版と同じ要求。開始行そのもの（`src == row`）は飛ばす。空・列なしは 0 回 | W10 |
+| U7 | `write_rows_and_mark_written`: 通常 2 行＋要手入力 1 行で `values.batchUpdate` は 1 回。`data` の前半は 1 行版 3 回分をつなげたものと同じ、後半は覚えた行の `F{n}=written`。覚えの無い予約 ID は後から `update_reservation_status` で 1 件ずつ。知らない `kind` は `ValueError` で 0 回 | W3・W9 |
+| U8 | `append_ai_logs`・`update_reservation_statuses`: それぞれ 1 回にまとまる。空は 0 回。覚えの無い予約 ID だけ読み直しへ | W9 |
+| U9 | **まとめ 1 本と N 本で中身が同じ**: 第 1 段 T5 と同じ 12 本（自動・要確認・もう 1 人で合う・M 列に金額の入る要確認・DL 失敗・どちらも空・`:-1` の印・使えない MIME・別ファイルの重複 2 組・同じファイルの中の重複・前の回の印があるファイル）。Sheets は**マスの中身を持つ偽物**（追記・値の書き込み・数式の写しを表に反映する）にし、`WRITE_GROUP_FILES=1`・`3`・`10`（`READ_WORKERS=4`）で、終わった後の「入力用」・処理管理（`processedAt`・`reservationId` を除く）・AI 詳細ログの中身、`drive` の rename・説明欄の呼び出しの列、`CustomerResult` が同じ | W2・W7・W11 |
+| U10 | U9 の `WRITE_GROUP_FILES=10` で、書き込みの要求の数が 1 組あたり 5 以下（`:-1`・使えない MIME の前で組が切れることも数える） | §5.9 |
+| U11 | 状態の順: 偽物が受けた要求の列で、どの予約も `reserved` の追記 → 確かめの読み → 行の値と `written`（同じ 1 回）→ 完了。行の値より前に完了が無い | W3 |
+| U12 | 止まる所: (a) 予約の追記が例外 (b) 確かめの読みが例外 (c) 数式の写しが例外 (d) 行＋`written` が例外。どれも同じ例外が上がり、その組と後ろのファイルの rename・説明欄は 0 回、その後の Sheets の書き込みは 0 回、読みのスレッドが残らない。前の組は書き終えている | W5・W12 |
+| U13 | 続ける所: AI 詳細ログの追記が例外 → 例外は上がらず完了の状態は書かれ、`CustomerResult` と rename はまとめ 1 本の正常時と同じ・行の値を書く要求は増えない。完了の状態が例外 → 例外は上がらず、rename・説明欄は行われる | W6 |
+| U14 | `:-1` の印・使えない MIME のファイルの直前で、たまっていた組が先に書かれる（要求の列の順で確かめる） | W8 |
+| U15 | 同じ証憑の 2 本が**同じ組**に入るとき、後ろのファイルが重複になり、処理管理には前のファイルの予約の行 → 後ろのファイルの `duplicate` の行の順で並ぶ。後ろだけ `【重複】` | W11 |
+| U16 | `WRITE_GROUP_FILES=1`・`dry_run`・`READ_WORKERS=1`・`flow="text_first"` のどれでも `_plan_file_dual`・`_commit_group` が 0 回（差し替えて数える）。`dry_run` で `WRITE_GROUP_FILES=10` は書き込み 0 回・予定の件数は今と同じ | W1 |
+| U17 | `WRITE_GROUP_FILES`: 無し・空 → 1／`10` → 10／`0`・`21`・`a`・`1.5` → `ValueError`／`RUN_MODE=compare` では値があっても 1 | §4 |
+| U18 | `group_timing` が組ごとに 1 行、`file_timing` がファイルごとに 1 行。新しい文に OCR の文字・店名・金額が無い | W13 |
+
+テストの決まり: U9〜U15 は `READ_WORKERS` 4 と 8 の両方で動かす。順の確かめは要求の列で行い、`sleep` の長さに頼らない。
+
+## 10. 実装の順と、入れるまでの手順
+
+go-job は 3 歩。1 歩ごとに全テストと ruff（`ruff check`・`ruff format --check`）を通す。
+
+| 歩 | すること | 通ること |
+|---|---|---|
+| 1 | §5（`client.py` の切り出しと足す関数） | 既存のテストが変えずに全部通る。U1〜U8 |
+| 2 | §4・§6・§7（設定・計画・組の書き込み・並行の道への組み込み）、`main.py` のログ | U9〜U17 |
+| 3 | §8 のログ、`README.md` の環境変数の表に `WRITE_GROUP_FILES` | U18 |
+
+触ってよいファイル: `src/sheets/client.py`・`src/processing/planning.py`（新）・`src/processing/manager.py`・`src/config.py`・`src/main.py`・`README.md`・`tests/`。
+触らないファイル: `src/compare/`・`src/ai/`・`src/ocr/`・`src/drive/`・`src/rules/`・`src/processing/reading.py`・`reconcile.py`・`duplicates.py`・`.github/`・`クレカ明細自動仕訳/`。`.env.example` の行は司令役（Claude）が足す。
+
+入れるまで:
+
+1. worktree で go-job（3 歩）→ 司令役が本体の差分を全部読む・sbx で pytest と ruff → ブランチにコミット。
+2. Opus 5.5 xhigh の監査（§3 の W1〜W13、§11 の判断）。Critical／High は直して差分を確かめる。
+3. 利用者の了解で main へ ff・push（既定は 1＝動きは今と同じ）。
+4. 試し（テスト顧客。`spec_speed_phase1.md` §12.5 と同じやり方で、新しい試し用のタブへ）: `READ_WORKERS=4`・`WRITE_GROUP_FILES=10`・`RUN_MODE=prod`。見るもの: 止まらずに終わること、`sheets_retry` の回数、`group_timing`・`customer_timing`、試し用のタブの中身（前の試しで書けた行と値が同じか）。
+5. 利用者の了解で既定の切り替え（別のコミット）: `READ_WORKERS` 4・`WRITE_GROUP_FILES` 10・`deploy.yml` を `--memory=1Gi`。
+6. 記録（§12）、worktree とブランチの片付け（了解を得て）。
+
+## 11. 分かっていて決めたこと（監査で確かめる）
+
+| 番号 | 中身 |
+|---|---|
+| D1 | 行の値と `written` を同じ 1 回の要求にする。今は別々の 2 回で、その間に落ちると「行は書かれたが状態は `reserved`」になり、期限切れの後に同じ明細がもう一度書かれうる。1 回にするとこの隙間が無くなる。ただし、Google が 1 回の `values.batchUpdate` を「全部か無しか」で扱うかは公式の資料で確かめていない。確かめられるまで、この要求の失敗は「どこまで書けたか分からない」として顧客を止める（W5） |
+| D2 | 組の途中（予約の後、行の前）で止まると、最大でその組の分の予約が `reserved` のまま残る。次の実行で期限（`RESERVATION_TTL_MINUTES`）の後に `expired` になり、明細は書き直される。行はまだ書かれていないので二重にはならない。期限の前にもう一度実行すると、残った予約の行は飛ばして下の行に書く（空きの行ができる）。今も 1 ファイルの分で同じことが起きる |
+| D3 | AI 詳細ログの追記が失敗しても、行は正しく書けているので要手入力に上書きしない（今は、合った明細ではログの失敗で行を要手入力に書き直している）。まとめの道だけの違い |
+| D4 | 完了の状態が書けないと `written` のまま残る。`written` は処理済みの印に数えるので二重にはならない。期限の後、`recover_stale_written` が行の有無で `success`／`expired` にする（要確認の行も `success` になるのは今と同じ） |
+| D5 | 重複の記録の追記が失敗したら顧客を止める（今は 1 件ずつ数えて続ける）。まとめの道では予約と同じ 1 回の追記なので分けられない |
+| D6 | まとめの大きさの上限は 20。1 組が大きいほど、止まったときに残る予約が増える（D2） |
+| D7 | 別ファイルの重複の覚え（`known`）は計画の時点で足す。組が止まれば顧客ごと止まり、`known` はその実行の中だけの物なので、書けなかった明細が後の判断に残ることは無い |
+
+## 12. 記録
+
+（実装・監査・試しの後に書く）
