@@ -6,6 +6,8 @@ Google Sheets API クライアント
 2. 各顧客の出納帳スプレッドシートへの書き込み（CashbookClient）
 """
 
+import random
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -28,6 +30,39 @@ from src.models import (
 
 logger = setup_logger()
 JST = timezone(timedelta(hours=9))
+
+# ── 回数制限・5xx の送り直し（仕様 docs/spec_speed_phase1.md §7.1） ──
+_RATE_WAITS = (2.0, 4.0, 8.0, 16.0, 32.0)  # 秒。最大 5 回送り直す
+_RETRY_5XX = (500, 502, 503, 504)
+
+
+def _is_rate_limited(e: HttpError) -> bool:
+    status = getattr(getattr(e, "resp", None), "status", None)
+    if status == 429:
+        return True
+    # rateLimitExceeded / userRateLimitExceeded
+    return status == 403 and "ateLimitExceeded" in str(e)
+
+
+def _execute(request, *, idempotent: bool, sleep=time.sleep, jitter=random.random):
+    """request.execute() を呼ぶ。回数制限は待って送り直す。5xx は idempotent のときだけ。
+
+    文には status と何回目かだけを出す（範囲・値・ID は出さない。P14）。
+    """
+    for attempt, wait in enumerate((*_RATE_WAITS, None), start=1):
+        try:
+            return request.execute()
+        except HttpError as e:
+            status = getattr(getattr(e, "resp", None), "status", None)
+            retryable = _is_rate_limited(e) or (idempotent and status in _RETRY_5XX)
+            if not retryable or wait is None:
+                raise
+            logger.warning(
+                f"Sheets で回数制限: status={status} {attempt}回目に送り直します",
+                extra={"step": "sheets_retry"},
+            )
+            sleep(wait + jitter())
+
 
 # ── 処理管理シート ─────────────────────────────────
 # A..K は今までどおり。L..Q は重複の判断に使う欄（仕様 §6.4）。
@@ -170,10 +205,13 @@ class ActiveReservation:
 class MasterSheetClient:
     """現金自動記帳マスターの読み書き"""
 
+    _sleep = time.sleep
+
     def __init__(self, config: MasterConfig, credentials_path: str | None = None):
         self._config = config
         self._service = _build_sheets_service(credentials_path)
         self._sheets = self._service.spreadsheets()
+        self._sleep = time.sleep
 
     def read_customer_rows(self) -> list[CustomerRow]:
         """マスターシートから全顧客行を読み込む"""
@@ -191,13 +229,13 @@ class MasterSheetClient:
             cols.last_processed,
         )
         rng = f"'{sheet}'!A{start}:{_col_letter(max_col_index)}"
-        result = (
-            self._sheets.values()
-            .get(
+        result = _execute(
+            self._sheets.values().get(
                 spreadsheetId=self._config.spreadsheet_id,
                 range=rng,
-            )
-            .execute()
+            ),
+            idempotent=True,
+            sleep=self._sleep,
         )
         values = result.get("values", [])
 
@@ -239,21 +277,29 @@ class MasterSheetClient:
                 "values": [[last_processed]],
             },
         ]
-        self._sheets.values().batchUpdate(
-            spreadsheetId=self._config.spreadsheet_id,
-            body={"valueInputOption": "USER_ENTERED", "data": data},
-        ).execute()
+        _execute(
+            self._sheets.values().batchUpdate(
+                spreadsheetId=self._config.spreadsheet_id,
+                body={"valueInputOption": "USER_ENTERED", "data": data},
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
 
     def write_sheet_url(self, row_number: int, url: str) -> None:
         """マスターの G列にシートURLを書き戻す"""
         sheet = self._config.sheet_name
         col = self._config.columns.sheet_url
-        self._sheets.values().update(
-            spreadsheetId=self._config.spreadsheet_id,
-            range=f"'{sheet}'!{_col_letter(col)}{row_number}",
-            valueInputOption="USER_ENTERED",
-            body={"values": [[url]]},
-        ).execute()
+        _execute(
+            self._sheets.values().update(
+                spreadsheetId=self._config.spreadsheet_id,
+                range=f"'{sheet}'!{_col_letter(col)}{row_number}",
+                valueInputOption="USER_ENTERED",
+                body={"values": [[url]]},
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
         logger.info(f"マスター行{row_number}: G列にURL書き戻し", extra={"step": "master_write_url"})
 
 
@@ -269,6 +315,8 @@ class CashbookClient:
     スプレッドシートのファイル名とは別概念。
     """
 
+    _sleep = time.sleep
+
     def __init__(
         self,
         config: SheetsConfig,
@@ -279,7 +327,10 @@ class CashbookClient:
         self._spreadsheet_id = spreadsheet_id
         self._service = _build_sheets_service(credentials_path)
         self._sheets = self._service.spreadsheets()
+        self._sleep = time.sleep
         self._sheet_id_cache: dict[str, int] = {}
+        # 予約 ID → 処理管理の行番号（予約の確かめで自分の ID を見た行だけ。§7.3）
+        self._reservation_rows: dict[str, int] = {}
         # 勘定科目名 → コード の参照表（シート Q:R から構築）。None 未取得、{} 取得済み空
         self._account_code_cache: dict[str, str] | None = None
 
@@ -315,8 +366,10 @@ class CashbookClient:
         rng = f"'{self.cashbook_sheet_name}'!{_col_letter(lo)}{start}:{_col_letter(hi)}"
 
         try:
-            resp = (
-                self._sheets.values().get(spreadsheetId=self._spreadsheet_id, range=rng).execute()
+            resp = _execute(
+                self._sheets.values().get(spreadsheetId=self._spreadsheet_id, range=rng),
+                idempotent=True,
+                sleep=self._sleep,
             )
         except HttpError:
             self._account_code_cache = {}
@@ -342,10 +395,14 @@ class CashbookClient:
     def _get_sheet_id(self, sheet_name: str) -> int:
         if sheet_name in self._sheet_id_cache:
             return self._sheet_id_cache[sheet_name]
-        meta = self._sheets.get(
-            spreadsheetId=self._spreadsheet_id,
-            fields="sheets.properties",
-        ).execute()
+        meta = _execute(
+            self._sheets.get(
+                spreadsheetId=self._spreadsheet_id,
+                fields="sheets.properties",
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
         self._sheet_id_cache.clear()
         for s in meta.get("sheets", []):
             p = s["properties"]
@@ -356,13 +413,13 @@ class CashbookClient:
     def _read_process_log_all(self) -> list[list[str]]:
         sheet = self._config.process_log_sheet_name
         try:
-            r = (
-                self._sheets.values()
-                .get(
+            r = _execute(
+                self._sheets.values().get(
                     spreadsheetId=self._spreadsheet_id,
                     range=f"'{sheet}'!A:Q",
-                )
-                .execute()
+                ),
+                idempotent=True,
+                sleep=self._sleep,
             )
         except HttpError:
             return []
@@ -370,10 +427,14 @@ class CashbookClient:
 
     def _process_log_tab_exists(self) -> bool:
         name = self._config.process_log_sheet_name
-        meta = self._sheets.get(
-            spreadsheetId=self._spreadsheet_id,
-            fields="sheets.properties.title",
-        ).execute()
+        meta = _execute(
+            self._sheets.get(
+                spreadsheetId=self._spreadsheet_id,
+                fields="sheets.properties.title",
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
         return any(
             str(s.get("properties", {}).get("title", "")) == name for s in meta.get("sheets", [])
         )
@@ -388,19 +449,73 @@ class CashbookClient:
         if not self._process_log_tab_exists():
             return []
         sheet = self._config.process_log_sheet_name
-        r = (
-            self._sheets.values()
-            .get(
+        r = _execute(
+            self._sheets.values().get(
                 spreadsheetId=self._spreadsheet_id,
                 range=f"'{sheet}'!A:Q",
-            )
-            .execute()
+            ),
+            idempotent=True,
+            sleep=self._sleep,
         )
         return r.get("values", [])
 
-    # ── 有効予約 ───────────────────────────────────
-    def get_active_reservations(self) -> dict[int, list[ActiveReservation]]:
-        values = self._read_process_log_all()
+    # ── 使用済みの行と処理管理を 1 回で読む（§7.2） ───────────
+    def _read_occupied_and_log(self) -> tuple[set[int], list[list[str]]]:
+        """「入力用」の使用済みの行と、処理管理 A:Q を 1 回の batchGet で読む。
+
+        読めなければ例外をそのまま上げる（P11）。空として進めない。
+        `occupied_check_columns` が空なら使用済みは読まず、処理管理だけを読む。
+        """
+        log_sheet = self._config.process_log_sheet_name
+        log_range = f"'{log_sheet}'!A:Q"
+        cols = self._config.occupied_check_columns
+        if not cols:
+            result = _execute(
+                self._sheets.values().get(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=log_range,
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
+            return set(), result.get("values", [])
+
+        sheet = self.cashbook_sheet_name
+        start = self._config.cashbook_data_start_row
+        lo, hi = min(cols), max(cols)
+        occupied_range = f"'{sheet}'!{_col_letter(lo)}{start}:{_col_letter(hi)}"
+        result = _execute(
+            self._sheets.values().batchGet(
+                spreadsheetId=self._spreadsheet_id,
+                ranges=[occupied_range, log_range],
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
+        ranges = result.get("valueRanges", []) or []
+        occupied_values = ranges[0].get("values", []) if len(ranges) > 0 else []
+        log_values = ranges[1].get("values", []) if len(ranges) > 1 else []
+        return self._occupied_from_values(occupied_values), log_values
+
+    def _occupied_from_values(self, values: list[list]) -> set[int]:
+        """使用済みの行の値を、出納帳の行番号の集合にする。"""
+        cols = self._config.occupied_check_columns
+        if not cols:
+            return set()
+        start = self._config.cashbook_data_start_row
+        lo = min(cols)
+        offsets = [c - lo for c in cols]
+        occupied: set[int] = set()
+        for i, row in enumerate(values):
+            for off in offsets:
+                if off < len(row) and row[off] and str(row[off]).strip():
+                    occupied.add(start + i)
+                    break
+        return occupied
+
+    @staticmethod
+    def _active_from_log(values: list[list[str]]) -> dict[int, list[ActiveReservation]]:
+        """処理管理 A:Q の値から、有効な予約（出納帳の行 → 予約）にする。"""
         result: dict[int, list[ActiveReservation]] = {}
         for i, row in enumerate(values[1:], start=2):
             if len(row) <= _PL_CASHBOOK_ROW:
@@ -425,36 +540,33 @@ class CashbookClient:
             )
         return result
 
+    # ── 有効予約 ───────────────────────────────────
+    def get_active_reservations(self) -> dict[int, list[ActiveReservation]]:
+        return self._active_from_log(self._read_process_log_all())
+
     # ── 使用済み行 ─────────────────────────────────
     def _get_occupied_rows(self) -> set[int]:
-        sheet = self.cashbook_sheet_name
         cols = self._config.occupied_check_columns
-        start = self._config.cashbook_data_start_row
         if not cols:
             return set()
+        sheet = self.cashbook_sheet_name
+        start = self._config.cashbook_data_start_row
         lo, hi = min(cols), max(cols)
         rng = f"'{sheet}'!{_col_letter(lo)}{start}:{_col_letter(hi)}"
-        r = (
-            self._sheets.values()
-            .get(
+        r = _execute(
+            self._sheets.values().get(
                 spreadsheetId=self._spreadsheet_id,
                 range=rng,
-            )
-            .execute()
+            ),
+            idempotent=True,
+            sleep=self._sleep,
         )
-        offsets = [c - lo for c in cols]
-        occupied: set[int] = set()
-        for i, row in enumerate(r.get("values", [])):
-            for off in offsets:
-                if off < len(row) and row[off] and str(row[off]).strip():
-                    occupied.add(start + i)
-                    break
-        return occupied
+        return self._occupied_from_values(r.get("values", []))
 
     # ── 空き行 ──────────────────────────────────
     def find_available_rows(self, count: int) -> list[int]:
-        occupied = self._get_occupied_rows()
-        active = self.get_active_reservations()
+        occupied, log = self._read_occupied_and_log()
+        active = self._active_from_log(log)
         blocked = occupied | set(active.keys())
         start = self._config.cashbook_data_start_row
         avail: list[int] = []
@@ -503,8 +615,8 @@ class CashbookClient:
                 reservations.append((row, rid))
 
             my_rids = {r for _, r in reservations}
-            active = self.get_active_reservations()
-            occupied = self._get_occupied_rows()
+            occupied, log = self._read_occupied_and_log()
+            active = self._active_from_log(log)
             conflict = False
             for row, _ in reservations:
                 if row in occupied:
@@ -514,6 +626,7 @@ class CashbookClient:
                     conflict = True
                     break
             if not conflict:
+                self._remember_reservation_rows(my_rids, active)
                 logger.info(f"行予約成功: {rows}", extra={"step": "row_reserve"})
                 return reservations
             for _, rid in reservations:
@@ -539,17 +652,57 @@ class CashbookClient:
         return res
 
     # ── 予約ステータス更新 ─────────────────────────────
+    def _remember_reservation_rows(
+        self,
+        my_rids: set[str],
+        active: dict[int, list[ActiveReservation]],
+    ) -> None:
+        """確かめで見た自分の予約 ID の行番号を覚える（§7.3）。
+
+        同じ予約 ID が 2 行以上に見つかったら覚えない（読み直しへ回す）。
+        見つからなかった予約 ID も覚えない。
+        """
+        rows_by_rid: dict[str, list[int]] = {}
+        for reservations in active.values():
+            for a in reservations:
+                rows_by_rid.setdefault(a.reservation_id, []).append(a.sheet_row)
+        remembered = getattr(self, "_reservation_rows", None)
+        if remembered is None:
+            remembered = self._reservation_rows = {}
+        for rid in my_rids:
+            rows = rows_by_rid.get(rid, [])
+            if len(rows) == 1:
+                remembered[rid] = rows[0]
+
     def update_reservation_status(self, reservation_id: str, new_status: str) -> bool:
         sheet = self._config.process_log_sheet_name
+        remembered = getattr(self, "_reservation_rows", {})
+        row_number = remembered.get(reservation_id)
+        if row_number is not None:
+            _execute(
+                self._sheets.values().update(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=f"'{sheet}'!F{row_number}",
+                    valueInputOption="RAW",
+                    body={"values": [[new_status]]},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
+            return True
         values = self._read_process_log_all()
         for i, row in enumerate(values[1:], start=2):
             if len(row) > _PL_RESERVATION_ID and row[_PL_RESERVATION_ID] == reservation_id:
-                self._sheets.values().update(
-                    spreadsheetId=self._spreadsheet_id,
-                    range=f"'{sheet}'!F{i}",
-                    valueInputOption="RAW",
-                    body={"values": [[new_status]]},
-                ).execute()
+                _execute(
+                    self._sheets.values().update(
+                        spreadsheetId=self._spreadsheet_id,
+                        range=f"'{sheet}'!F{i}",
+                        valueInputOption="RAW",
+                        body={"values": [[new_status]]},
+                    ),
+                    idempotent=True,
+                    sleep=self._sleep,
+                )
                 return True
         return False
 
@@ -570,12 +723,16 @@ class CashbookClient:
             except (ValueError, TypeError):
                 continue
             if t < cutoff:
-                self._sheets.values().update(
-                    spreadsheetId=self._spreadsheet_id,
-                    range=f"'{sheet}'!F{i}",
-                    valueInputOption="RAW",
-                    body={"values": [[ProcessStatus.EXPIRED.value]]},
-                ).execute()
+                _execute(
+                    self._sheets.values().update(
+                        spreadsheetId=self._spreadsheet_id,
+                        range=f"'{sheet}'!F{i}",
+                        valueInputOption="RAW",
+                        body={"values": [[ProcessStatus.EXPIRED.value]]},
+                    ),
+                    idempotent=True,
+                    sleep=self._sleep,
+                )
                 count += 1
         if count:
             logger.info(f"stale reserved {count} 件回収", extra={"step": "cleanup"})
@@ -605,12 +762,16 @@ class CashbookClient:
             except (ValueError, TypeError):
                 continue
             new_st = ProcessStatus.SUCCESS.value if cb in occupied else ProcessStatus.EXPIRED.value
-            self._sheets.values().update(
-                spreadsheetId=self._spreadsheet_id,
-                range=f"'{sheet}'!F{i}",
-                valueInputOption="RAW",
-                body={"values": [[new_st]]},
-            ).execute()
+            _execute(
+                self._sheets.values().update(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=f"'{sheet}'!F{i}",
+                    valueInputOption="RAW",
+                    body={"values": [[new_st]]},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
             count += 1
         if count:
             logger.info(f"stale written {count} 件復旧", extra={"step": "recover"})
@@ -648,10 +809,14 @@ class CashbookClient:
             }
             for c in cols
         ]
-        self._sheets.batchUpdate(
-            spreadsheetId=self._spreadsheet_id,
-            body={"requests": reqs},
-        ).execute()
+        _execute(
+            self._sheets.batchUpdate(
+                spreadsheetId=self._spreadsheet_id,
+                body={"requests": reqs},
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
 
     # ── 出納帳: 通常行 ─────────────────────────────────
     def write_cashbook_row(
@@ -709,10 +874,14 @@ class CashbookClient:
                 }
             )
         if data:
-            self._sheets.values().batchUpdate(
-                spreadsheetId=self._spreadsheet_id,
-                body={"valueInputOption": "USER_ENTERED", "data": data},
-            ).execute()
+            _execute(
+                self._sheets.values().batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"valueInputOption": "USER_ENTERED", "data": data},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
         return row
 
     # ── 出納帳: 要手入力行 ─────────────────────────────
@@ -800,10 +969,14 @@ class CashbookClient:
             )
 
         if data:
-            self._sheets.values().batchUpdate(
-                spreadsheetId=self._spreadsheet_id,
-                body={"valueInputOption": "USER_ENTERED", "data": data},
-            ).execute()
+            _execute(
+                self._sheets.values().batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"valueInputOption": "USER_ENTERED", "data": data},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
         return row
 
     # ── 重複防止 ───────────────────────────────────
@@ -895,21 +1068,29 @@ class CashbookClient:
         ]
         if any(new_cells):
             # A..K は今までどおり。L..Q は ' 付きの文字列で足す。
+            _execute(
+                self._sheets.values().append(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=f"'{sheet}'!A:Q",
+                    valueInputOption="USER_ENTERED",
+                    insertDataOption="INSERT_ROWS",
+                    body={"values": [row + new_cells]},
+                ),
+                idempotent=False,
+                sleep=self._sleep,
+            )
+            return
+        _execute(
             self._sheets.values().append(
                 spreadsheetId=self._spreadsheet_id,
-                range=f"'{sheet}'!A:Q",
+                range=f"'{sheet}'!A:K",
                 valueInputOption="USER_ENTERED",
                 insertDataOption="INSERT_ROWS",
-                body={"values": [row + new_cells]},
-            ).execute()
-            return
-        self._sheets.values().append(
-            spreadsheetId=self._spreadsheet_id,
-            range=f"'{sheet}'!A:K",
-            valueInputOption="USER_ENTERED",
-            insertDataOption="INSERT_ROWS",
-            body={"values": [row]},
-        ).execute()
+                body={"values": [row]},
+            ),
+            idempotent=False,
+            sleep=self._sleep,
+        )
 
     # ── AI詳細ログ ─────────────────────────────────
     def append_ai_log(self, record: AiLogRecord) -> None:
@@ -933,13 +1114,17 @@ class CashbookClient:
             str(record.needs_review),
             record.memo,
         ]
-        self._sheets.values().append(
-            spreadsheetId=self._spreadsheet_id,
-            range=f"'{sheet}'!A:Q",
-            valueInputOption="USER_ENTERED",
-            insertDataOption="INSERT_ROWS",
-            body={"values": [row]},
-        ).execute()
+        _execute(
+            self._sheets.values().append(
+                spreadsheetId=self._spreadsheet_id,
+                range=f"'{sheet}'!A:Q",
+                valueInputOption="USER_ENTERED",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [row]},
+            ),
+            idempotent=False,
+            sleep=self._sleep,
+        )
 
     # ── シート初期化 ───────────────────────────────
     def ensure_log_sheets_exist(self, *, write: bool = True) -> None:
@@ -948,10 +1133,14 @@ class CashbookClient:
         `write=False`（validate / dry_run）では何も書かず、見出しが違えば
         同じように例外にする（D5・D6）。
         """
-        meta = self._sheets.get(
-            spreadsheetId=self._spreadsheet_id,
-            fields="sheets.properties.title",
-        ).execute()
+        meta = _execute(
+            self._sheets.get(
+                spreadsheetId=self._spreadsheet_id,
+                fields="sheets.properties.title",
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
         existing = {s["properties"]["title"] for s in meta.get("sheets", [])}
         self._ensure_process_log_sheet(existing, write=write)
         self._ensure_sheet(self._config.ai_log_sheet_name, AI_LOG_HEADERS, existing, write=write)
@@ -966,32 +1155,40 @@ class CashbookClient:
         if name not in existing:
             if not write:
                 return
-            self._sheets.batchUpdate(
-                spreadsheetId=self._spreadsheet_id,
-                body={"requests": [{"addSheet": {"properties": {"title": name}}}]},
-            ).execute()
+            _execute(
+                self._sheets.batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"requests": [{"addSheet": {"properties": {"title": name}}}]},
+                ),
+                idempotent=False,
+                sleep=self._sleep,
+            )
             self._sheet_id_cache.clear()
 
         rng = f"'{name}'!A1:{_col_letter(len(PROCESS_LOG_HEADERS) - 1)}1"
-        r = (
-            self._sheets.values()
-            .get(
+        r = _execute(
+            self._sheets.values().get(
                 spreadsheetId=self._spreadsheet_id,
                 range=rng,
-            )
-            .execute()
+            ),
+            idempotent=True,
+            sleep=self._sleep,
         )
         values = r.get("values") or []
         actual = list(values[0]) if values else []
         if not actual:
             if not write:
                 return
-            self._sheets.values().update(
-                spreadsheetId=self._spreadsheet_id,
-                range=rng,
-                valueInputOption="RAW",
-                body={"values": [PROCESS_LOG_HEADERS]},
-            ).execute()
+            _execute(
+                self._sheets.values().update(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=rng,
+                    valueInputOption="RAW",
+                    body={"values": [PROCESS_LOG_HEADERS]},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
             return
 
         expected_tail = PROCESS_LOG_HEADERS[_PL_RECEIPT_DATE:]
@@ -1006,12 +1203,16 @@ class CashbookClient:
                 f"'{name}'!{_col_letter(_PL_RECEIPT_DATE)}1:"
                 f"{_col_letter(len(PROCESS_LOG_HEADERS) - 1)}1"
             )
-            self._sheets.values().update(
-                spreadsheetId=self._spreadsheet_id,
-                range=tail_range,
-                valueInputOption="RAW",
-                body={"values": [expected_tail]},
-            ).execute()
+            _execute(
+                self._sheets.values().update(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=tail_range,
+                    valueInputOption="RAW",
+                    body={"values": [expected_tail]},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
             return
         if actual_tail != expected_tail:
             raise ProcessLogHeaderError(expected_tail, actual_tail)
@@ -1027,28 +1228,36 @@ class CashbookClient:
         if name not in existing:
             if not write:
                 return
-            self._sheets.batchUpdate(
-                spreadsheetId=self._spreadsheet_id,
-                body={"requests": [{"addSheet": {"properties": {"title": name}}}]},
-            ).execute()
+            _execute(
+                self._sheets.batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"requests": [{"addSheet": {"properties": {"title": name}}}]},
+                ),
+                idempotent=False,
+                sleep=self._sleep,
+            )
             self._sheet_id_cache.clear()
         rng = f"'{name}'!A1:{_col_letter(len(headers) - 1)}1"
-        r = (
-            self._sheets.values()
-            .get(
+        r = _execute(
+            self._sheets.values().get(
                 spreadsheetId=self._spreadsheet_id,
                 range=rng,
-            )
-            .execute()
+            ),
+            idempotent=True,
+            sleep=self._sleep,
         )
         if r.get("values") or not write:
             return
-        self._sheets.values().update(
-            spreadsheetId=self._spreadsheet_id,
-            range=rng,
-            valueInputOption="RAW",
-            body={"values": [headers]},
-        ).execute()
+        _execute(
+            self._sheets.values().update(
+                spreadsheetId=self._spreadsheet_id,
+                range=rng,
+                valueInputOption="RAW",
+                body={"values": [headers]},
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
 
 
 def _col_letter(index: int) -> str:

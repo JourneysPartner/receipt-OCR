@@ -267,6 +267,10 @@ class _FakeSheetService:
         self.tabs.setdefault(title, []).extend([list(row) for row in kwargs["body"]["values"]])
         return _Exec()
 
+    def batchGet(self, **kwargs):  # noqa: N802 - Google Sheets API の名前
+        """使用済みの行と処理管理を 1 回で返す（§7.2）。"""
+        return _Exec({"valueRanges": [{"values": self._read(rng)} for rng in kwargs["ranges"]]})
+
     def update(self, **kwargs):
         title, cells = _split_range(kwargs["range"])
         self._write(title, cells, kwargs["body"]["values"])
@@ -971,8 +975,8 @@ class TestProcessLogColumns:
         sheets = MagicMock()
         cb._sheets = sheets
         cb.find_available_rows = lambda count: [10]
-        cb.get_active_reservations = lambda: {10: [SimpleNamespace(reservation_id="other")]}
-        cb._get_occupied_rows = lambda: set()
+        cb._read_occupied_and_log = lambda: (set(), [])
+        cb._active_from_log = lambda values: {10: [SimpleNamespace(reservation_id="other")]}
         cb.update_reservation_status = MagicMock()
 
         reservations = cb.reserve_rows(

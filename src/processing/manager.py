@@ -72,6 +72,39 @@ def _has_numbered_marks(file_id: str, processed_keys: set[str]) -> bool:
     return False
 
 
+def _timing_value(timings: dict[str, int], key: str) -> str:
+    """所要の 1 段を文にする。呼ばなかった段は `-`（§8）。"""
+    value = timings.get(key)
+    return "-" if value is None else str(int(value))
+
+
+def _file_timing_line(
+    file_name: str,
+    timings: dict[str, int],
+    wait_ms: int,
+    write_ms: int,
+    retries: int,
+) -> str:
+    """1 ファイルの所要の行（§8）。ファイル名と数字だけ（P14）。"""
+    return (
+        f"所要: {file_name} "
+        f"DL={_timing_value(timings, 'download')}ms "
+        f"OCR={_timing_value(timings, 'ocr')}ms "
+        f"画像={_timing_value(timings, 'image')}ms "
+        f"文字={_timing_value(timings, 'text')}ms "
+        f"もう1人={_timing_value(timings, 'second')}ms "
+        f"読み計={_timing_value(timings, 'total')}ms "
+        f"待ち={max(0, int(wait_ms))}ms "
+        f"書き={max(0, int(write_ms))}ms "
+        f"送り直し={retries}"
+    )
+
+
+def _seconds(ms: int) -> str:
+    """ミリ秒を、小数 1 桁の秒にする（§8）。"""
+    return f"{max(0, int(ms)) / 1000:.1f}"
+
+
 class ProcessingManager:
     def __init__(
         self,
@@ -97,6 +130,8 @@ class ProcessingManager:
         self._read_resources_factory = read_resources_factory
         self._second_reader_called_files = 0
         self._second_reader_matched_items = 0
+        # 顧客ごとの (読みの合計 ms, 書きの合計 ms)。customer_timing に使う（§8）。
+        self._customer_file_timings: list[tuple[int, int]] = []
 
     # ── 全顧客処理 ─────────────────────────────────
     def run(self) -> dict:
@@ -404,6 +439,8 @@ class ProcessingManager:
 
     # ── 1顧客の処理 ────────────────────────────────
     def _process_customer(self, cust: CustomerRow) -> CustomerResult:
+        customer_started = time.monotonic()
+        self._customer_file_timings = []
         now_str = datetime.now(JST).isoformat()
         today = datetime.now(JST).strftime("%Y-%m-%d")
 
@@ -486,7 +523,22 @@ class ProcessingManager:
             f"顧客処理完了: {cust.customer_name} → {status_str}",
             extra={"step": "customer_complete"},
         )
+        self._log_customer_timing(customer_started, len(files), workers if parallel else 1)
         return total
+
+    def _log_customer_timing(self, started: float, file_count: int, workers: int) -> None:
+        """顧客ごとの所要の行（§8）。ファイル名と数字だけ（P14）。"""
+        elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
+        read_ms = sum(read for read, _write in self._customer_file_timings)
+        write_ms = sum(write for _read, write in self._customer_file_timings)
+        logger.info(
+            f"所要（顧客）: ファイル={file_count} "
+            f"全体={_seconds(elapsed_ms)}秒 "
+            f"読み合計={_seconds(read_ms)}秒 "
+            f"書き合計={_seconds(write_ms)}秒 "
+            f"並行={workers}",
+            extra={"step": "customer_timing"},
+        )
 
     # ── 読みの並行（§5.3） ────────────────────────────
     def _process_files_parallel(
@@ -993,9 +1045,54 @@ class ProcessingManager:
         has_marks: bool,
         wait_ms: int,
     ) -> CustomerResult:
+        """読みの結果から書き終えるまでの所要を測り、file_timing を 1 行出す（§8）。
+
+        中身は今までどおり `_book_file_dual_body`。例外はそのまま上げる
+        （例外のときの所要の行は出さない。§8 で任意）。
+        """
+        started = time.monotonic()
+        result = self._book_file_dual_body(
+            file,
+            reading,
+            cb,
+            processed_keys,
+            today,
+            now,
+            known=known,
+            has_marks=has_marks,
+            wait_ms=wait_ms,
+        )
+        write_ms = max(0, int((time.monotonic() - started) * 1000))
+        timings = reading.timings_ms or {}
+        self._customer_file_timings.append((int(timings.get("total", 0)), write_ms))
+        logger.info(
+            _file_timing_line(
+                reading.file.file_name,
+                timings,
+                wait_ms,
+                write_ms,
+                reading.rate_retries,
+            ),
+            extra={"step": "file_timing"},
+        )
+        return result
+
+    def _book_file_dual_body(
+        self,
+        file: DriveFile,
+        reading: FileReading,
+        cb: CashbookClient,
+        processed_keys: set[str],
+        today: str,
+        now: str,
+        *,
+        known: list[ReceiptSource],
+        has_marks: bool,
+        wait_ms: int,
+    ) -> CustomerResult:
         """読みの結果から、判定・重複・予約・書き・rename を行う（主スレッドだけ）。
 
-        `wait_ms` は §8 の所要ログ（第 4 歩）で使う。この歩では使わない。
+        `wait_ms` は §8 の所要ログで使う（並行 1 本では 0）。
         """
         result = CustomerResult()
         # 書き込み・判断は、ダウンロードした実体（読みの係が返したもの）で今までどおり行う。

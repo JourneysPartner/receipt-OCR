@@ -557,6 +557,7 @@ gcloud run jobs execute receipt-ocr-job --region=asia-northeast1
 | `AI_PROMPT_VERSION` | | v3 | 指示文の版（`v1` / `v2` / `v3`） |
 | `AI_THINKING_LEVEL` | | low | 主の読み手の考える量（`minimal` / `low` / `medium` / `high` / `none`） |
 | `AI_FLOW` | | dual | 本番の流れ（`text_first` / `dual`） |
+| `READ_WORKERS` | | 1 | 読みの並行の本数（1〜8）。`AI_FLOW=dual` のときだけ効き、比較では無視 |
 | `AI_SECOND_READER` | | gemini-3.8-flash | 形 B のもう 1 人の読み手（`gemini-` の型名か `型名@考える量`、`none` で切） |
 | `AI_CONFIDENCE_THRESHOLD` | | 0.7 | 信頼度閾値 |
 | `RESERVATION_TTL_MINUTES` | | 30 | 予約有効期限(分) |
