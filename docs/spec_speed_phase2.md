@@ -447,3 +447,13 @@ go-job は 3 歩。1 歩ごとに全テストと ruff（`ruff check`・`ruff for
 気づき: 元の「入力用」は途中に空き行があり、新しい行は上の空き行から順に入る（今の 1 行ずつの道と同じ動き）。
 
 残り: §10 の 5（既定の切り替え＝`READ_WORKERS` 4・`WRITE_GROUP_FILES` 10・`--memory=1Gi`。利用者の了解で、別のコミット）→ 6（片付け）。§12.3 の La・Lb は小さな直しの候補。
+
+### 12.5 既定の切り替え・片付け（2026-11-29 23:4x）
+
+利用者の了解で、既定を `READ_WORKERS=4`・`WRITE_GROUP_FILES=10`（`src/config.py` の「無し・空」のときの値。go-job 1 回）、ジョブのメモリを `--memory=1Gi`（`deploy.yml`）にした。`AppConfig` を直接作るときの既定は 1・1 のまま。比較（`RUN_MODE=compare`）は 1・1 のまま。main `f45447d`（`deploy.yml`・`.env.example`）・`dbfd2d0`（既定とテスト・README）。main で 1450 passed・1 xfailed、ruff 2 種とも問題なし。CI と Deploy to Cloud Run は `dbfd2d0` で成功。
+
+本番での確かめ: 環境変数を足さない検証（`receipt-ocr-job-nzv4m`、`RUN_MODE=validate`・テスト顧客）の `ai_config` が `並行=4 まとめ=10`、完了。ジョブのメモリの表示は見ていない。
+
+片付け（利用者の了解）: 試し用の 6 タブ（`…_試し1129`・`…_試し1129b`）を消した（消した後も元の 3 タブの照合値は同じ）。worktree `receipt-20261129-speed-phase1`・`receipt-20261129-speed-phase2` とブランチ `go/speed-phase1`（`e3b7c22`）・`go/speed-phase2`（`dbfd2d0`）を消した（どちらも `origin/main` に入っている）。
+
+残り: §12.3 の La・Lb（小さな直しの候補）。全顧客での最初の本番の実行で `customer_timing`・`group_timing`・`sheets_retry` を見る。戻すときは実行の環境変数で `READ_WORKERS=1`（まとめも効かなくなる）。
