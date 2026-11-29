@@ -534,6 +534,28 @@ function detectorProfileSamples_(sheet, formatRow) {
   return samples;
 }
 
+/**
+ * 標本のうち、日付の列が空でない行。1行も無ければ標本をそのまま返す。
+ *
+ * 明細1行＋合計行（日付が空・金額あり）のファイルは、標本2行のうち型の
+ * 合う1行で過半数に届かず形式不明になっていた。日付の無い行は、どの形式
+ * でも取引の型の見本にならない（合計行・会員値引の行）。「空でない」だけを
+ * 見て、日付として読めるかは見ない ── 読めない文字の行は標本に残し、型の
+ * 合わない行として数える（今までどおり）。
+ *
+ * @param {!Array<!Array<*>>} samples detectorProfileSamples_ の戻り値
+ * @param {!Object} formatRow
+ * @return {!Array<!Array<*>>}
+ */
+function detectorDatedSamples_(samples, formatRow) {
+  var dateIndex = parserDateColumnIndex_(formatRow);
+  if (dateIndex < 0) return samples;
+  var dated = samples.filter(function(row) {
+    return !isParserBlank_(row[dateIndex]);
+  });
+  return dated.length > 0 ? dated : samples;
+}
+
 function matchesColumnProfile(sheet, formatRow) {
   var profile = formatRow && formatRow.columnProfile;
   if (!profile) return null;
@@ -541,6 +563,8 @@ function matchesColumnProfile(sheet, formatRow) {
   var samples = detectorProfileSamples_(sheet, formatRow);
   if (!samples.length) return false;
 
+  // 幅は今までどおり全部の標本から数える。日付の無い行を除いて数えると、
+  // 右へはみ出した合計行を見落として別の形式に当たる（S6）。
   var width = detectorTableWidth_(rows, formatRow.headerRow, samples);
   if (width < profile.minColumns) return false;
   // 実装差戻し#27：列数の上限。同一発行元の幅違い変種（7/8/9列）を
@@ -551,13 +575,16 @@ function matchesColumnProfile(sheet, formatRow) {
   // 欠けた少数の行が混ざる（例：三井住友系の「キャッシュバック（ポイント
   // 交換）」は金額列が空）。全標本一致を求めると実ファイルが1行で不成立に
   // なるため、過半数で判定する。誤った形式は過半数を取れない。
-  var conforming = samples.filter(function(row) {
+  // 過半数は日付のある標本だけで数える。日付の無い行（合計行など）を
+  // 分母に入れると、明細1行＋合計行のファイルが1形式にも当たらない。
+  var judged = detectorDatedSamples_(samples, formatRow);
+  var conforming = judged.filter(function(row) {
     return profile.columns.every(function(column) {
       if (!column.required) return true;
       return parserCellMatchesType_(row[column.index], column.type);
     });
   }).length;
-  return conforming * 2 > samples.length;
+  return conforming * 2 > judged.length;
 }
 
 /**

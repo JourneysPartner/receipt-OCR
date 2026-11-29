@@ -425,7 +425,8 @@ function installSmbcXlsxFormat() {
       excludeWhenDateAndAmountEmpty: true,
       rules: [
         {id: 'smbc_deposit', target: 'cell', column: 'B', match: 'contains', value: 'ご入金'},
-        {id: 'smbc_total', target: 'row', match: 'contains', value: '合計', onlyWhenDateEmpty: true}
+        {id: 'smbc_total', target: 'row', match: 'contains', value: '合計', onlyWhenDateEmpty: true},
+        SMBC_MEMBER_RULE_
       ]
     },
     countTotalRule: {count: {source: 'none'}, total: {source: 'none'}, totalScope: 'all'},
@@ -464,7 +465,48 @@ var DOCOMO_DEPOSIT_RULE_ = Object.freeze({id: 'deposit', target: 'cell', column:
   match: 'contains', value: 'ご入金'});
 var DOCOMO_DEPOSIT_FORMAT_IDS_ = Object.freeze(['docomo_family', 'docomo_family_x11']);
 
+/**
+ * 三井住友系の家族カードの「会員の見出し行」を取引にしない規則（第3段）。
+ * 明細の途中に、1行目と同じ形の行（A＝`氏名 様`、B＝番号、C＝カード名）が入る。
+ *
+ * **A列（日付の列）の`様`だけを見る。**行全体で見ると、店名に`様`を含み
+ * 日付の読めない本物の取引を黙って落とす。Aに`様`があり日付として読めない
+ * 行は、取引である見込みが無い（取引ならAは日付）。
+ */
+var SMBC_MEMBER_RULE_ = Object.freeze({id: 'member', target: 'cell', column: 'A',
+  match: 'contains', value: '様', onlyWhenDateEmpty: true});
+var SMBC_MEMBER_FORMAT_IDS_ = Object.freeze(
+  ['smbc_family_x6', 'smbc_family_x7', 'smbc_family_x8', 'smbc_family_x9']);
+
 var ANNOTATED_FORMAT_SPECS_ = [
+  {
+    // 三井住友系の6列（用途の列なし）。1行目は氏名行で見出しの行が無い
+    // 「仕入れ専用」のファイルがこの形。用途の列を1つ足した予備の形は
+    // 判定の語が`様`だけなので作られない（`spec_purchase_only.md` §2.3）。
+    formatId: 'smbc_family_x6', formatName: '三井住友系Excel（6列・用途の列なし）',
+    fileTypes: ['xlsx'],
+    keywordRule: {allOf: [{maxRow: 1, keywords: ['様'], minMatch: 1}]},
+    headerRow: 1, dataStartRow: 2,
+    dateColumn: 'A', merchantColumn: 'B', amountColumn: 'C',
+    // C(ご利用金額)が空欄の行はF(当月支払額)を見る。キャッシュバックの
+    // 行はカード明細側の仕様でCが空になる。
+    amountFallbackColumn: 'F',
+    columnProfile: {minColumns: 6, maxColumns: 6, sampleRows: 5, columns: [
+      {index: 0, type: 'date', required: true},
+      {index: 1, type: 'text', required: true},
+      {index: 2, type: 'number', required: true}
+    ]},
+    exclusionRule: {excludeRowRanges: [{from: 1, to: 1}], excludeWhenDateAndAmountEmpty: true,
+      rules: [{id: 'deposit', target: 'cell', column: 'B', match: 'contains', value: 'ご入金'},
+              {id: 'total', target: 'row', match: 'contains', value: '合計', onlyWhenDateEmpty: true},
+              SMBC_MEMBER_RULE_]},
+    countTotalRule: {count: {source: 'none'}, total: {source: 'none'}, totalScope: 'all'},
+    cardNameRule: {sources: [{kind: 'folderName'}, {kind: 'cell', row: 1, column: 3}, {kind: 'sheetName', pattern: '^([^0-9]+?)\\s*[0-9]{4,}'}]},
+    billingRule: {sources: [
+      {id: 'fn_ym', kind: 'fileName', pattern: '(20\\d{2})[-_年/]?(0[1-9]|1[0-2])月?',
+        groups: {year: 1, month: 2}, yearDigits: 4, means: 'payment', offsetMonths: 1}
+    ]}
+  },
   {
     formatId: 'smbc_family_x7', formatName: '三井住友系Excel（7列・用途G）',
     fileTypes: ['xlsx'],
@@ -481,7 +523,8 @@ var ANNOTATED_FORMAT_SPECS_ = [
     ]},
     exclusionRule: {excludeRowRanges: [{from: 1, to: 1}], excludeWhenDateAndAmountEmpty: true,
       rules: [{id: 'deposit', target: 'cell', column: 'B', match: 'contains', value: 'ご入金'},
-              {id: 'total', target: 'row', match: 'contains', value: '合計', onlyWhenDateEmpty: true}]},
+              {id: 'total', target: 'row', match: 'contains', value: '合計', onlyWhenDateEmpty: true},
+              SMBC_MEMBER_RULE_]},
     countTotalRule: {count: {source: 'none'}, total: {source: 'none'}, totalScope: 'all'},
     cardNameRule: {sources: [{kind: 'folderName'}, {kind: 'cell', row: 1, column: 3}, {kind: 'sheetName', pattern: '^([^0-9]+?)\\s*[0-9]{4,}'}]},
     billingRule: {sources: [
@@ -505,7 +548,8 @@ var ANNOTATED_FORMAT_SPECS_ = [
     ]},
     exclusionRule: {excludeRowRanges: [{from: 1, to: 1}], excludeWhenDateAndAmountEmpty: true,
       rules: [{id: 'deposit', target: 'cell', column: 'B', match: 'contains', value: 'ご入金'},
-              {id: 'total', target: 'row', match: 'contains', value: '合計', onlyWhenDateEmpty: true}]},
+              {id: 'total', target: 'row', match: 'contains', value: '合計', onlyWhenDateEmpty: true},
+              SMBC_MEMBER_RULE_]},
     countTotalRule: {count: {source: 'none'}, total: {source: 'none'}, totalScope: 'all'},
     cardNameRule: {sources: [{kind: 'folderName'}, {kind: 'cell', row: 1, column: 3}, {kind: 'sheetName', pattern: '^([^0-9]+?)\\s*[0-9]{4,}'}]},
     billingRule: {sources: [
@@ -871,6 +915,30 @@ var ANNOTATED_FORMAT_SPECS_ = [
       {id: 'fn_ym', kind: 'fileName', pattern: '(20\\d{2})[-_]?(0[1-9]|1[0-2])',
         groups: {year: 1, month: 2}, yearDigits: 4, means: 'payment', offsetMonths: 1}
     ]}
+  },
+  {
+    // イオン系の10列。9列（aeon_x9）と同じ並びで、用途の列だけが J に増える。
+    formatId: 'aeon_x10', formatName: 'イオン系Excel（10列・数値YYMMDD・用途J）',
+    fileTypes: ['xlsx'],
+    keywordRule: {allOf: [{maxRow: 8,
+      keywords: ['ご利用カード', 'ご利用明細', 'ご利用日', 'ご利用先', 'ご利用金額'], minMatch: 5}]},
+    headerRow: 8, dataStartRow: 9,
+    dateColumn: 'A', merchantColumn: 'C', amountColumn: 'G', purposeColumn: 'J',
+    columnProfile: {minColumns: 10, maxColumns: 10, sampleRows: 5, columns: [
+      {index: 0, type: 'date', required: true},
+      {index: 2, type: 'text', required: true},
+      {index: 6, type: 'number', required: true}
+    ]},
+    cardNameRule: {sources: [{kind: 'folderName'}, {kind: 'cell', row: 1, column: 2}, {kind: 'sheetName', pattern: '^([^0-9]+?)\\s*[0-9]{4,}'}]},
+    // 末尾に列構成の違う「分割・ボーナス払い明細」が続く。見出しで打ち切る
+    // （下に取引がある月は5.3 M11が取り残しとして知らせる）。
+    sectionBreakRule: {patterns: ['分割・ボーナス払い明細']},
+    exclusionRule: {excludeRowRanges: [{from: 1, to: 8}], excludeWhenDateAndAmountEmpty: true, rules: []},
+    countTotalRule: {count: {source: 'none'}, total: {source: 'none'}, totalScope: 'all'},
+    billingRule: {sources: [
+      {id: 'fn_ym', kind: 'fileName', pattern: '(20\\d{2})[-_]?(0[1-9]|1[0-2])',
+        groups: {year: 1, month: 2}, yearDigits: 4, means: 'payment', offsetMonths: 1}
+    ]}
   }
 ];
 
@@ -1044,6 +1112,99 @@ function installDocomoDepositRules() {
     wanted[formatId] = rule;
   });
   return patchFormatField_('exclusionRule', wanted, 'ENHANCEMENT');
+}
+
+/** 第3段で足す新しい形式。この順に投入する。 */
+var PHASE3_NEW_FORMAT_IDS_ = Object.freeze(['aeon_x10', 'smbc_family_x6']);
+
+/**
+ * 第3段の形式と規則をカード形式マスターへ入れる。既定は見るだけ（何も書かない）。
+ *
+ * **同じ形式IDを二重に入れない。**有効・無効を問わず1行でもあれば
+ * `ALREADY_EXISTS` にする ── 画面で無効にした形式を勝手に戻さない。
+ * 規則 `member` は**本番に入っている今の定義に足す**（コードの定義で
+ * 置き換えない）。`installDocomoDepositRules` と同じ考えで、画面から
+ * 登録した形式や後付けの重なった定義を壊さない。
+ *
+ * @param {boolean=} apply true のときだけ書く
+ * @return {{apply:boolean, formats:!Array<!Object>, memberRule:!Array<!Object>}}
+ */
+function installPhase3Formats(apply) {
+  loadSettingsFromProperties();
+  var doApply = apply === true;
+  var result = {apply: doApply, formats: [], memberRule: []};
+
+  PHASE3_NEW_FORMAT_IDS_.forEach(function(formatId) {
+    var spec = ANNOTATED_FORMAT_SPECS_.filter(function(entry) {
+      return entry.formatId === formatId;
+    })[0];
+    // 有効・無効を問わず全部の版を見る。
+    if (loadFormatDefinitions({formatId: formatId}).length) {
+      result.formats.push({formatId: formatId, action: 'ALREADY_EXISTS'});
+      return;
+    }
+    if (!doApply) {
+      result.formats.push({formatId: formatId, action: 'WOULD_INSTALL'});
+      return;
+    }
+    var installed = installCardFormat(Object.assign(
+      {parserKind: 'generic', version: 1, revisionReason: 'NEW'}, spec));
+    result.formats.push({formatId: formatId, action: 'INSTALLED',
+      version: installed.version, rowNumber: installed.rowNumber});
+  });
+  // 手順3は手順2の書込の直後に読む。取込のあいだだけ覚える一覧が
+  // 残っていれば、入れたばかりの形式を見落とす。
+  if (doApply) forgetFormatDefinitions_();
+
+  var wanted = Object.create(null);
+  SMBC_MEMBER_FORMAT_IDS_.forEach(function(formatId) {
+    var current = loadFormatDefinitions({formatId: formatId, enabled: true})[0];
+    if (!current) {
+      result.memberRule.push({formatId: formatId, action: 'NOT_INSTALLED'});
+      return;
+    }
+    if (current.valid !== true) {
+      result.memberRule.push({formatId: formatId, action: 'INVALID_DEFINITION'});
+      return;
+    }
+    var currentRules = current.exclusionRule && Array.isArray(current.exclusionRule.rules) ?
+      current.exclusionRule.rules : [];
+    if (currentRules.some(function(entry) {
+      return entry && entry.id === SMBC_MEMBER_RULE_.id;
+    })) {
+      result.memberRule.push({formatId: formatId, action: 'ALREADY_SET'});
+      return;
+    }
+    // 今の定義を深く写し、末尾に member を足したものを「あるべき値」にする。
+    var rule = JSON.parse(JSON.stringify(current.exclusionRule || {}));
+    rule.rules = Array.isArray(rule.rules) ? rule.rules : [];
+    rule.rules.push(Object.assign({}, SMBC_MEMBER_RULE_));
+    if (!doApply) {
+      result.memberRule.push({formatId: formatId, action: 'WOULD_ADD'});
+      return;
+    }
+    wanted[formatId] = rule;
+    result.memberRule.push({formatId: formatId, action: 'ADDED'});
+  });
+
+  if (doApply && Object.keys(wanted).length) {
+    var patched = patchFormatField_('exclusionRule', wanted, 'ENHANCEMENT');
+    patched.forEach(function(entry) {
+      var slot = result.memberRule.filter(function(item) {
+        return item.formatId === entry.formatId;
+      })[0];
+      if (!slot) return;
+      if (entry.skipped) {
+        slot.action = entry.skipped;
+        return;
+      }
+      slot.version = entry.version;
+    });
+    forgetFormatDefinitions_();
+  }
+
+  Logger.log(JSON.stringify(result, null, 2));
+  return result;
 }
 
 /**

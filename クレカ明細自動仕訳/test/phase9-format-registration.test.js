@@ -4475,7 +4475,8 @@ module.exports = ({test, assert, gas}) => {
     const world = collWorld(), result = world.preview();
     const dropped = result.warnings.find((item) => item.code === 'RULES_NOT_INHERITED');
     assert.deepEqual(collPlain(dropped.detail), [{id: 'deposit', target: 'cell', column: 'B',
-      match: 'contains', value: 'ご入金'}]);
+      match: 'contains', value: 'ご入金'}, {id: 'member', target: 'cell', column: 'A',
+      match: 'contains', value: '様'}]);
     const context = {customerId: 'C001', fileId: 'coll_target', fileName: world.fileName};
     const derived = gas.call('formatDerivedSpec_', [context, {fileType: 'xlsx'}, world.sheet,
       world.answers, {exclusionRule: {rules: [{}]}}, {amountCandidates: []}, null]);
