@@ -26,6 +26,7 @@ from src.config import (
     TemplateConfig,
 )
 from src.models import ProcessStatus
+from src.processing.duplicates import SAME_FILE_DUPLICATE_NOTE
 from src.processing.manager import ProcessingManager
 from src.sheets.client import AI_LOG_HEADERS, PROCESS_LOG_HEADERS, CashbookClient
 from tests.test_manager_parallel import (
@@ -450,6 +451,7 @@ def _u9_setup() -> tuple[list, dict]:
         _file("g-auto", "auto.jpg"),
         _file("g-review", "review.jpg"),
         _file("g-second", "second.jpg"),
+        _file("g-samedup", "same-dup.jpg"),
         _file("g-review-amount", "review-amount.jpg"),
         _file("g-dlfail", "dlfail.jpg"),
         _file("g-marked", "marked.jpg"),
@@ -466,6 +468,7 @@ def _u9_setup() -> tuple[list, dict]:
         _file("g-reread", "reread.jpg"),
     ]
     auto = _item("2031-02-01", 1200)
+    same_dup_item = _item("2031-02-25", 650)
     scripts = {
         "g-auto": _script(image=[auto], text=[auto]),
         "g-review": _script(
@@ -476,6 +479,11 @@ def _u9_setup() -> tuple[list, dict]:
             image=[_item("2031-02-03", 800)],
             text=[_item("2031-02-03", 1800)],
             second=[_item("2031-02-03", 800)],
+        ),
+        # 同じファイルの中に同じ内容の明細が 2 枚（2 枚目の O 列に注記）
+        "g-samedup": _script(
+            image=[same_dup_item, same_dup_item],
+            text=[same_dup_item, same_dup_item],
         ),
         # 日付だけ食い違う → M 列に金額（1000）を書く要確認の行
         "g-review-amount": _script(
@@ -507,8 +515,8 @@ def _u9_setup() -> tuple[list, dict]:
         "g-imageempty": _script(image=[], text=[_item("2031-02-08", 400)]),
         "g-bothempty": _script(),
         "g-reread": _script(
-            image=[_item("2031-02-12", 300), _item("2031-02-13", 200)],
-            text=[_item("2031-02-12", 300), _item("2031-02-13", 200)],
+            image=[_item("2031-02-12", 300), _item("2031-02-01", 1200)],
+            text=[_item("2031-02-12", 300), _item("2031-02-01", 1200)],
         ),
     }
     return files, scripts
@@ -557,15 +565,37 @@ class TestU9SameContentForEveryGroupSize:
 
         # 比較が空で通らないこと（M 列の金額・重複・rename が出ている）
         cashbook = runs[10].fake.tabs["入力用"]
-        assert any(1000 in row for row in cashbook)
+        # M 列の金額は、その要確認の行（日付 2031-02-10・日付要確認）にだけ入る。
+        review_amount_row = next(
+            row
+            for row in cashbook
+            if row[1] == "2031-02-10" and str(row[10]).startswith("※日付要確認")
+        )
+        assert review_amount_row[12] == 1000
         assert any(
             name == "rename_file_as_duplicate" for name, _file_id, _extra in _drive_calls(runs[10])
         )
         assert runs[1].result.skipped > 0
-        # 前の回の印があるファイルの要確認の行は、M 列を書かない
-        reread_row = next(row for row in cashbook if row[1] == "2031-02-13")
+
+        # 同じファイルの中の重複: 2 枚目の行だけ O 列に注記。
+        samedup_rows = [row for row in cashbook if "g-samedup" in str(row[0])]
+        assert len(samedup_rows) == 2
+        assert [row[14] for row in samedup_rows].count(SAME_FILE_DUPLICATE_NOTE) == 1
+
+        # 前の回の印があるファイルの要確認の行は M 列を書かず、別ファイルの重複の
+        # 注記を O 列に入れる（duplicate の記録は作らない）。
+        reread_row = next(
+            row
+            for row in cashbook
+            if row[1] == "2031-02-01" and str(row[10]).startswith("※再読取要確認")
+        )
         assert reread_row[12] == ""
         assert str(reread_row[10]).startswith("※再読取要確認")
+        assert "別のファイルに同じ内容の明細があります（重複元 auto.jpg 1 枚目）" in reread_row[14]
+        assert not any(
+            row[0] == "g-reread" and row[5] == ProcessStatus.DUPLICATE.value
+            for row in runs[10].fake.tabs["処理管理"][1:]
+        )
 
 
 def _low_confidence_corrector():
@@ -624,40 +654,38 @@ class TestU9LowConfidence:
 
 
 class TestU10WriteRequestsPerGroup:
-    def test_five_or_fewer_writes_per_group_with_a_flush_before_a_skipped_file(
-        self, monkeypatch, fixed_time
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_five_or_fewer_writes_per_group_with_the_u9_files(
+        self, monkeypatch, fixed_time, workers
     ):
-        files = [_file(f"u10-{index}", f"u10-{index}.jpg") for index in range(6)]
-        files.insert(3, _file("u10-marked", "marked.jpg"))
-        scripts = {
-            file.file_id: _script(
-                image=[_item(f"2031-05-{index + 1:02d}", 300)],
-                text=[_item(f"2031-05-{index + 1:02d}", 300)],
-            )
-            for index, file in enumerate(files)
-            if file.file_id != "u10-marked"
-        }
-        fake = FakeSheets(seeded_log=[_log_row("u10-marked", -1, ProcessStatus.SUCCESS.value)])
+        files, scripts = _u9_setup()
+        fake = FakeSheets(seeded_log=_seeded_log())
+        per_group: list[int] = []
+
+        def setup(manager, _cb) -> None:
+            original = manager._commit_group
+
+            def commit(plans, cb):
+                before = len(fake.write_requests())
+                result = original(plans, cb)
+                per_group.append(len(fake.write_requests()) - before)
+                return result
+
+            manager._commit_group = commit
 
         run = _run_group(
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=fake,
+            setup=setup,
         )
 
         groups = _messages(run.logs, "group_timing")
-        assert len(groups) == 2  # 印のファイルの前で組が切れる
-        writes = fake.write_requests()
-        assert len(writes) <= 5 * len(groups)
-        assert len(writes) >= len(groups)
-        # 1 組の内訳: 予約の追記・数式の写し・行＋written・AIログ・完了 × 2 組
-        breakdown = fake.request_kinds()
-        assert breakdown["append"] == 4  # 予約 2 + AI 詳細ログ 2
-        assert breakdown["copy"] == 2
-        assert breakdown["values.batchUpdate"] == 4  # 行＋written 2 + 完了 2
-        assert sum(breakdown.values()) == 10
+        # `:-1` のファイル・使えない MIME・重複の元が同じ組にいる所で組が切れる。
+        assert len(groups) == len(per_group) >= 3
+        assert all(count <= 5 for count in per_group)
 
 
 # ── U11: 状態の順 ────────────────────────────────────────
@@ -675,7 +703,7 @@ class TestU11StatusOrder:
             for index, file in enumerate(files)
         }
         fake = FakeSheets()
-        _run_group(
+        run = _run_group(
             monkeypatch,
             Scenario(files, scripts),
             group=3,
@@ -685,9 +713,11 @@ class TestU11StatusOrder:
 
         requests = fake.requests
         log = fake.tabs["処理管理"]
+        remembered = run.cb._reservation_rows
         assert len(log) == 1 + len(files)
         for index, row in enumerate(log[1:], start=2):
             rid = row[10]
+            cashbook_row = int(row[6])
             assert row[5] == ProcessStatus.SUCCESS.value
 
             append_index = next(
@@ -700,17 +730,44 @@ class TestU11StatusOrder:
                 for i, entry in enumerate(requests)
                 if i > append_index and entry["kind"] == "batchGet"
             )
-            written_index = next(
+            # この予約の行の値を書く要求（A 列は必ず書く）。
+            row_value_index = next(
                 i
                 for i, entry in enumerate(requests)
-                if i > verify_index
-                and entry["kind"] == "values.batchUpdate"
+                if entry["kind"] == "values.batchUpdate"
+                and any(item["range"] == f"'入力用'!A{cashbook_row}" for item in entry["data"])
+            )
+            written_indexes = [
+                i
+                for i, entry in enumerate(requests)
+                if entry["kind"] == "values.batchUpdate"
                 and any(
                     item["range"] == f"'処理管理'!F{index}"
                     and item["values"] == [[ProcessStatus.WRITTEN.value]]
                     for item in entry["data"]
                 )
-            )
+            ]
+            if rid in remembered:
+                # 覚えている予約 ID の `written` は、行の値と同じ 1 回の要求。
+                assert written_indexes == [row_value_index]
+                written_index = row_value_index
+            else:
+                # 覚えの無い予約 ID の `written` は、行の値より前。
+                assert written_indexes
+                written_index = written_indexes[0]
+                assert written_index < row_value_index
+
+            # 行の値より前に、この予約の完了（success）を書いていない。
+            for i, entry in enumerate(requests[:row_value_index]):
+                assert not (
+                    entry["kind"] == "values.batchUpdate"
+                    and any(
+                        item["range"] == f"'処理管理'!F{index}"
+                        and item["values"] == [[ProcessStatus.SUCCESS.value]]
+                        for item in entry["data"]
+                    )
+                ), f"行より前に完了: {rid}"
+
             final_index = next(
                 i
                 for i, entry in enumerate(requests)
@@ -723,9 +780,6 @@ class TestU11StatusOrder:
                 )
             )
             assert append_index < verify_index < written_index < final_index
-            # 行の値と written は同じ 1 回の要求
-            data = requests[written_index]["data"]
-            assert any(item["range"].startswith("'入力用'!") for item in data)
 
 
 # ── U12: 止まる所 ────────────────────────────────────────
@@ -741,6 +795,23 @@ def _u12_files() -> tuple[list, dict]:
         for index, file in enumerate(files)
     }
     return files, scripts
+
+
+def _failing_request_index(fake: FakeSheets, where: str) -> int:
+    """U12 で失敗させた要求の、`fake.requests` の中の位置。"""
+    if where == "reserve":
+        indexes = [
+            i
+            for i, entry in enumerate(fake.requests)
+            if entry["kind"] == "append" and entry["sheet"] == "処理管理"
+        ]
+        return indexes[1]
+    if where == "verify":
+        return [i for i, entry in enumerate(fake.requests) if entry["kind"] == "batchGet"][3]
+    if where == "formula":
+        return [i for i, entry in enumerate(fake.requests) if entry["kind"] == "copy"][1]
+    # 1 組目の行＋written（1 つ目）、1 組目の完了（2 つ目）、2 組目の行＋written（3 つ目）
+    return [i for i, entry in enumerate(fake.requests) if entry["kind"] == "values.batchUpdate"][2]
 
 
 class TestU12StoppingPoints:
@@ -772,6 +843,10 @@ class TestU12StoppingPoints:
         )
 
         assert run.error is boom
+        # 失敗した要求より後に、Sheets への書き込みの要求が 1 つも無い。
+        fail_index = _failing_request_index(fake, where)
+        after = fake.requests[fail_index + 1 :]
+        assert [entry for entry in after if entry["kind"] in WRITE_KINDS] == []
         # 前の組（3 本）は書き終えている
         assert len(_messages(run.logs, "group_timing")) == 1
         assert len(_messages(run.logs, "file_timing")) == 3
@@ -783,8 +858,11 @@ class TestU12StoppingPoints:
         assert ProcessStatus.SUCCESS.value not in statuses[3:]
         assert _thread_names() == []
 
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
     @pytest.mark.parametrize("where", ["reserve", "verify", "formula", "rows"])
-    def test_no_rename_or_description_for_the_stopped_group(self, monkeypatch, fixed_time, where):
+    def test_no_rename_or_description_for_the_stopped_group(
+        self, monkeypatch, fixed_time, workers, where
+    ):
         files, scripts = _u12_files()
         fake = FakeSheets()
         boom = RuntimeError("見本の書きの失敗")
@@ -801,20 +879,24 @@ class TestU12StoppingPoints:
             monkeypatch,
             Scenario(files, scripts),
             group=3,
-            workers=4,
+            workers=workers,
             fake=fake,
             allow_error=True,
         )
 
         assert run.error is boom
+        fail_index = _failing_request_index(fake, where)
+        after = fake.requests[fail_index + 1 :]
+        assert [entry for entry in after if entry["kind"] in WRITE_KINDS] == []
         assert "u12-3" not in _drive_file_ids(run)
         assert "u12-4" not in _drive_file_ids(run)
         assert "u12-5" not in _drive_file_ids(run)
 
 
 class TestU12PendingPlansAreDropped:
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
     def test_a_reading_exception_drops_the_plans_that_were_not_written(
-        self, monkeypatch, fixed_time
+        self, monkeypatch, fixed_time, workers
     ):
         files = [_file(f"u12e-{index}", f"u12e-{index}.jpg") for index in range(4)]
         scripts = {
@@ -832,7 +914,7 @@ class TestU12PendingPlansAreDropped:
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=fake,
             allow_error=True,
         )
@@ -859,6 +941,16 @@ def _u13_setup() -> tuple[list, dict]:
     return files, scripts
 
 
+def _u13_duplicate_setup() -> tuple[list, dict]:
+    """U13 の最後に、1 本目と同じ証憑のファイルを 1 つ足す（説明欄・【重複】用）。"""
+    files, scripts = _u13_setup()
+    files = files + [_file("u13-dup", "u13-dup.jpg")]
+    dup_item = _item("2031-08-01", 500)
+    scripts = dict(scripts)
+    scripts["u13-dup"] = _script(image=[dup_item], text=[dup_item])
+    return files, scripts
+
+
 def _row_value_requests(fake: FakeSheets) -> list[dict]:
     return [
         entry
@@ -869,20 +961,21 @@ def _row_value_requests(fake: FakeSheets) -> list[dict]:
 
 
 class TestU13Continues:
-    def test_an_ai_log_failure_does_not_stop_the_group(self, monkeypatch, fixed_time):
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_an_ai_log_failure_does_not_stop_the_group(self, monkeypatch, fixed_time, workers):
         files, scripts = _u13_setup()
         serial = _run_group(
             monkeypatch,
             Scenario(files, scripts),
             group=1,
-            workers=4,
+            workers=workers,
             fake=FakeSheets(),
         )
         normal = _run_group(
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=FakeSheets(),
         )
         fake = FakeSheets()
@@ -891,7 +984,7 @@ class TestU13Continues:
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=fake,
         )
 
@@ -908,13 +1001,16 @@ class TestU13Continues:
         assert "見本商店" not in messages[0]
         assert "500" not in messages[0]
 
-    def test_a_final_status_failure_still_renames_and_describes(self, monkeypatch, fixed_time):
-        files, scripts = _u13_setup()
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_a_final_status_failure_still_renames_and_describes(
+        self, monkeypatch, fixed_time, workers
+    ):
+        files, scripts = _u13_duplicate_setup()
         serial = _run_group(
             monkeypatch,
             Scenario(files, scripts),
             group=1,
-            workers=4,
+            workers=workers,
             fake=FakeSheets(),
         )
         fake = FakeSheets()
@@ -923,23 +1019,34 @@ class TestU13Continues:
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=fake,
         )
 
         assert broken.error is None
         assert _drive_calls(broken) == _drive_calls(serial)
-        # 状態は written のまま（処理済みの印として数えられる）
-        assert [row[5] for row in fake.tabs["処理管理"][1:]] == [ProcessStatus.WRITTEN.value] * 5
+        # 行の 5 本は written のまま（処理済みの印として数えられる）。
+        # 重複の記録は duplicate のまま（完了の状態は行にだけ書く）。
+        assert [row[5] for row in fake.tabs["処理管理"][1:]] == [
+            ProcessStatus.WRITTEN.value
+        ] * 5 + [ProcessStatus.DUPLICATE.value]
         assert len(fake.tabs["AI詳細ログ"]) == 1 + 5
         assert len(fake.data_rows()) == 5
         messages = _messages(broken.logs, "group_final_status_error")
         assert messages == ["完了の状態にできない（まとめ）: 明細=5 RuntimeError"]
         assert "見本商店" not in messages[0]
         assert "500" not in messages[0]
+        # 重複の説明欄と【重複】も、完了の状態の失敗に関係なく行う。
+        calls = _drive_calls(broken)
+        assert ("rename_file_as_duplicate", "u13-dup", ()) in calls
+        assert any(
+            name == "append_description_lines" and file_id == "u13-dup"
+            for name, file_id, _extra in calls
+        )
 
-    def test_rename_happens_after_the_final_status_attempt(self, monkeypatch, fixed_time):
-        files, scripts = _u13_setup()
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_rename_happens_after_the_final_status_attempt(self, monkeypatch, fixed_time, workers):
+        files, scripts = _u13_duplicate_setup()
         fake = FakeSheets()
         fake.final_status_failures = [RuntimeError("見本の状態失敗")]
         marks: list[bool] = []
@@ -963,7 +1070,7 @@ class TestU13Continues:
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=fake,
             setup=setup,
         )
@@ -971,13 +1078,15 @@ class TestU13Continues:
         assert run.error is None
         assert len(marks) == 5
         assert all(marks)
+        assert ("rename_file_as_duplicate", "u13-dup", ()) in _drive_calls(run)
 
 
 # ── U14: 組を先に書き終えてから今の入口を呼ぶ ────────────────
 
 
 class TestU14FlushBeforeTheOtherEntryPoints:
-    def test_a_marked_file_breaks_the_group(self, monkeypatch, fixed_time):
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_a_marked_file_breaks_the_group(self, monkeypatch, fixed_time, workers):
         files = [
             _file("u14a-1", "u14a-1.jpg"),
             _file("u14a-marked", "marked.jpg"),
@@ -993,7 +1102,7 @@ class TestU14FlushBeforeTheOtherEntryPoints:
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=fake,
         )
 
@@ -1007,7 +1116,8 @@ class TestU14FlushBeforeTheOtherEntryPoints:
             ["u14a-2"],
         ]
 
-    def test_an_unsupported_mime_file_breaks_the_group(self, monkeypatch, fixed_time):
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_an_unsupported_mime_file_breaks_the_group(self, monkeypatch, fixed_time, workers):
         files = [
             _file("u14b-1", "u14b-1.jpg"),
             _file("u14b-word", "word.doc", "application/msword"),
@@ -1024,7 +1134,7 @@ class TestU14FlushBeforeTheOtherEntryPoints:
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=fake,
         )
 
@@ -1044,8 +1154,9 @@ class TestU14FlushBeforeTheOtherEntryPoints:
 
 
 class TestU15DuplicateInsideOneGroup:
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
     def test_the_later_file_is_the_duplicate_and_comes_after_the_reservation(
-        self, monkeypatch, fixed_time
+        self, monkeypatch, fixed_time, workers
     ):
         files = [_file("u15-first", "first.jpg"), _file("u15-second", "second.jpg")]
         item = _item("2031-10-01", 700)
@@ -1059,9 +1170,12 @@ class TestU15DuplicateInsideOneGroup:
             monkeypatch,
             Scenario(files, scripts),
             group=10,
-            workers=4,
+            workers=workers,
             fake=fake,
         )
+
+        # 元のファイルと重複の記録は別の組で書かれる（W14）。
+        assert len(_messages(run.logs, "group_timing")) == 2
 
         appends = [
             entry
@@ -1075,6 +1189,22 @@ class TestU15DuplicateInsideOneGroup:
             ProcessStatus.DUPLICATE.value,
         ]
         assert rows[1][16] == "'u15-first:0"
+
+        # 前のファイルの組（完了の状態まで）を書き終えてから、重複の記録を追記する。
+        status_indexes = [
+            i
+            for i, entry in enumerate(fake.requests)
+            if entry["kind"] == "values.batchUpdate"
+            and all(_F_STATUS_RE.match(item["range"]) for item in entry["data"])
+        ]
+        duplicate_append_index = next(
+            i
+            for i, entry in enumerate(fake.requests)
+            if entry["kind"] == "append"
+            and any(value[0] == "u15-second" for value in entry["values"])
+        )
+        assert status_indexes and status_indexes[0] < duplicate_append_index
+
         assert _drive_calls(run) == [
             ("rename_file_as_done", "u15-first", ()),
             (
@@ -1089,6 +1219,142 @@ class TestU15DuplicateInsideOneGroup:
             ),
             ("rename_file_as_duplicate", "u15-second", ()),
         ]
+
+
+# ── U7b: 重複の記録を元と同じ組で書かない（W14） ────────────────
+
+
+def _u7b_setup() -> tuple[list, dict]:
+    files = [_file("u7b-first", "first.jpg"), _file("u7b-second", "second.jpg")]
+    item = _item("2031-10-11", 750)
+    return files, {
+        "u7b-first": _script(image=[item], text=[item]),
+        "u7b-second": _script(image=[item], text=[item]),
+    }
+
+
+class TestU7bDuplicateIsNotInItsSourceGroup:
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_the_source_group_is_written_before_the_duplicate_record(
+        self, monkeypatch, fixed_time, workers
+    ):
+        files, scripts = _u7b_setup()
+        fake = FakeSheets()
+
+        run = _run_group(
+            monkeypatch,
+            Scenario(files, scripts),
+            group=10,
+            workers=workers,
+            fake=fake,
+        )
+
+        assert run.error is None
+        requests = fake.requests
+        appends = [
+            i
+            for i, entry in enumerate(requests)
+            if entry["kind"] == "append" and entry["sheet"] == "処理管理"
+        ]
+        # 1 つ目が元のファイルの予約、2 つ目が後ろのファイルの duplicate の記録。
+        assert len(appends) == 2
+        first_reservation, duplicate_append = appends[0], appends[1]
+        values = requests[first_reservation]["values"] + requests[duplicate_append]["values"]
+        assert [row[0] for row in values] == ["u7b-first", "u7b-second"]
+        assert [row[5] for row in values] == [
+            ProcessStatus.RESERVED.value,
+            ProcessStatus.DUPLICATE.value,
+        ]
+
+        row_value_index = next(
+            i
+            for i, entry in enumerate(requests)
+            if entry["kind"] == "values.batchUpdate"
+            and any(itemdata["range"].startswith("'入力用'!") for itemdata in entry["data"])
+        )
+        final_status_index = next(
+            i
+            for i, entry in enumerate(requests)
+            if entry["kind"] == "values.batchUpdate"
+            and all(_F_STATUS_RE.match(itemdata["range"]) for itemdata in entry["data"])
+        )
+        # 元のファイルの組（予約 → 行＋written → 完了）を書き終えてから duplicate。
+        assert first_reservation < row_value_index < final_status_index < duplicate_append
+
+        assert _drive_calls(run) == [
+            ("rename_file_as_done", "u7b-first", ()),
+            (
+                "append_description_lines",
+                "u7b-second",
+                (
+                    (
+                        "重複: 1 枚目 → 重複元 first.jpg "
+                        "https://drive.google.com/file/d/u7b-first/view（1 枚目）",
+                    ),
+                ),
+            ),
+            ("rename_file_as_duplicate", "u7b-second", ()),
+        ]
+
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_a_source_rows_failure_leaves_no_duplicate_record(
+        self, monkeypatch, fixed_time, workers
+    ):
+        files, scripts = _u7b_setup()
+        fake = FakeSheets()
+        boom = RuntimeError("見本の行の失敗")
+        fake.data_update_failures = [boom]
+
+        run = _run_group(
+            monkeypatch,
+            Scenario(files, scripts),
+            group=10,
+            workers=workers,
+            fake=fake,
+            allow_error=True,
+        )
+
+        assert run.error is boom
+        log = fake.tabs["処理管理"]
+        # 元のファイルの予約の行だけ。後ろのファイルの duplicate の行は無い。
+        assert [row[0] for row in log[1:]] == ["u7b-first"]
+        assert not any(row[5] == ProcessStatus.DUPLICATE.value for row in log[1:])
+        assert run.drive.writes() == []
+
+
+# ── 計画がファイルの中身を持たない（L3） ─────────────────────
+
+
+class TestPlansKeepNoFileBytes:
+    def test_a_plan_from_read_file_dual_holds_an_empty_content(self, monkeypatch, fixed_time):
+        files = [_file("u9c-1", "one.jpg")]
+        item = _item("2031-02-28", 321)
+        scripts = {"u9c-1": _script(image=[item], text=[item])}
+        captured: list = []
+
+        def setup(manager, _cb) -> None:
+            original = manager._plan_file_dual
+
+            def plan(*args, **kwargs):
+                result = original(*args, **kwargs)
+                captured.append(result)
+                return result
+
+            manager._plan_file_dual = plan
+
+        run = _run_group(
+            monkeypatch,
+            Scenario(files, scripts),
+            group=10,
+            workers=4,
+            fake=FakeSheets(),
+            setup=setup,
+        )
+
+        assert run.error is None
+        assert len(captured) == 1
+        assert captured[0].file.content == b""
+        assert captured[0].reading.file.content == b""
 
 
 # ── U16: まとめの道に入らない条件 ────────────────────────

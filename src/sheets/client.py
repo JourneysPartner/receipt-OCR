@@ -1252,8 +1252,9 @@ class CashbookClient:
         """「入力用」の行の値と状態 `written` を同じ 1 回の要求で書く（仕様 §5.6・W3）。
 
         `writes` は (出納帳の行, 予約 ID, 書く中身)。確かめで行を覚えている予約 ID は
-        F 列に `written` を同じ要求へ入れる。覚えの無い予約 ID は、その後に
-        `update_reservation_status` で 1 件ずつ（W9）。
+        F 列に `written` を同じ要求の**先頭**へ入れる（状態が先。仕様 1.1・§5.6）。
+        覚えの無い予約 ID は、行の値より前に `update_reservation_status` で
+        1 件ずつ（W9）。そこでの例外はそのまま上げ、行の値は書かない。
         """
         if not writes:
             return
@@ -1261,7 +1262,29 @@ class CashbookClient:
         for _row, _rid, write in writes:
             if write.kind not in ("item", "manual"):
                 raise ValueError(f"知らない kind: {write.kind}")
+
+        # 行を覚えていない予約 ID の `written` は、行の値より先に 1 件ずつ。
+        # ここで例外なら行の値は書かない（行だけ書けて状態が reserved のまま
+        # 残ると、期限の後に二重になるため。M3）。
+        remembered = getattr(self, "_reservation_rows", {}) or {}
+        for _row, rid, _write in writes:
+            if remembered.get(rid) is None:
+                self.update_reservation_status(rid, ProcessStatus.WRITTEN.value)
+
+        # 先頭に、覚えのある予約 ID の `written` を `writes` の順で。その後ろに
+        # `writes` の順で行の値。状態が先なら、途中まで書けて失敗しても期限の後に
+        # `recover_stale_written` が書き直せる（二重にならない。M2）。
+        sheet = self._config.process_log_sheet_name
         data: list[dict] = []
+        for _row, rid, _write in writes:
+            row_number = remembered.get(rid)
+            if row_number is not None:
+                data.append(
+                    {
+                        "range": f"'{sheet}'!F{row_number}",
+                        "values": [[ProcessStatus.WRITTEN.value]],
+                    }
+                )
         for row, _rid, write in writes:
             if write.kind == "item":
                 data.extend(
@@ -1285,17 +1308,6 @@ class CashbookClient:
                     )
                 )
 
-        sheet = self._config.process_log_sheet_name
-        remembered = getattr(self, "_reservation_rows", {}) or {}
-        for _row, rid, _write in writes:
-            row_number = remembered.get(rid)
-            if row_number is not None:
-                data.append(
-                    {
-                        "range": f"'{sheet}'!F{row_number}",
-                        "values": [[ProcessStatus.WRITTEN.value]],
-                    }
-                )
         if data:
             _execute(
                 self._sheets.values().batchUpdate(
@@ -1305,9 +1317,6 @@ class CashbookClient:
                 idempotent=True,
                 sleep=self._sleep,
             )
-        for _row, rid, _write in writes:
-            if remembered.get(rid) is None:
-                self.update_reservation_status(rid, ProcessStatus.WRITTEN.value)
 
     # ── 重複防止 ───────────────────────────────────
     def get_processed_keys(self) -> set[str]:

@@ -98,6 +98,7 @@ class FakeSheets:
         self.calls: list[tuple[str, dict]] = []
         self.append_requests: list[_Request] = []
         self.append_failures = list(append_failures or [])
+        self.update_failures: list = []
         self.append_hook = None
         self.batch_get_calls = 0
         self.batch_get_error: Exception | None = None
@@ -148,7 +149,8 @@ class FakeSheets:
 
     def update(self, **kwargs):
         self.calls.append(("update", kwargs))
-        return _Request(lambda: self._apply_update(kwargs))
+        failures = self.update_failures.pop(0) if self.update_failures else []
+        return _Request(lambda: self._apply_update(kwargs), failures)
 
     def batchUpdate(self, **kwargs):  # noqa: N802 - Google Sheets API の名前
         body = kwargs["body"]
@@ -519,6 +521,58 @@ def _last_appended_row(fake: FakeSheets, index: int) -> list:
     return appends[index]["body"]["values"][-1]
 
 
+class TestU4ConflictCleanup:
+    def test_a_missing_and_a_twice_found_id_go_to_the_one_by_one_path(self):
+        fake = FakeSheets()
+        current: dict[str, tuple[str, str]] = {"rids": ("", "")}
+
+        def hook(write_count: int) -> None:
+            if write_count == 1:
+                values = _writes(fake, "append")[0]["body"]["values"]
+                rid0, rid1 = values[0][10], values[1][10]
+                current["rids"] = (rid0, rid1)
+                log = fake.tabs["処理管理"]
+                # 自分の 1 つ目の予約の行を消す（確かめで 0 回）。
+                log[:] = [row for row in log if not (len(row) > 10 and row[10] == rid0)]
+                # 2 つ目の予約の行を増やす（確かめで 2 回）。
+                row1 = next(row for row in log if len(row) > 10 and row[10] == rid1)
+                log.append(list(row1))
+                # 別の実行が同じ行を予約した（ぶつかりを作る）。
+                fake.insert_log(1, _log_row(cashbook_row=5, reservation_id="other-run"))
+            elif write_count == 2:
+                # やり直しの確かめが、前の回の残りでまたぶつからないように片付ける。
+                rid0, rid1 = current["rids"]
+                log = fake.tabs["処理管理"]
+                log[:] = [
+                    row
+                    for row in log
+                    if not (len(row) > 10 and row[10] in (rid0, rid1, "other-run"))
+                ]
+
+        fake.append_hook = hook
+        cb = _client(fake)
+        calls: list[tuple[str, str]] = []
+        original = cb.update_reservation_status
+
+        def spy(reservation_id: str, new_status: str) -> bool:
+            calls.append((reservation_id, new_status))
+            return original(reservation_id, new_status)
+
+        cb.update_reservation_status = spy
+
+        reservations = cb.reserve_rows_group([_request("f1", 0), _request("f1", 1)])
+
+        rid0, rid1 = current["rids"]
+        # 0 回の ID も 2 回の ID も、1 件ずつの「読み直して探す」へ回る。
+        assert calls == [
+            (rid0, ProcessStatus.EXPIRED.value),
+            (rid1, ProcessStatus.EXPIRED.value),
+        ]
+        assert _writes(fake, "values.batchUpdate") == []
+        assert fake.gets.count("'処理管理'!A:Q") == 2
+        assert len(reservations) == 2
+
+
 class TestU5ReserveRowsGroupReads:
     def test_only_duplicate_records_appends_once_and_returns_empty(self):
         fake = FakeSheets()
@@ -656,18 +710,24 @@ class TestU7WriteRowsAndMarkWritten:
         return data
 
     def _fake(self) -> FakeSheets:
+        # 覚えている予約 ID は、それぞれ自分の処理管理の行（F 列）にだけ結び付く。
+        # 行 2: rid-unknown（これは覚えない）/ 行 3: rid-known / 行 4: rid-manual。
         return FakeSheets(
             log_rows=[
                 PROCESS_LOG_HEADERS,
                 _log_row(cashbook_row=10, reservation_id="rid-unknown"),
-                _log_row(cashbook_row=11, reservation_id="rid-manual"),
+                _log_row(cashbook_row=5, reservation_id="rid-known"),
+                _log_row(cashbook_row=7, reservation_id="rid-manual"),
             ]
         )
+
+    def _remembered(self) -> dict[str, int]:
+        return {"rid-known": 3, "rid-manual": 4}
 
     def test_row_values_and_written_go_in_one_request(self):
         fake = self._fake()
         cb = _client(fake)
-        cb._reservation_rows = {"rid-known": 3}
+        cb._reservation_rows = self._remembered()
         expected = self._expected_row_data()
 
         cb.write_rows_and_mark_written(self._writes_list())
@@ -677,27 +737,41 @@ class TestU7WriteRowsAndMarkWritten:
         body = calls[0]["body"]
         assert body["valueInputOption"] == "USER_ENTERED"
         data = body["data"]
-        assert data[: len(expected)] == expected
-        assert data[len(expected) :] == [
-            {"range": "'処理管理'!F3", "values": [[ProcessStatus.WRITTEN.value]]}
+        # 先頭は覚えた予約 ID の `written`（`writes` の順）。その後ろが行の値。
+        assert data[:2] == [
+            {"range": "'処理管理'!F3", "values": [[ProcessStatus.WRITTEN.value]]},
+            {"range": "'処理管理'!F4", "values": [[ProcessStatus.WRITTEN.value]]},
         ]
+        assert data[2:] == expected
         assert all("!D" not in item["range"] and "!N" not in item["range"] for item in data)
 
-    def test_unknown_ids_fall_back_to_the_reading_search(self):
+    def test_unknown_ids_fall_back_to_the_reading_search_before_the_values(self):
         fake = self._fake()
         cb = _client(fake)
-        cb._reservation_rows = {"rid-known": 3}
+        cb._reservation_rows = self._remembered()
 
         cb.write_rows_and_mark_written(self._writes_list())
 
         updates = _writes(fake, "update")
-        assert [update["range"] for update in updates] == ["'処理管理'!F2", "'処理管理'!F3"]
-        assert [update["body"]["values"] for update in updates] == [
-            [[ProcessStatus.WRITTEN.value]],
-            [[ProcessStatus.WRITTEN.value]],
-        ]
-        assert [update["valueInputOption"] for update in updates] == ["RAW", "RAW"]
-        assert fake.gets == ["'処理管理'!A:Q", "'処理管理'!A:Q"]
+        assert [update["range"] for update in updates] == ["'処理管理'!F2"]
+        assert [update["body"]["values"] for update in updates] == [[[ProcessStatus.WRITTEN.value]]]
+        assert [update["valueInputOption"] for update in updates] == ["RAW"]
+        assert fake.gets == ["'処理管理'!A:Q"]
+        # 覚えの無い予約 ID の状態は、行の値の要求より前。
+        names = [name for name, _kwargs in fake.calls]
+        assert names.index("update") < names.index("values.batchUpdate")
+
+    def test_an_unknown_id_failure_stops_before_the_value_batch(self):
+        fake = self._fake()
+        fake.update_failures = [[_http_error(403, "forbidden")]]
+        cb = _client(fake)
+        cb._reservation_rows = self._remembered()
+
+        with pytest.raises(HttpError):
+            cb.write_rows_and_mark_written(self._writes_list())
+
+        assert _writes(fake, "values.batchUpdate") == []
+        assert [name for name, _kwargs in fake.calls] == ["update"]
 
     def test_an_unknown_kind_is_a_value_error_before_any_request(self):
         fake = FakeSheets()

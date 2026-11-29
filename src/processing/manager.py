@@ -634,19 +634,26 @@ class ProcessingManager:
                     reading, finished = future.result()  # 読みの係の例外はここで上がる
                     wait_ms = int((time.monotonic() - finished) * 1000)
                     if grouped:
-                        plans.append(
-                            self._plan_file_dual(
-                                file,
-                                reading,
-                                cb,
-                                processed_keys,
-                                today,
-                                now,
-                                known=known,
-                                has_marks=marks,
-                                wait_ms=wait_ms,
-                            )
+                        plan = self._plan_file_dual(
+                            file,
+                            reading,
+                            cb,
+                            processed_keys,
+                            today,
+                            now,
+                            known=known,
+                            has_marks=marks,
+                            wait_ms=wait_ms,
                         )
+                        # 重複の元がまだ書いていない計画の中にあるなら、先にその組を
+                        # 書き終える（元が書かれていないのに重複の記録だけが残るのを
+                        # 防ぐ。W14・仕様 1.1）。
+                        waiting_ids = {waiting.file.file_id for waiting in plans}
+                        if any(
+                            source.file_id in waiting_ids for source in plan.cross_file.values()
+                        ):
+                            flush()
+                        plans.append(plan)
                         if len(plans) >= group:
                             flush()
                     else:
