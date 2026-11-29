@@ -66,7 +66,7 @@
 2. `D.columnProfile` があり、`minColumns` と `maxColumns` が整数で**等しい**（幅が 1 つに決まっている）。`maxColumns - 1 >= 1`。
 3. 用途の列が**右端**：`detectorColumnIndex_(D.purposeColumn) === D.columnProfile.maxColumns - 1`。
 4. ほかの列の指定がすべて用途の列より左：`dateColumn`・`dateAltColumn`・`merchantColumn`・`amountColumn`・`amountFallbackColumn`・`foreignCurrencyColumn`・`foreignAmountColumn`・`exchangeRateColumn`（空は見ない）、`columnProfile.columns[].index`、`exclusionRule.rules` のうち `target: 'cell'` の `column`、`countTotalRule` の `labeledRow` の `labelColumn`・`valueColumn` と `cell` の A1 の列、`cardNameRule.sources` のうち `kind: 'cell'` の `column`（1 起算の数）。
-5. `D.sectionBreakRule` が無い（区切りの後で列の並びが変わる形式は扱わない）。
+5. `D.sectionBreakRule` が無い（区切りの後で列の並びが変わる形式は扱わない）。**→ 2026-11-29 利用者の決定でこの条件は外す。仕様は `spec_formats_leftovers.md` §4。**
 6. 判定キーワード（`keywordRule` の `allOf`・`anyOf` の各条件）から、`normalizeMerchant(語) === normalizeMerchant('使用用途')` の語を除く。除いた条件は `minMatch = Math.min(minMatch, 残りの語の数)`。
    - `allOf` の条件で語が 0 になったら、作らない。
    - `anyOf` の条件で語が 0 になったら、その条件を外す。`anyOf` が空になり `allOf` も無ければ、作らない。
