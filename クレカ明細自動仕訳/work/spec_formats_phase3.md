@@ -319,3 +319,18 @@ function installPhase3Formats(apply)
 - **L1：テストの弱いところ。**fp3 2 は前の実装でも偽／fp3 12 は `resolvePurposes` までで、取込の最後（要修正・転記 0 行）まで見ていない／M1 のテストが無い／S5 は `smbc_family_x7` でだけ確かめている。
 - **L2：`coll 5` の直しは仕様 §10 の「止めて報告」の範囲だったが、実装者が直して報告した。**期待値そのものは正しい。
 - 手順への注意：§14.1 の 3 の診断では、形式不明の数だけでなく、ファイルごとの状態が `RESOLVED` から `AMBIGUOUS` に変わっていないかも比べる（画面で登録済みの同じ形の形式があるとぶつかる）。固定データのテスト（S7）は main で流す。
+
+### 15.3 本番への反映（2026-11-29、利用者の了解）
+
+- main `589b456` で全テスト 2413/2413（固定データの期待値は 1 つも変わらず＝S7）。
+- 前の pull：本番 64 ファイルが `gas-push-162` と一致。手元との違いは `04`・`13`・`97` の 3 本だけ。`clasp push`（19:41）→ 後の pull で 64 ファイル一致 → タグ `gas-push-163` → GitHub へ main とタグ（CI・Cloud Run の更新とも成功）。
+- §14.1 の 4：利用者は「わからない」。Claude が本番で数えた ── `opsCountFileStates` ＝ `COMPLETED=149 DISCOVERED=2 activeLeases=0 openReviews=0`、`opsCountReviewsByType` ＝ `(none)`。全顧客で要確認待ちのファイルも開いた要確認も 0 なので進めた。
+- `installPhase3Formats()`（見るだけ）：`aeon_x10`・`smbc_family_x6` が `WOULD_INSTALL`、`smbc_family_x7`・`x8`・`x9` が `WOULD_ADD`（`x6` は `NOT_INSTALLED`＝§7 の見込みどおり）。
+- `installPhase3Formats(true)`：`aeon_x10` v1（88 行目）・`smbc_family_x6` v1（89 行目）を `INSTALLED`。`member` は `smbc_family_x7` v6・`smbc_family_x8` v7・`smbc_family_x9` v6 で `ADDED`、`x6` は `ALREADY_SET`。もう一度の見るだけは全部 `ALREADY_EXISTS`／`ALREADY_SET`。
+- 1 人目の顧客の診断（読むだけ）を前後で比べた：
+  - 判定できた本数 39 → 68、形式不明 40 → 9（全体は 81 → 79 本。利用者が 2 本を移した）。
+  - 新しく読めたもの：`aeon_x10` 13 本（イオン 4・コジマ 3・コスモ 6）、`smbc_family_x6` 8 本（オーナーズゴールド 3・ゴールドポイント 5。全部「仕入れ専用」）、明細 1 行＋合計行などで落ちていた UCS 5 本・エポス 4 本（§2 の直し）。
+  - 三井住友系の「日付の読めない行」12 → 1、「金額の読めない行」11 → 0。見出し行が外れた 3 本は取引の数がその分だけ減った（70→67・57→53・60→56）。残る 1 行は A に `様` の無い行で、今までどおり要確認になる。
+  - `RESOLVED` から `AMBIGUOUS` に変わったファイルは 0（§15.2 の注意）。
+  - 残る形式不明 9 本：リクルート 3（利用者が画面で登録）・「インポートシート」フォルダ 2（読まなくてよい＝次の仕様）・コジマ 2・UCS 1・イオン 1（§1.1 の (h) ほか。個別に見る）。
+- 受入（§14.2）は利用者の記帳待ち。
