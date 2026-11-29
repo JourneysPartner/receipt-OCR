@@ -402,9 +402,9 @@ def _parse_ai_request_timeout(raw: str | None) -> int | None:
 
 
 def _parse_read_workers(raw: str | None) -> int:
-    """READ_WORKERS を 1〜8 の整数にする。無し・空は 1。"""
+    """READ_WORKERS を 1〜8 の整数にする。無し・空は 4。"""
     if raw is None or not raw.strip():
-        return 1
+        return 4
     try:
         value = int(raw)
     except ValueError as e:
@@ -417,9 +417,9 @@ def _parse_read_workers(raw: str | None) -> int:
 
 
 def _parse_write_group_files(raw: str | None) -> int:
-    """WRITE_GROUP_FILES を 1〜20 の整数にする。無し・空は 1。"""
+    """WRITE_GROUP_FILES を 1〜20 の整数にする。無し・空は 10。"""
     if raw is None or not raw.strip():
-        return 1
+        return 10
     try:
         value = int(raw)
     except ValueError as e:

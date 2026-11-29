@@ -6,6 +6,12 @@ import pytest
 
 from src.config import (
     AiConfig,
+    AppConfig,
+    DriveConfig,
+    MasterConfig,
+    OcrConfig,
+    SheetsConfig,
+    TemplateConfig,
     _parse_ai_thinking_level,
     _parse_int_tuple,
     _parse_read_workers,
@@ -485,8 +491,8 @@ class TestReadWorkers:
     """T20: READ_WORKERS（仕様 speed phase1 §4）。"""
 
     @pytest.mark.parametrize("raw", [None, "", "   "])
-    def test_absent_or_blank_is_one(self, raw):
-        assert _parse_read_workers(raw) == 1
+    def test_absent_or_blank_is_four(self, raw):
+        assert _parse_read_workers(raw) == 4
 
     @pytest.mark.parametrize(("raw", "expected"), [("1", 1), ("4", 4), ("8", 8), (" 4 ", 4)])
     def test_valid_values(self, raw, expected):
@@ -506,9 +512,19 @@ class TestReadWorkers:
         monkeypatch.setenv("READ_WORKERS", "4")
         assert load_config().read_workers == 4
 
-    def test_load_config_default_is_one(self, monkeypatch):
+    def test_load_config_unset_is_four(self, monkeypatch):
         monkeypatch.delenv("RUN_MODE", raising=False)
         monkeypatch.delenv("READ_WORKERS", raising=False)
+        assert load_config().read_workers == 4
+
+    def test_load_config_empty_is_four(self, monkeypatch):
+        monkeypatch.delenv("RUN_MODE", raising=False)
+        monkeypatch.setenv("READ_WORKERS", "")
+        assert load_config().read_workers == 4
+
+    def test_load_config_explicit_one_stays_one(self, monkeypatch):
+        monkeypatch.delenv("RUN_MODE", raising=False)
+        monkeypatch.setenv("READ_WORKERS", "1")
         assert load_config().read_workers == 1
 
     def test_compare_does_not_read_or_validate(self, monkeypatch):
@@ -522,13 +538,24 @@ class TestReadWorkers:
         assert c.read_workers == 1
         assert c.runtime.is_compare
 
+    def test_compare_unset_is_one(self, monkeypatch):
+        monkeypatch.setenv("RUN_MODE", "compare")
+        monkeypatch.delenv("TARGET_SCOPE", raising=False)
+        monkeypatch.delenv("TARGET_ROW", raising=False)
+        monkeypatch.delenv("READ_WORKERS", raising=False)
+
+        c = load_config()
+
+        assert c.read_workers == 1
+        assert c.runtime.is_compare
+
 
 class TestWriteGroupFiles:
     """U17: WRITE_GROUP_FILES（仕様 speed phase2 §4）。"""
 
     @pytest.mark.parametrize("raw", [None, "", "   "])
-    def test_absent_or_blank_is_one(self, raw):
-        assert _parse_write_group_files(raw) == 1
+    def test_absent_or_blank_is_ten(self, raw):
+        assert _parse_write_group_files(raw) == 10
 
     @pytest.mark.parametrize(("raw", "expected"), [("1", 1), ("3", 3), ("10", 10), ("20", 20)])
     def test_valid_values(self, raw, expected):
@@ -546,9 +573,19 @@ class TestWriteGroupFiles:
         monkeypatch.setenv("WRITE_GROUP_FILES", "10")
         assert load_config().write_group_files == 10
 
-    def test_load_config_default_is_one(self, monkeypatch):
+    def test_load_config_unset_is_ten(self, monkeypatch):
         monkeypatch.delenv("RUN_MODE", raising=False)
         monkeypatch.delenv("WRITE_GROUP_FILES", raising=False)
+        assert load_config().write_group_files == 10
+
+    def test_load_config_empty_is_ten(self, monkeypatch):
+        monkeypatch.delenv("RUN_MODE", raising=False)
+        monkeypatch.setenv("WRITE_GROUP_FILES", "")
+        assert load_config().write_group_files == 10
+
+    def test_load_config_explicit_one_stays_one(self, monkeypatch):
+        monkeypatch.delenv("RUN_MODE", raising=False)
+        monkeypatch.setenv("WRITE_GROUP_FILES", "1")
         assert load_config().write_group_files == 1
 
     def test_compare_does_not_read_or_validate(self, monkeypatch):
@@ -559,6 +596,32 @@ class TestWriteGroupFiles:
 
         assert c.write_group_files == 1
         assert c.runtime.is_compare
+
+    def test_compare_unset_is_one(self, monkeypatch):
+        monkeypatch.setenv("RUN_MODE", "compare")
+        monkeypatch.delenv("WRITE_GROUP_FILES", raising=False)
+
+        c = load_config()
+
+        assert c.write_group_files == 1
+        assert c.runtime.is_compare
+
+
+class TestAppConfigDefaults:
+    """AppConfig を直接組むときの既定は今までどおり 1・1 のまま。"""
+
+    def test_read_and_write_defaults_stay_one(self):
+        c = AppConfig(
+            master=MasterConfig(),
+            template=TemplateConfig(),
+            drive=DriveConfig(),
+            sheets=SheetsConfig(),
+            ocr=OcrConfig(),
+            ai=AiConfig(),
+        )
+
+        assert c.read_workers == 1
+        assert c.write_group_files == 1
 
 
 class TestDeployWorkflow:
