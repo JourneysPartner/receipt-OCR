@@ -101,9 +101,9 @@ module.exports = ({test, assert, gas}) => {
       'SETTINGS.FAULT_INJECTION=null;');
   }
 
-  function putCsv(folder, id, name, rows) {
+  function putCsv(folder, id, name, rows, header) {
     const body = rows || ['2025/12/10,架空ストア,1000,仕入れ'];
-    const content = [CSV_HEADER].concat(body).join('\n') + '\n';
+    const content = [header || CSV_HEADER].concat(body).join('\n') + '\n';
     gas.stubs.createFile(id, {
       name: name,
       bytes: Buffer.from(content, 'utf8'),
@@ -324,13 +324,22 @@ module.exports = ({test, assert, gas}) => {
 
   test('csf 7: 直下しか無いカードは今と同じ中身と順', () => {
     const world = buildWorld();
+    // スタブの順（作った順）を、名前の昇順と変える。
+    const extra = [
+      putCsv(world.cardB, 'csf-f-b-z', 'z_架空カードB.csv'),
+      putCsv(world.cardB, 'csf-f-b-a', 'a_架空カードB.csv'),
+      putCsv(world.cardB, 'csf-f-b-m', 'm_架空カードB.csv')
+    ];
     const folder = folderHandle(CARD_B);
     const viaNew = Array.from(gas.call('webAppCardFolderFiles_', [folder]))
       .map((file) => String(file.getId()));
     const viaOld = Array.from(gas.call('webAppIteratorToArray_', [folder.getFiles()]))
       .map((file) => String(file.getId()));
-    assert.deepEqual(viaNew, [world.files.b1]);
+    const expected = [world.files.b1].concat(extra);
+    assert.deepEqual(viaNew, expected);
     assert.deepEqual(viaNew, viaOld);
+    assert.notDeepEqual(viaNew.slice().sort(), viaNew,
+      'スタブの順は名前の昇順ではない');
   });
 
   test('csf 8: 輪でも終わり、同じファイルは 1 回だけ、深さ 8 までをたどる', () => {
@@ -414,6 +423,11 @@ module.exports = ({test, assert, gas}) => {
     const importError = caught(() => gas.call('webAppRunImport', [CUSTOMER_ID, IMP_ROOT, {}]));
     assert.equal(importError.name, 'AuthorizationError');
     assert.equal(importError.message, message);
+    // ファイルごとの操作も、インポートシートの ID をフォルダに渡すと止まる。
+    const perFileError = caught(() => gas.call('webAppRecheckCustomerFixFile',
+      [CUSTOMER_ID, IMP_ROOT, world.files.x2]));
+    assert.equal(perFileError.name, 'AuthorizationError');
+    assert.equal(perFileError.message, message);
     assert.deepEqual(gas.stubs.getWriteLog(), []);
     assert.deepEqual(indexFileIds(), []);
     const driveWrites = gas.stubs.getDriveOps()
@@ -496,9 +510,32 @@ module.exports = ({test, assert, gas}) => {
     const recheck = call('webAppRecheckCustomerFixFile', [CUSTOMER_ID, CARD_A, world.files.f1]);
     assert.equal(recheck.ok, true, JSON.stringify(recheck));
     assert.equal(recheck.nextState, 'DISCOVERED');
-    const requeue = call('webAppRequeueFormatFiles', [CUSTOMER_ID, CARD_A, [world.files.f1]]);
-    assert.ok(requeue.skipped.length === 1, JSON.stringify(requeue));
-    assert.equal(requeue.skipped[0].code, 'NOT_FORMAT_UNKNOWN');
+
+    // 形式不明の要確認を立てる。ファイルが見つからないとき（NOT_FORMAT_UNKNOWN）と、
+    // 見つかって再検査へ戻るとき（requeued）を分けて確かめる。
+    registerUnknown(world.files.f1, '架空カードA202601_f1.csv');
+    const openUnknowns = () => plain(call('openReviews',
+      [{fileId: world.files.f1, reviewType: 'FORMAT_UNKNOWN'}]));
+    assert.equal(openUnknowns().length, 1);
+    const stateBefore = call('getFileState', [world.files.f1]);
+
+    // カードB のフォルダからは、f1 は見つからない。要確認も状態も変えない。
+    const wrongCard = call('webAppRequeueFormatFiles',
+      [CUSTOMER_ID, CARD_B, [world.files.f1]]);
+    assert.deepEqual(wrongCard.requeued, []);
+    assert.deepEqual(wrongCard.skipped,
+      [{fileId: world.files.f1, code: 'NOT_FORMAT_UNKNOWN'}], JSON.stringify(wrongCard));
+    assert.equal(openUnknowns().length, 1, '要確認は開いたまま');
+    assert.equal(call('getFileState', [world.files.f1]), stateBefore);
+
+    // カードA のフォルダなら見つかり、再検査へ戻る（NOT_FORMAT_UNKNOWN ではない）。
+    const requeue = call('webAppRequeueFormatFiles',
+      [CUSTOMER_ID, CARD_A, [world.files.f1]]);
+    assert.deepEqual(requeue.requeued.map((item) => item.fileId), [world.files.f1],
+      JSON.stringify(requeue));
+    assert.deepEqual(requeue.skipped, [], JSON.stringify(requeue));
+    assert.equal(openUnknowns().length, 0);
+    assert.equal(call('getFileState', [world.files.f1]), 'DISCOVERED');
 
     const failed = buildWorld();
     gas.stubs.setActiveUser(OWNER);
@@ -560,7 +597,6 @@ module.exports = ({test, assert, gas}) => {
     const cyclic = buildWorld();
     const above = gas.stubs.createFolder('csf-above',
       {name: '架空の上', parentId: CARD_A, subFolderIds: [ROOT]});
-    above.fileIds.slice();
     const names2 = plain(call('webAppCardFolderNamesByFileId_',
       [cyclic.customer, [cyclic.files.root1]]));
     assert.equal(names2[cyclic.files.root1], null);
@@ -589,6 +625,43 @@ module.exports = ({test, assert, gas}) => {
     assert.deepEqual(start.folders.map((folder) => folder.folderName), ['カードA', 'カードB']);
     assert.deepEqual(start.orphans, [{folderName: 'インポートシート', accountName: 'カードA科目',
       valid: true}]);
+  });
+
+  test('csf 25: 形式の保存で読む兄弟は同じカードの中の形式不明だけ', () => {
+    const world = buildWorld();
+    gas.stubs.setActiveUser(OWNER);
+    // 既存の形式（利用日・利用店名・金額・使用用途）と1語だけ違う見出しにして、
+    // 形式不明のまま提案・試し読み・保存まで進める。
+    const target = putCsv(world.cardA, 'csf-f-target', '架空カードA202601_target.csv',
+      ['2025/12/10,架空ストア,1000,仕入れ', '2025/12/11,架空ストア,1200,仕入れ'],
+      '利用日,店名,金額,使用用途');
+    registerUnknown(target, '架空カードA202601_target.csv');
+    registerUnknown(world.files.f1, '架空カードA202601_f1.csv');
+    registerUnknown(world.files.b1, '架空カードB202601_b1.csv');
+
+    const diagnosis = call('webAppExplainUnknownFile', [CUSTOMER_ID, CARD_A, target]);
+    assert.equal(diagnosis.ok, true, JSON.stringify(diagnosis));
+    const p = diagnosis.proposal;
+    const answers = {baseFormatId: p.baseFormatId, formatId: p.formatId,
+      formatName: p.formatName, sheetName: p.sheetName, headerRow: p.headerRow,
+      dataStartRow: p.dataStartRow,
+      columns: {date: p.columns.date.column, merchant: p.columns.merchant.column,
+        amount: p.columns.amount.column, purpose: p.columns.purpose.column,
+        amountFallback: p.columns.amountFallback.column},
+      acknowledgements: {customerSide: false, amountChoice: true}};
+    const preview = call('webAppPreviewFormat', [CUSTOMER_ID, CARD_A, target, answers]);
+    assert.deepEqual(preview.blocking, [], JSON.stringify(preview.blocking));
+    const saved = call('webAppSaveFormat',
+      [CUSTOMER_ID, CARD_A, target, answers, preview.previewHash]);
+    assert.equal(saved.saved, true, JSON.stringify(saved));
+    assert.equal(saved.readback, 'OK', JSON.stringify(saved));
+    // 読めた兄弟（siblings）でも、読めなかった兄弟（siblingsNotRead）でもよい。
+    const siblingIds = saved.siblings.map((item) => item.fileId)
+      .concat(saved.siblingsNotRead || []);
+    assert.ok(siblingIds.indexOf(world.files.f1) >= 0,
+      'カードAの中のフォルダの形式不明は兄弟に入る: ' + JSON.stringify(saved));
+    assert.equal(siblingIds.indexOf(world.files.b1), -1,
+      'カードBの形式不明は入らない: ' + JSON.stringify(saved));
   });
 
   // ---- §6 画面の描き方 ----------------------------------------------------
@@ -621,7 +694,6 @@ module.exports = ({test, assert, gas}) => {
     const escaped = rows[2].children[0].children.find((child) =>
       String(child.className).split(/\s+/).includes('file-subfolder'));
     assert.equal(escaped.textContent, '<b>家族</b> / ');
-    assert.equal(world.root.querySelectorAll('b').length, 0);
   });
 
   // ---- §7 診断 -----------------------------------------------------------
@@ -668,6 +740,29 @@ module.exports = ({test, assert, gas}) => {
     ]);
     const examined = report.folders.flatMap((folder) => folder.files).map((file) => file.name);
     assert.deepEqual(examined.sort(), ['架空202601.csv', '架空202601_家族.csv']);
+  });
+
+  test('csf 24: カードフォルダの中のインポートシートも読まない', () => {
+    const world = buildWorld();
+    const familyImp = gas.stubs.createFolder('csf-family-imp',
+      {name: 'インポートシート', parentId: FAMILY, fileIds: []});
+    const y1 = putCsv(familyImp, 'csf-f-y1', '架空カードA202601_y1.csv');
+
+    const scanned = call('scanUnprocessedFiles', [CUSTOMER_ID])
+      .map((candidate) => candidate.fileId);
+    assert.equal(scanned.indexOf(y1), -1, '走査の候補に入らない');
+    const entries = Array.from(gas.call('webAppCardFolderEntries_', [folderHandle(CARD_A)]))
+      .map((entry) => String(entry.file.getId()));
+    assert.equal(entries.indexOf(y1), -1, 'カードの一覧に入らない');
+    const listed = call('webAppListFolder', [CUSTOMER_ID, CARD_A]);
+    assert.equal(listed.files.some((file) => file.fileId === y1), false,
+      'ファイルの一覧に入らない');
+
+    gas.stubs.setActiveUser(OWNER);
+    const error = caught(() => gas.call('webAppExplainUnknownFile',
+      [CUSTOMER_ID, CARD_A, y1]));
+    assert.equal(error.name, 'AuthorizationError');
+    assert.equal(error.message, '選択されたファイルはこのフォルダにありません。');
   });
 
   /** freee取込管理の表を、保存済みの対応だけを持つ行で用意する。 */

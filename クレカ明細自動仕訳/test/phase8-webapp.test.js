@@ -9670,7 +9670,7 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(fileCalls, 0);
   });
 
-  test('rf 4: 顧客ルート直下のカードフォルダ以外の親は採らない', () => {
+  test('rf 4: カードフォルダの中のフォルダにあるファイルはカードフォルダの名前を出す', () => {
     const seeded = rfWorld();
     seeded.customer.cardFolder.fileIds.length = 0;
     const nested = gas.stubs.createFolder('rf_nested', {name: '架空の下位フォルダ', fileIds: [seeded.alpha]});
