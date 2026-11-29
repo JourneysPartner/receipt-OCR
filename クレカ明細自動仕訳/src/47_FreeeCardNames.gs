@@ -487,6 +487,8 @@ function freeeCardNamesCardFolders_(customer) {
   var folders = [];
   while (iterator.hasNext()) {
     var folder = iterator.next();
+    // 読まない名前のフォルダ（インポートシート）はカードフォルダにしない。
+    if (isIgnoredSourceFolderName_(folder.getName())) continue;
     folders.push({folderId: String(folder.getId()), folderName: String(folder.getName() || '')});
   }
   folders.sort(function(left, right) {

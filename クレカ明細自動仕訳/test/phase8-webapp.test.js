@@ -9676,7 +9676,10 @@ module.exports = ({test, assert, gas}) => {
     const nested = gas.stubs.createFolder('rf_nested', {name: '架空の下位フォルダ', fileIds: [seeded.alpha]});
     seeded.customer.cardFolder.subFolderIds.push(nested.id);
     const listed = call('webAppListReviews', [seeded.customer.customerId]);
-    assert.equal(listed.reviews.find((row) => row.fileId === seeded.alpha).cardFolderName, null);
+    // spec_card_subfolders §4.5：カードフォルダの中のフォルダにあるファイルは、
+    // 上へたどってカードフォルダの名前を出す（null ではない）。
+    assert.equal(listed.reviews.find((row) => row.fileId === seeded.alpha).cardFolderName,
+      '架空カードＡ');
     assert.equal(listed.reviews.find((row) => row.fileId === seeded.beta).cardFolderName, '架空カードＢ');
   });
 

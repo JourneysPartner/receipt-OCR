@@ -678,7 +678,7 @@ module.exports = ({test, assert, gas}) => {
       assert.deepEqual(report.folderChoices, {level, choices});
       assert.equal(report.customerFolder.id, 'diag-customer-fake');
       assert.equal(report.statementFolder, null);
-      assert.deepEqual(report.counts, {folders: 0, examined: 0, shortcuts: 0, ignoredFiles: 0, byStatus: {}, byFormat: {}});
+      assert.deepEqual(report.counts, {folders: 0, examined: 0, shortcuts: 0, ignoredFiles: 0, ignoredFolders: 0, byStatus: {}, byFormat: {}});
       assert.deepEqual(report.folders, []); assert.deepEqual(report.csvOnlyFormats, []);
       assert.equal(report.nextSkip, null);
       assert.deepEqual(access.files, []);

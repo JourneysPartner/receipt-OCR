@@ -300,7 +300,7 @@ function formatNearest_(defs, sheet, fileType, history) {
 }
 
 function formatFolderHistory_(folder, targetFileId, customerId) {
-  var files = webAppIteratorToArray_(folder.getFiles());
+  var files = webAppCardFolderFiles_(folder);
   var byId = Object.create(null);
   files.forEach(function(file) { byId[String(file.getId())] = file; });
   var blocked = Object.create(null);
@@ -856,7 +856,7 @@ function formatSave_(context, answers, previewHash, startedAt) {
       String(review.fileId) !== String(context.fileId) &&
       (review.status === 'OPEN' || review.status === 'IN_PROGRESS');
   });
-  var files = webAppIteratorToArray_(context.folder.getFiles());
+  var files = webAppCardFolderFiles_(context.folder);
   var byId = Object.create(null);
   files.forEach(function(file) { byId[String(file.getId())] = file; });
   eligible = eligible.filter(function(review) {

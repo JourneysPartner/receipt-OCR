@@ -184,6 +184,7 @@
     .file-name a, .review-file a { color: var(--brand); }
     .file-name a:hover, .review-file a:hover { text-decoration: none; }
     .review-folder { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+    .file-subfolder { color: var(--muted); font-size: 11px; }
     .fix-reason { color: var(--warn); font-size: 11px; overflow-wrap: anywhere; }
     .status-line { min-height: 21px; margin: 8px 0; color: var(--muted); }
     .progress-arrows { display: inline-flex; margin-right: .35em; }
@@ -1640,6 +1641,12 @@
             var td = document.createElement('td');
             if (index === 0) {
               td.className = 'file-name';
+              if (typeof file.subFolderPath === 'string' && file.subFolderPath !== '') {
+                var subFolder = document.createElement('span');
+                subFolder.className = 'file-subfolder';
+                subFolder.textContent = file.subFolderPath + ' / ';
+                td.appendChild(subFolder);
+              }
               appendDriveFileName(td, file.fileId, value);
             } else {
               td.textContent = value;

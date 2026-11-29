@@ -78,17 +78,45 @@ function driveModifiedByMe_(file) {
 }
 
 /**
+ * フォルダ名を比べるための形にする。
+ * @param {*} name
+ * @return {string} NFKC にして、空白（半角・全角・タブ・改行）を全部除いた文字列。null・undefined は ''。
+ */
+function sourceFolderNameKey_(name) {
+  if (name === null || name === undefined) return '';
+  return String(name).normalize('NFKC').replace(/[\s　]/g, '');
+}
+
+/**
+ * 中を読まないフォルダの名前か。
+ * @param {*} name
+ * @return {boolean}
+ */
+function isIgnoredSourceFolderName_(name) {
+  var key = sourceFolderNameKey_(name);
+  if (key === '') return false;
+  return IGNORED_SOURCE_FOLDER_NAMES_.some(function(ignored) {
+    return sourceFolderNameKey_(ignored) === key;
+  });
+}
+
+/**
  * フォルダ配下を再帰的に列挙する。循環参照（ショートカット等）に備えて
  * 訪問済みフォルダを記録する。
  * @param {string} folderId
+ * @param {{skipIgnoredFolders: (boolean|undefined)}=} options
+ *   `skipIgnoredFolders === true` のときだけ、読まない名前のフォルダに入らない。
  * @return {!Array<!Object>} Driveメタ情報の配列
  */
-function listFilesRecursively_(folderId) {
+function listFilesRecursively_(folderId, options) {
   var visited = Object.create(null);
+  var skipIgnored = Boolean(options) && options.skipIgnoredFolders === true;
   // **ルート直下のファイルにはフォルダ名を与えない**（実装差戻し#33）。
   // そこにあるのは顧客フォルダの名前であってカード名ではない。カード名は
   // 「顧客がカードごとに作った下位フォルダ」の名前にだけ現れる。
-  var queue = [{id: String(folderId), name: null}];
+  // カードフォルダの中のフォルダにあるファイルも、いちばん上のカードフォルダの
+  // 名前をカード名として持つ（すぐ上のフォルダの名前ではない）。
+  var queue = [{id: String(folderId), name: null, depth: 0}];
   var found = [];
   while (queue.length) {
     var current = queue.shift();
@@ -99,7 +127,10 @@ function listFilesRecursively_(folderId) {
       var page = driveListPage_("'" + current.id + "' in parents and trashed = false", pageToken);
       (page.files || []).forEach(function(file) {
         if (file.mimeType === DRIVE_FOLDER_MIME_) {
-          queue.push({id: String(file.id), name: String(file.name || '')});
+          if (skipIgnored && isIgnoredSourceFolderName_(file.name)) return;
+          queue.push({id: String(file.id),
+            name: current.depth === 0 ? String(file.name || '') : current.name,
+            depth: current.depth + 1});
         } else {
           found.push(Object.assign({}, file, {folderName: current.name}));
         }
@@ -160,7 +191,7 @@ function scanUnprocessedFiles(customerId, options) {
     stateByFileId[row.fileId] = row.state;
   });
 
-  var candidates = listFilesRecursively_(customer.sourceFolderId)
+  var candidates = listFilesRecursively_(customer.sourceFolderId, {skipIgnoredFolders: true})
     .filter(function(file) {
       var importable = file.mimeType === DRIVE_SHORTCUT_MIME_ ?
         isImportableDriveFile(file.name, file.mimeType,

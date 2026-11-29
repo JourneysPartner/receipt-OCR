@@ -49,7 +49,7 @@ function webAppFormatContext_(customerId, folderId, fileId, operation) {
   var scope = authorize(ROLE.SYSTEM_ADMIN, customerId, {operation: 'WEBAPP:' + operation});
   var customer = scope.customers[0];
   var folder = webAppDirectChildFolder_(customer, folderId);
-  var files = webAppIteratorToArray_(folder.getFiles());
+  var files = webAppCardFolderFiles_(folder);
   var file = files.filter(function(item) {
     return String(item.getId()) === String(fileId);
   })[0];
@@ -89,7 +89,7 @@ function webAppRequeueFormatFiles(customerId, folderId, fileIds) {
     var startedAt = webAppFormatNowMs_();
     var scope = authorize(ROLE.SYSTEM_ADMIN, customerId, {operation: 'WEBAPP:再検査へ戻す'});
     var folder = webAppDirectChildFolder_(scope.customers[0], folderId);
-    var files = webAppIteratorToArray_(folder.getFiles());
+    var files = webAppCardFolderFiles_(folder);
     var byId = Object.create(null);
     files.forEach(function(file) { byId[String(file.getId())] = file; });
     var ids = Array.isArray(fileIds) ? fileIds.map(String) : [];
@@ -156,7 +156,7 @@ function webAppRecheckCustomerFixFile(customerId, folderId, fileId) {
     var selected = webAppAuthorizeCustomer_(customerId, 'WEBAPP:要修正を取込待ちへ戻す');
     var folder = webAppDirectChildFolder_(selected.customer, folderId);
     fileId = String(fileId);
-    var file = webAppIteratorToArray_(folder.getFiles()).filter(function(item) {
+    var file = webAppCardFolderFiles_(folder).filter(function(item) {
       return String(item.getId()) === fileId;
     })[0];
     if (!file) throw new AuthorizationError('選択されたファイルはこのフォルダにありません。');
@@ -186,7 +186,7 @@ function webAppRecoverStuckFile(customerId, folderId, fileId) {
     var customer = scope.customers[0];
     var folder = webAppDirectChildFolder_(customer, folderId);
     fileId = String(fileId);
-    var file = webAppIteratorToArray_(folder.getFiles()).filter(function(item) {
+    var file = webAppCardFolderFiles_(folder).filter(function(item) {
       return String(item.getId()) === fileId;
     })[0];
     if (!file) throw new AuthorizationError('選択されたファイルはこのフォルダにありません。');
@@ -423,7 +423,9 @@ function webAppListFolder(customerId, folderId) {
     if (folderId === null || folderId === undefined || String(folderId) === '') {
       var folders = webAppIteratorToArray_(
         DriveApp.getFolderById(customer.sourceFolderId).getFolders()
-      ).map(function(folder) {
+      ).filter(function(folder) {
+        return !isIgnoredSourceFolderName_(folder.getName());
+      }).map(function(folder) {
         return {folderId: String(folder.getId()), folderName: String(folder.getName() || '')};
       });
       folders.sort(function(a, b) {
@@ -439,8 +441,11 @@ function webAppListFolder(customerId, folderId) {
       stateByFileId[String(row.fileId)] = row.state;
     });
     var nowMs = Date.now();
-    var files = webAppIteratorToArray_(folder.getFiles()).map(function(file) {
-      return webAppFolderFile_(file, stateByFileId, nowMs);
+    var entries = webAppCardFolderEntries_(folder);
+    var files = entries.map(function(entry) {
+      var item = webAppFolderFile_(entry.file, stateByFileId, nowMs);
+      item.subFolderPath = entry.subFolderPath;
+      return item;
     });
     var recoveryFiles = files.filter(function(file) {
       return [FILE_STATE.VALIDATING, FILE_STATE.WRITING, FILE_STATE.FAILED].indexOf(file.state) >= 0;
@@ -503,6 +508,12 @@ function webAppListFolder(customerId, folderId) {
       }
     }
     files.sort(function(a, b) {
+      var aPath = a.subFolderPath === null || a.subFolderPath === undefined ? null : String(a.subFolderPath);
+      var bPath = b.subFolderPath === null || b.subFolderPath === undefined ? null : String(b.subFolderPath);
+      var aNull = aPath === null;
+      var bNull = bPath === null;
+      if (aNull !== bNull) return aNull ? -1 : 1;
+      if (!aNull && aPath !== bPath) return aPath < bPath ? -1 : 1;
       if (a.fileName !== b.fileName) return a.fileName < b.fileName ? -1 : 1;
       return a.fileId < b.fileId ? -1 : (a.fileId > b.fileId ? 1 : 0);
     });
@@ -515,7 +526,7 @@ function webAppListDestinations(customerId, folderId) {
   return webAppInvoke_(function() {
     var customer = webAppAuthorizeCustomer_(customerId, 'WEBAPP:一覧').customer;
     var folder = webAppDirectChildFolder_(customer, folderId);
-    var fileIds = webAppIteratorToArray_(folder.getFiles()).map(function(file) {
+    var fileIds = webAppCardFolderFiles_(folder).map(function(file) {
       return String(file.getId());
     });
     var result = {destinations: [], legacyTransactionCount: 0, unavailableCount: 0};
@@ -981,7 +992,7 @@ function webAppImportCall_(customerId, folderId, options, prepare) {
       var folderData = measureStage('folder', function() {
         var folder = webAppDirectChildFolder_(customer, folderId);
         var directFileIds = Object.create(null);
-        webAppIteratorToArray_(folder.getFiles()).forEach(function(file) {
+        webAppCardFolderFiles_(folder).forEach(function(file) {
           directFileIds[String(file.getId())] = true;
         });
         return {folder: folder, directFileIds: directFileIds};
@@ -2027,9 +2038,74 @@ function webAppDirectChildFolder_(customer, folderId) {
   var folders = DriveApp.getFolderById(customer.sourceFolderId).getFolders();
   while (folders.hasNext()) {
     var folder = folders.next();
-    if (String(folder.getId()) === wanted) return folder;
+    if (String(folder.getId()) !== wanted) continue;
+    // 読まない名前のフォルダは、カードフォルダとして選べない（直下に無いのと同じ扱い）。
+    // 名前が読めないときは今までどおり返す（S10 と同じく、Drive の一時的な失敗で
+    // 記帳を止めない。読める名前が「インポートシート」のときだけ止める）。
+    var name = null;
+    try { name = folder.getName(); } catch (ignored) { name = null; }
+    if (isIgnoredSourceFolderName_(name)) break;
+    return folder;
   }
   throw new AuthorizationError('選択されたフォルダはこの顧客の直下にありません。');
+}
+
+/**
+ * カードフォルダのファイル。中のフォルダ（読まない名前を除く）もたどる。
+ * @param {!Folder} folder カードフォルダ（根の直下のフォルダ）
+ * @return {!Array<{file: !File, subFolderPath: (string|null)}>}
+ *   subFolderPath はカードフォルダの直下なら null、
+ *   中のフォルダなら名前を ' / ' でつないだ文字列（例：'家族カード'、'家族カード / 旧'）。
+ */
+function webAppCardFolderEntries_(folder) {
+  var queue = [{folder: folder, path: [], depth: 0}];
+  var visited = Object.create(null);
+  var seenFolders = [];
+  var seenFiles = Object.create(null);
+  var entries = [];
+  while (queue.length) {
+    var current = queue.shift();
+    // 同じフォルダを 2 回たどらない。ID が読めない Folder 風の物は、物の同一性で見る。
+    if (seenFolders.indexOf(current.folder) >= 0) continue;
+    seenFolders.push(current.folder);
+    if (typeof current.folder.getId === 'function') {
+      var id = String(current.folder.getId());
+      if (visited[id]) continue;
+      visited[id] = true;
+    }
+    webAppIteratorToArray_(current.folder.getFiles()).forEach(function(file) {
+      var fileId = String(file.getId());
+      if (seenFiles[fileId]) return;
+      seenFiles[fileId] = true;
+      entries.push({
+        file: file,
+        subFolderPath: current.path.length ? current.path.join(' / ') : null
+      });
+    });
+    if (current.depth >= SOURCE_FOLDER_MAX_DEPTH_) continue;
+    // テストの差し替えで `getFolders` を持たない Folder 風の物が渡ることがある。
+    // 本物の Folder には必ずあるので、無いときは子が無いものとして扱う。
+    if (typeof current.folder.getFolders !== 'function') continue;
+    var children = webAppIteratorToArray_(current.folder.getFolders()).filter(function(child) {
+      return !isIgnoredSourceFolderName_(child.getName());
+    }).map(function(child) {
+      return {folder: child, name: String(child.getName() || ''), id: String(child.getId())};
+    });
+    children.sort(function(left, right) {
+      if (left.name !== right.name) return left.name < right.name ? -1 : 1;
+      return left.id < right.id ? -1 : (left.id > right.id ? 1 : 0);
+    });
+    children.forEach(function(child) {
+      queue.push({folder: child.folder, path: current.path.concat([child.name]),
+        depth: current.depth + 1});
+    });
+  }
+  return entries;
+}
+
+/** webAppCardFolderEntries_ の file だけの配列。 */
+function webAppCardFolderFiles_(folder) {
+  return webAppCardFolderEntries_(folder).map(function(entry) { return entry.file; });
 }
 
 /**
@@ -2061,20 +2137,55 @@ function webAppCardFolderNamesByFileId_(customer, fileIds) {
     var folders = DriveApp.getFolderById(customer.sourceFolderId).getFolders();
     while (folders.hasNext()) {
       var folder = folders.next();
+      // 読まない名前のフォルダはカードフォルダとして扱わない。
+      if (isIgnoredSourceFolderName_(folder.getName())) continue;
       folderNames[String(folder.getId())] = String(folder.getName() || '');
     }
   } catch (ignored) {
     return names;
   }
+  var rootId = String(customer.sourceFolderId);
   ids.forEach(function(fileId) {
     try {
       var parents = DriveApp.getFileById(fileId).getParents();
+      var frontier = [];
+      var visited = Object.create(null);
+      var resolved = false;
       while (parents.hasNext()) {
-        var parentId = String(parents.next().getId());
+        var parent = parents.next();
+        var parentId = String(parent.getId());
         if (Object.prototype.hasOwnProperty.call(folderNames, parentId)) {
           names[fileId] = folderNames[parentId] || null;
+          resolved = true;
           break;
         }
+        if (parentId !== rootId && !visited[parentId]) {
+          visited[parentId] = true;
+          frontier.push(parent);
+        }
+      }
+      // 直下で見つからなかったときだけ、カードフォルダまで上へたどる。
+      for (var depth = 1; !resolved && depth <= SOURCE_FOLDER_MAX_DEPTH_ &&
+          frontier.length; depth += 1) {
+        var next = [];
+        for (var index = 0; index < frontier.length; index += 1) {
+          var ancestors = frontier[index].getParents();
+          while (ancestors.hasNext()) {
+            var ancestor = ancestors.next();
+            var ancestorId = String(ancestor.getId());
+            if (Object.prototype.hasOwnProperty.call(folderNames, ancestorId)) {
+              names[fileId] = folderNames[ancestorId] || null;
+              resolved = true;
+              break;
+            }
+            if (ancestorId !== rootId && !visited[ancestorId]) {
+              visited[ancestorId] = true;
+              next.push(ancestor);
+            }
+          }
+          if (resolved) break;
+        }
+        frontier = next;
       }
     } catch (ignored) {
       names[fileId] = null;
