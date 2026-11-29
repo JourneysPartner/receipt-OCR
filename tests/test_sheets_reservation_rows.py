@@ -19,6 +19,7 @@ from src.models import (
     ReceiptItem,
 )
 from src.sheets.client import (
+    _MALFORMED_BATCH_GET,
     PROCESS_LOG_HEADERS,
     ActiveReservation,
     CashbookClient,
@@ -90,6 +91,7 @@ class FakeSheets:
         self.batch_get_ranges: list[list[str]] = []
         self.batch_get_error: Exception | None = None
         self.batch_get_error_after: int | None = None
+        self.batch_get_payloads: dict[int, dict] = {}
         self.get_error: Exception | None = None
         self.missing_value_ranges: set[str] = set()
         self.gets: list[str] = []
@@ -131,6 +133,8 @@ class FakeSheets:
             self.batch_get_error_after is None or self.batch_get_calls > self.batch_get_error_after
         ):
             raise self.batch_get_error
+        if self.batch_get_calls in self.batch_get_payloads:
+            return _Exec(self.batch_get_payloads[self.batch_get_calls])
         value_ranges = []
         for rng in ranges:
             if rng in self.missing_value_ranges:
@@ -307,6 +311,58 @@ class TestT16OneBatchGet:
         cb = _client(fake)
 
         assert cb.find_available_rows(1) == [5]
+
+
+MALFORMED_BATCH_GET_SHAPES = [
+    {},  # valueRanges が無い
+    {"valueRanges": {"not": "a list"}},  # リストでない
+    {"valueRanges": []},  # 0 件
+    {"valueRanges": [{"values": []}]},  # 1 件
+    {"valueRanges": [{"values": []}, {"values": []}, {"values": []}]},  # 3 件
+]
+
+
+class TestT16MalformedBatchGet:
+    """P11: batchGet が 2 つの範囲でなければ、空として進めず例外にする（L2）。"""
+
+    @pytest.mark.parametrize("payload", MALFORMED_BATCH_GET_SHAPES)
+    def test_find_available_rows_raises(self, payload):
+        fake = FakeSheets()
+        fake.batch_get_payloads[1] = payload
+        cb = _client(fake)
+
+        with pytest.raises(RuntimeError) as error:
+            cb.find_available_rows(1)
+
+        assert str(error.value) == _MALFORMED_BATCH_GET
+        assert "!" not in str(error.value)
+
+    @pytest.mark.parametrize("payload", MALFORMED_BATCH_GET_SHAPES)
+    def test_reserve_rows_raises_on_the_first_read(self, payload):
+        fake = FakeSheets()
+        fake.batch_get_payloads[1] = payload
+        cb = _client(fake)
+
+        with pytest.raises(RuntimeError) as error:
+            cb.reserve_rows(count=1, file_id="f1", file_name="a.jpg", receipt_indices=[0])
+
+        assert str(error.value) == _MALFORMED_BATCH_GET
+        assert fake.writes == []
+
+    @pytest.mark.parametrize("payload", MALFORMED_BATCH_GET_SHAPES)
+    def test_reserve_rows_raises_on_a_malformed_verification_read(self, payload):
+        fake = FakeSheets()
+        fake.batch_get_payloads[2] = payload
+        cb = _client(fake)
+
+        with pytest.raises(RuntimeError) as error:
+            cb.reserve_rows(count=1, file_id="f1", file_name="a.jpg", receipt_indices=[0])
+
+        assert str(error.value) == _MALFORMED_BATCH_GET
+        # 行を覚えず、追記（処理管理の予約）以外の書きもしない
+        assert cb._reservation_rows == {}
+        assert [write for write in fake.writes if write[0] != "append"] == []
+        assert len([write for write in fake.writes if write[0] == "append"]) == 1
 
 
 class TestHelpersMatchTodaysReaders:

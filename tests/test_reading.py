@@ -59,13 +59,13 @@ class Recorder:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.forbidden_writes: list[str] = []
 
     def add(self, name: str) -> None:
         self.calls.append(name)
 
-
-def _write_in_the_reading_stage(*_args, **_kwargs):
-    raise AssertionError("読みの段で書き込みの口を呼んだ（P3）")
+    def add_forbidden_write(self, name: str) -> None:
+        self.forbidden_writes.append(name)
 
 
 class FakeDrive:
@@ -75,9 +75,18 @@ class FakeDrive:
         self.recorder = recorder
         self.download_error = download_error
         self.downloaded: DriveFile | None = None
-        self.rename_file_as_done = _write_in_the_reading_stage
-        self.rename_file_as_duplicate = _write_in_the_reading_stage
-        self.append_description_lines = _write_in_the_reading_stage
+        self.rename_file_as_done = self._forbidden_write("rename_file_as_done")
+        self.rename_file_as_duplicate = self._forbidden_write("rename_file_as_duplicate")
+        self.append_description_lines = self._forbidden_write("append_description_lines")
+
+    def _forbidden_write(self, name: str):
+        """記録してから失敗する（`except Exception` に握られても記録が残る。L5）。"""
+
+        def fail(*_args, **_kwargs):
+            self.recorder.add_forbidden_write(name)
+            raise AssertionError("読みの段で書き込みの口を呼んだ（P3）")
+
+        return fail
 
     def download_file(self, file: DriveFile) -> DriveFile:
         self.recorder.add("download")
@@ -330,7 +339,8 @@ class TestNoWrites:
         reading = scene.read()
 
         assert isinstance(reading, FileReading)
-        assert "write" not in scene.recorder.calls
+        # 握りつぶされても残る記録（L5）。1 回でも呼ばれたら失敗する。
+        assert scene.recorder.forbidden_writes == []
 
 
 class TestFields:
@@ -752,6 +762,20 @@ class TestRateRetry:
         reading = self._read(self._scene(reader), sleeps)
 
         assert reader.image_calls == 1
+        assert reading.rate_retries == 0
+        assert sleeps == []
+
+    def test_a_stale_call_info_does_not_cause_a_retry(self):
+        scene = _scene(image_exception=RuntimeError("サンプル画像"))
+        # 前の呼び出しが残した 429。次の呼び出しは API を呼ぶ前に例外を上げるので、
+        # これを上書きしない（L1）。
+        scene.readers.last_call_info = {"error_code": 429}
+        sleeps: list[float] = []
+
+        reading = read_file_dual(_file(), scene.resources(), has_marks=False, sleep=sleeps.append)
+
+        assert scene.recorder.calls.count("image") == 1
+        assert reading.image_error == "api_error"
         assert reading.rate_retries == 0
         assert sleeps == []
 

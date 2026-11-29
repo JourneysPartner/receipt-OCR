@@ -35,6 +35,9 @@ JST = timezone(timedelta(hours=9))
 _RATE_WAITS = (2.0, 4.0, 8.0, 16.0, 32.0)  # 秒。最大 5 回送り直す
 _RETRY_5XX = (500, 502, 503, 504)
 
+# batchGet の返りが 2 つの範囲でないときの例外（範囲・ID・値を文に入れない。P11）。
+_MALFORMED_BATCH_GET = "batchGet の返りが 2 つの範囲ではありません"
+
 
 def _is_rate_limited(e: HttpError) -> bool:
     status = getattr(getattr(e, "resp", None), "status", None)
@@ -493,8 +496,10 @@ class CashbookClient:
             sleep=self._sleep,
         )
         ranges = result.get("valueRanges", []) or []
-        occupied_values = ranges[0].get("values", []) if len(ranges) > 0 else []
-        log_values = ranges[1].get("values", []) if len(ranges) > 1 else []
+        if not isinstance(ranges, list) or len(ranges) != 2:
+            raise RuntimeError(_MALFORMED_BATCH_GET)
+        occupied_values = ranges[0].get("values", [])
+        log_values = ranges[1].get("values", [])
         return self._occupied_from_values(occupied_values), log_values
 
     def _occupied_from_values(self, values: list[list]) -> set[int]:

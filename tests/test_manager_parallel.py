@@ -32,11 +32,30 @@ from src.models import CorrectedItem, CustomerRow, DriveFile, OcrResult, Receipt
 from src.processing.manager import ProcessingManager
 from src.processing.reading import ReadResources
 
+# monkeypatch で包む前の `read_file_dual`（T5・T6 の読み終わりの記録用）。
+_ORIGINAL_READ_FILE_DUAL = manager_module.read_file_dual
+
 OCR_TEXT = "見本 合計 1000"
 RATE_TEXT = "rate-limited-in-a-fake"
 
 # 並行のテストは 4 本と 8 本の両方で動かす（§9 のテストの決まり）。
 WORKER_COUNTS = (4, 8)
+
+WAIT_SECONDS = 10
+
+
+def _wait_for(event: threading.Event, what: str) -> None:
+    """Event を待つ。10 秒で揃わなければ、はっきり失敗させる。"""
+    if not event.wait(timeout=WAIT_SECONDS):
+        raise TimeoutError(f"{what} が {WAIT_SECONDS} 秒以内に起きなかった")
+
+
+def _wait_at(barrier: threading.Barrier) -> None:
+    """Barrier で待つ。10 秒で揃わなければ、はっきり失敗させる。"""
+    try:
+        barrier.wait(timeout=WAIT_SECONDS)
+    except threading.BrokenBarrierError as e:
+        raise TimeoutError(f"Barrier が {WAIT_SECONDS} 秒以内に揃わなかった") from e
 
 
 def _item(day: str, amount: int, vendor: str = "見本商店") -> ReceiptItem:
@@ -113,9 +132,11 @@ class Scenario:
         self.lock = threading.Lock()
         self.downloads: list[tuple[str, str]] = []  # (file_id, thread name)
         self.download_finishes: list[str] = []
+        self.read_finishes: list[str] = []  # read_file_dual が返った順（T5・T6）
         self.main_calls: list[tuple[str, str, str]] = []  # (what, file_id, thread name)
         self.reader_calls: list[tuple[str, str, str, int]] = []  # + id(instance)
         self.factory_calls: list[tuple[str, int, int, int, int]] = []
+        self.forbidden_writes: list[tuple] = []  # 読みの係が呼んだ書き込み（P3・L5）
 
     def script(self, file_id: str) -> Script:
         return self.scripts.get(file_id, Script())
@@ -136,10 +157,10 @@ class ScenarioDrive:
         self.main = main
         self.files = list(files or [])
         if not main:
-            # 読みの係は書き込みをしない（P3）。呼ばれたら失敗させる。
-            self.rename_file_as_done = self._write_from_a_reader
-            self.rename_file_as_duplicate = self._write_from_a_reader
-            self.append_description_lines = self._write_from_a_reader
+            # 読みの係は書き込みをしない（P3）。記録してから失敗させる（L5）。
+            self.rename_file_as_done = self._forbidden_write("rename_file_as_done")
+            self.rename_file_as_duplicate = self._forbidden_write("rename_file_as_duplicate")
+            self.append_description_lines = self._forbidden_write("append_description_lines")
 
     def list_files(self, folder_id: str) -> list[DriveFile]:
         return list(self.files)
@@ -171,8 +192,19 @@ class ScenarioDrive:
             content=b"sample-receipt-bytes",
         )
 
-    def _write_from_a_reader(self, *_args, **_kwargs):
-        raise AssertionError("読みの係が Drive の書き込みを呼んだ（P3）")
+    def _forbidden_write(self, name: str):
+        """記録してから失敗する（`except Exception` に握られても記録が残る。L5）。"""
+
+        def fail(file: DriveFile | None = None, *_args, **_kwargs):
+            self.scenario.record(
+                self.scenario.forbidden_writes,
+                name,
+                getattr(file, "file_id", None),
+                threading.current_thread().name,
+            )
+            raise AssertionError("読みの係が Drive の書き込みを呼んだ（P3）")
+
+        return fail
 
     def _record_write(self, name: str, file: DriveFile, *extra) -> None:
         self.scenario.record(
@@ -623,15 +655,23 @@ def _t5_setup() -> tuple[list[DriveFile], dict[str, Script]]:
             text_items=[_item("2031-02-08", 300), _item("2031-02-09", 200)],
         ),
     }
-    # 番号が若いほど長く待たせて、読みの終わる順を逆にする（0.024 秒まで）。
+    # 番号が若いほど長く待たせて、読みの終わる順を逆にする（0.048 秒まで）。
     for index, file in enumerate(files):
-        scripts[file.file_id].delay = 0.002 * (len(files) - index)
+        scripts[file.file_id].delay = 0.004 * (len(files) - index)
     return files, scripts
 
 
 def _t5_run(monkeypatch, fixed_time, workers: int) -> tuple[Run, list, list, list]:
     files, scripts = _t5_setup()
     scenario = Scenario(files, scripts)
+
+    def wrapped(file, resources, **kwargs):
+        reading = _ORIGINAL_READ_FILE_DUAL(file, resources, **kwargs)
+        with scenario.lock:
+            scenario.read_finishes.append(file.file_id)
+        return reading
+
+    monkeypatch.setattr(manager_module, "read_file_dual", wrapped)
     processed = {"t5-marked:-1", "t5-reread:0"}
     run = _run_customer(
         monkeypatch,
@@ -659,6 +699,20 @@ class TestT5SameWritesInSerialAndParallel:
         assert master8 == serial_master
         assert parallel4.result == serial.result
         assert parallel8.result == serial.result
+        # 読みは本当にファイルの順と違う順で終わっている（比較が空でない。L7）。
+        read_file_order = [
+            file.file_id
+            for file in serial.scenario.files
+            if file.file_id in set(serial.scenario.read_finishes)
+        ]
+        assert serial.scenario.read_finishes == read_file_order
+        assert parallel4.scenario.read_finishes != read_file_order
+        assert parallel8.scenario.read_finishes != read_file_order
+        assert sorted(parallel4.scenario.read_finishes) == sorted(read_file_order)
+        assert sorted(parallel8.scenario.read_finishes) == sorted(read_file_order)
+        # 読みの係は書き込みの口を呼んでいない（P3・L5）。
+        assert parallel4.scenario.forbidden_writes == []
+        assert parallel8.scenario.forbidden_writes == []
         # 台本どおりに、全部の種類の結果が出ている（比較が空で通らないように）
         assert serial.result.success > 0
         assert serial.result.manual_entry > 0
@@ -688,7 +742,7 @@ def _t6_setup() -> tuple[list[DriveFile], dict[str, Script]]:
     same = _item("2031-03-01", 700)
     files = [_file("t6-first", "first.jpg"), _file("t6-second", "second.jpg")]
     scripts = {
-        "t6-first": Script(image_items=[same], text_items=[same], delay=0.05),
+        "t6-first": Script(image_items=[same], text_items=[same]),
         "t6-second": Script(image_items=[same], text_items=[same]),
     }
     return files, scripts
@@ -700,11 +754,29 @@ class TestT6DuplicateDirection:
         self, monkeypatch, fixed_time, workers
     ):
         files, scripts = _t6_setup()
-        run = _run_customer(monkeypatch, Scenario(files, scripts), workers=workers)
+        second_finished = threading.Event()
 
-        # 後ろのファイルの読みが先に終わっている（台本の遅れ）
-        finishes = [entry[0] for entry in run.scenario.download_finishes]
-        assert finishes.index("t6-second") < finishes.index("t6-first")
+        def wait_for_the_second_reading() -> None:
+            # 前のファイルの読みは、後ろのファイルの読みが終わるまで進まない（L6）。
+            _wait_for(second_finished, "後ろのファイルの読み")
+
+        def wrapped(file, resources, **kwargs):
+            reading = _ORIGINAL_READ_FILE_DUAL(file, resources, **kwargs)
+            with scenario.lock:
+                scenario.read_finishes.append(file.file_id)
+            if file.file_id == "t6-second":
+                second_finished.set()
+            return reading
+
+        scripts["t6-first"].download_hook = wait_for_the_second_reading
+        monkeypatch.setattr(manager_module, "read_file_dual", wrapped)
+        scenario = Scenario(files, scripts)
+
+        run = _run_customer(monkeypatch, scenario, workers=workers)
+
+        # 後ろのファイルの読みが先に終わっている
+        assert scenario.read_finishes == ["t6-second", "t6-first"]
+        assert scenario.forbidden_writes == []
         records = [call for call in run.cb.calls if call[0] == "append_process_record"]
         assert [(call[1], call[4]) for call in records] == [("t6-second", "duplicate")]
         assert run.cb.files_written() == ["t6-first"]
@@ -714,23 +786,25 @@ class TestT6DuplicateDirection:
 
 
 class TestT7ResourcesPerThread:
-    def test_each_reading_thread_has_its_own_resources(self, monkeypatch, fixed_time):
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_each_reading_thread_has_its_own_resources(self, monkeypatch, fixed_time, workers):
+        barrier = threading.Barrier(2, timeout=WAIT_SECONDS)
         files = [_file(f"t7-{index}", f"t7-{index}.jpg") for index in range(8)]
         scripts = {
             file.file_id: Script(
                 image_items=[_item(f"2031-04-{index + 1:02d}", 500)],
                 text_items=[_item(f"2031-04-{index + 1:02d}", 500)],
-                delay=0.005,
+                download_hook=lambda: _wait_at(barrier),
             )
             for index, file in enumerate(files)
         }
         scenario = Scenario(files, scripts)
-        run = _run_customer(monkeypatch, scenario, workers=4)
+        run = _run_customer(monkeypatch, scenario, workers=workers)
 
         factories = scenario.factory_calls
         assert factories
-        assert len(factories) >= 2  # 2 本以上のスレッドが実際に読みを進めた
-        assert len(factories) <= 4
+        assert len(factories) >= 2  # Barrier で 2 本以上のスレッドが実際に読みを進めた
+        assert len(factories) <= workers
         thread_names = [entry[0] for entry in factories]
         assert len(set(thread_names)) == len(thread_names)
         assert all(name.startswith("read") for name in thread_names)
@@ -748,6 +822,7 @@ class TestT7ResourcesPerThread:
         main_ids = {id(resource) for resource in run.main_resources}
         assert reader_ids.isdisjoint(main_ids)
         assert all(entry[2] == "MainThread" for entry in scenario.main_calls)
+        assert scenario.forbidden_writes == []
 
         # 主スレッドの Drive でダウンロードしていない（すべて読みの係）
         assert not any(
@@ -880,7 +955,10 @@ class TestT9BookingException:
 
 
 class TestT10ReadingException:
-    def test_the_same_exception_is_raised_at_that_files_position(self, monkeypatch, fixed_time):
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_the_same_exception_is_raised_at_that_files_position(
+        self, monkeypatch, fixed_time, workers
+    ):
         boom = RuntimeError("見本の読みの失敗")
         files = [_file(f"t10-{index}", f"t10-{index}.jpg") for index in range(6)]
         scripts = {
@@ -893,12 +971,13 @@ class TestT10ReadingException:
         scripts["t10-2"].ocr_exception = boom
 
         with pytest.raises(RuntimeError) as error:
-            _run_customer(monkeypatch, Scenario(files, scripts), workers=4)
+            _run_customer(monkeypatch, Scenario(files, scripts), workers=workers)
 
         assert error.value is boom
         assert [t.name for t in threading.enumerate() if t.name.startswith("read")] == []
 
-    def test_files_before_the_failure_are_booked(self, monkeypatch, fixed_time):
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
+    def test_files_before_the_failure_are_booked(self, monkeypatch, fixed_time, workers):
         boom = RuntimeError("見本の読みの失敗")
         files = [_file(f"t10b-{index}", f"t10b-{index}.jpg") for index in range(6)]
         scripts = {
@@ -912,7 +991,7 @@ class TestT10ReadingException:
         cb = RecordingCashbook()
 
         with pytest.raises(RuntimeError) as error:
-            _run_customer(monkeypatch, Scenario(files, scripts), workers=4, cb=cb)
+            _run_customer(monkeypatch, Scenario(files, scripts), workers=workers, cb=cb)
 
         assert error.value is boom
         assert cb.files_written() == ["t10b-0", "t10b-1"]
@@ -923,8 +1002,9 @@ class TestT10ReadingException:
 
 
 class TestT11MarksAndUnsupportedMime:
+    @pytest.mark.parametrize("workers", WORKER_COUNTS)
     def test_marked_files_are_not_read_and_the_mime_fallback_keeps_the_order(
-        self, monkeypatch, fixed_time
+        self, monkeypatch, fixed_time, workers
     ):
         files = [
             _file("t11-a", "a.jpg"),
@@ -946,7 +1026,7 @@ class TestT11MarksAndUnsupportedMime:
         run = _run_customer(
             monkeypatch,
             scenario,
-            workers=4,
+            workers=workers,
             processed_keys={"t11-marked:-1"},
             cb=RecordingCashbook({"t11-marked:-1"}),
         )

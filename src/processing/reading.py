@@ -89,6 +89,16 @@ def _rate_retry_notice(file: DriveFile, label: str) -> Callable[[int, int], None
     return notice
 
 
+def _reset_last_call_info(extractor) -> None:
+    """前の呼び出しの `last_call_info`（辞書）を消す（L1）。
+
+    同じ実体で前の読みが残した 429・503 を、次の呼び出しの結果と取り違えないため、
+    呼ぶ前に消す。辞書でない値（`MagicMock` など）と、属性を持たない実体は触らない。
+    """
+    if hasattr(extractor, "last_call_info") and isinstance(extractor.last_call_info, dict):
+        extractor.last_call_info = None
+
+
 def _last_error_code(extractor) -> int | None:
     """直前の呼び出しのエラーコード（分からなければ None）。
 
@@ -115,6 +125,7 @@ def _extract_with_rate_retry(
     """
     retries = 0
     while True:
+        _reset_last_call_info(extractor)
         try:
             items = list(call() or [])
             error = extractor.last_extraction_error

@@ -10,7 +10,7 @@ import pytest
 from googleapiclient.errors import HttpError
 
 from src.config import SheetsConfig
-from src.models import ProcessRecord, ProcessStatus, ReceiptDetails
+from src.models import AiLogRecord, ProcessRecord, ProcessStatus, ReceiptDetails
 from src.sheets.client import CashbookClient, _execute
 
 
@@ -144,6 +144,10 @@ def _record() -> ProcessRecord:
     )
 
 
+def _ai_log() -> AiLogRecord:
+    return AiLogRecord(timestamp="2031-01-02T10:00:00+09:00", file_id="f1")
+
+
 class TestAppendIsNeverResentAfter5xx:
     """P13: 追記は 5xx で送り直さない。429 のときだけ送り直す。"""
 
@@ -159,5 +163,20 @@ class TestAppendIsNeverResentAfter5xx:
         cb, request = _client_with_append([_http_error(429), {}])
 
         cb.append_process_record(_record())
+
+        assert request.calls == 2
+
+    def test_ai_log_append_is_not_resent_after_503(self):
+        cb, request = _client_with_append([_http_error(503)])
+
+        with pytest.raises(HttpError):
+            cb.append_ai_log(_ai_log())
+
+        assert request.calls == 1
+
+    def test_ai_log_append_is_resent_after_429(self):
+        cb, request = _client_with_append([_http_error(429), {}])
+
+        cb.append_ai_log(_ai_log())
 
         assert request.calls == 2

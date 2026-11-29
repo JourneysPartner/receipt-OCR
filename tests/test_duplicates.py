@@ -916,6 +916,10 @@ class TestProcessLogColumns:
         cb._sheet_id_cache = {}
         cb._account_code_cache = {}
         sheets = MagicMock()
+        # 確かめの batchGet は 2 つの範囲を返す（L2 で空の MagicMock は例外になった）。
+        sheets.values.return_value.batchGet.return_value.execute.return_value = {
+            "valueRanges": [{"values": []}, {"values": []}]
+        }
         cb._sheets = sheets
         cb.find_available_rows = lambda count: [10, 11]
         cb.get_active_reservations = lambda: {}
@@ -953,6 +957,10 @@ class TestProcessLogColumns:
         cb._sheet_id_cache = {}
         cb._account_code_cache = {}
         sheets = MagicMock()
+        # 確かめの batchGet は 2 つの範囲を返す（L2 で空の MagicMock は例外になった）。
+        sheets.values.return_value.batchGet.return_value.execute.return_value = {
+            "valueRanges": [{"values": []}, {"values": []}]
+        }
         cb._sheets = sheets
         cb.find_available_rows = lambda count: [10]
         cb.get_active_reservations = lambda: {}
