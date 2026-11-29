@@ -8,6 +8,7 @@ from src.config import (
     AiConfig,
     _parse_ai_thinking_level,
     _parse_int_tuple,
+    _parse_read_workers,
     load_config,
 )
 
@@ -477,6 +478,48 @@ class TestAiSecondReaderSameModelNormalisation:
         assert c.ai.model == "models/Gemini-Main-01"
         assert c.ai.second_reader_model == "gemini-3.8-flash"
         assert c.ai.second_reader_thinking_level == "high"
+
+
+class TestReadWorkers:
+    """T20: READ_WORKERS（仕様 speed phase1 §4）。"""
+
+    @pytest.mark.parametrize("raw", [None, "", "   "])
+    def test_absent_or_blank_is_one(self, raw):
+        assert _parse_read_workers(raw) == 1
+
+    @pytest.mark.parametrize(("raw", "expected"), [("1", 1), ("4", 4), ("8", 8), (" 4 ", 4)])
+    def test_valid_values(self, raw, expected):
+        assert _parse_read_workers(raw) == expected
+
+    @pytest.mark.parametrize("raw", ["0", "9", "-1", "a", "1.5", "4.0"])
+    def test_invalid_values_raise(self, raw):
+        with pytest.raises(ValueError) as e:
+            _parse_read_workers(raw)
+        assert "READ_WORKERS" in str(e.value)
+        assert "1〜8" in str(e.value)
+
+    def test_load_config_reads_the_value(self, monkeypatch):
+        monkeypatch.delenv("RUN_MODE", raising=False)
+        monkeypatch.delenv("TARGET_SCOPE", raising=False)
+        monkeypatch.delenv("TARGET_ROW", raising=False)
+        monkeypatch.setenv("READ_WORKERS", "4")
+        assert load_config().read_workers == 4
+
+    def test_load_config_default_is_one(self, monkeypatch):
+        monkeypatch.delenv("RUN_MODE", raising=False)
+        monkeypatch.delenv("READ_WORKERS", raising=False)
+        assert load_config().read_workers == 1
+
+    def test_compare_does_not_read_or_validate(self, monkeypatch):
+        monkeypatch.setenv("RUN_MODE", "compare")
+        monkeypatch.delenv("TARGET_SCOPE", raising=False)
+        monkeypatch.delenv("TARGET_ROW", raising=False)
+        monkeypatch.setenv("READ_WORKERS", "0")
+
+        c = load_config()
+
+        assert c.read_workers == 1
+        assert c.runtime.is_compare
 
 
 class TestDeployWorkflow:

@@ -21,6 +21,10 @@ from src.processing.reconcile import ItemDecision, needs_second_reader, reconcil
 
 logger = setup_logger()
 
+# 回数制限（429）と混雑（503）だけ、待って送り直す（§6）。
+RATE_RETRY_CODES = (429, 503)
+RATE_RETRY_WAITS = (5.0, 15.0, 30.0)  # 秒。最大 3 回送り直す
+
 
 @dataclass
 class ReadResources:
@@ -73,6 +77,61 @@ def _stage_logger() -> logging.Logger:
     return sink if sink is not None else logger
 
 
+def _rate_retry_notice(file: DriveFile, label: str) -> Callable[[int, int], None]:
+    """§6 の送り直しの 1 行（文にはファイル名と数字だけ。P14）。"""
+
+    def notice(code: int, attempt: int) -> None:
+        _stage_logger().warning(
+            f"回数制限で送り直します: {file.file_name} {label} code={code} {attempt}回目",
+            extra={"step": "ai_rate_retry"},
+        )
+
+    return notice
+
+
+def _last_error_code(extractor) -> int | None:
+    """直前の呼び出しのエラーコード（分からなければ None）。
+
+    `MagicMock` など `last_call_info` が辞書でないものは None（送り直さない）。
+    """
+    info = getattr(extractor, "last_call_info", None)
+    if not isinstance(info, dict):
+        return None
+    code = info.get("error_code")
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
+
+
+def _extract_with_rate_retry(
+    call: Callable[[], list[ReceiptItem] | None],
+    extractor,
+    sleep: Callable[[float], None],
+    on_exception: Callable[[Exception], None],
+    on_retry: Callable[[int, int], None] | None = None,
+) -> tuple[list[ReceiptItem], str | None, int]:
+    """1 回の読みを呼び、429・503 の `api_error` だけ待って送り直す（§6）。
+
+    戻り値: (明細, 失敗の種類, 送り直した回数)。`on_exception` は失敗のたびに 1 回、
+    `on_retry` は送り直すたびに (エラーコード, 何回目か) で 1 回呼ぶ。
+    """
+    retries = 0
+    while True:
+        try:
+            items = list(call() or [])
+            error = extractor.last_extraction_error
+        except Exception as e:
+            on_exception(e)  # 今と同じログを出す
+            items, error = [], "api_error"
+        if error != "api_error" or retries >= len(RATE_RETRY_WAITS):
+            return items, error, retries
+        code = _last_error_code(extractor)
+        if code not in RATE_RETRY_CODES:
+            return items, error, retries
+        if on_retry is not None:
+            on_retry(code, retries + 1)
+        sleep(RATE_RETRY_WAITS[retries])
+        retries += 1
+
+
 def read_file_dual(
     file: DriveFile,
     resources: ReadResources,
@@ -82,7 +141,7 @@ def read_file_dual(
 ) -> FileReading:
     """両読みの「読み」だけを行う。Sheets には触れない（P3）。
 
-    `sleep` は §6 の送り直し（第 2 歩）で使う。この歩では受け取るだけで使わない。
+    `sleep` は §6 の送り直し（429・503 の待ち）に使う。
     """
     started = time.monotonic()
     reading = FileReading(file=file)
@@ -108,36 +167,46 @@ def read_file_dual(
         finally:
             timings["ocr"] = _elapsed_ms(ocr_started)
 
-        # 3. 画像から（1 回だけ。先に呼ぶ）
+        # 3. 画像から（1 回だけ。先に呼ぶ。429・503 は §6 で送り直す）
         image_started = time.monotonic()
-        try:
-            reading.image_items = resources.ai.extract_from_file(reading.file)
-            reading.image_error = resources.ai.last_extraction_error
-        except Exception as e:
+
+        def log_image_exception(e: Exception) -> None:
             _stage_logger().error(
                 f"両読み 画像からの抽出例外: {reading.file.file_name}: {e}",
                 extra={"step": "dual_image_error", "file_id": reading.file.file_id},
             )
-            reading.image_items = []
-            reading.image_error = "api_error"
+
+        try:
+            reading.image_items, reading.image_error, retries = _extract_with_rate_retry(
+                lambda: resources.ai.extract_from_file(reading.file),
+                resources.ai,
+                sleep,
+                log_image_exception,
+                on_retry=_rate_retry_notice(reading.file, "画像から"),
+            )
+            reading.rate_retries += retries
         finally:
             timings["image"] = _elapsed_ms(image_started)
 
-        # 4. 文字から（OCR が失敗か空なら呼ばない。1 回だけ）
+        # 4. 文字から（OCR が失敗か空なら呼ばない。1 回だけ。429・503 は §6）
         if reading.ocr_ok:
             text_started = time.monotonic()
-            try:
-                reading.text_items = resources.ai.extract_receipt_data(
-                    reading.ocr, reading.file.file_name
-                )
-                reading.text_error = resources.ai.last_extraction_error
-            except Exception as e:
+
+            def log_text_exception(e: Exception) -> None:
                 _stage_logger().error(
                     f"両読み 文字からの抽出例外: {reading.file.file_name}: {e}",
                     extra={"step": "dual_text_error", "file_id": reading.file.file_id},
                 )
-                reading.text_items = []
-                reading.text_error = "api_error"
+
+            try:
+                reading.text_items, reading.text_error, retries = _extract_with_rate_retry(
+                    lambda: resources.ai.extract_receipt_data(reading.ocr, reading.file.file_name),
+                    resources.ai,
+                    sleep,
+                    log_text_exception,
+                    on_retry=_rate_retry_notice(reading.file, "文字から"),
+                )
+                reading.rate_retries += retries
             finally:
                 timings["text"] = _elapsed_ms(text_started)
         else:
@@ -160,19 +229,23 @@ def read_file_dual(
         ):
             reading.second_called = True
             second_started = time.monotonic()
-            try:
-                reading.second_items = list(
-                    resources.second_ai.extract_from_file(reading.file) or []
-                )
-                reading.second_error = resources.second_ai.last_extraction_error
-            except Exception as e:
+
+            def log_second_exception(e: Exception) -> None:
                 # 例外の文には鍵などが混ざりうるので、型の名前だけを出す（N10）。
                 _stage_logger().error(
                     f"両読み もう1人の抽出例外: {reading.file.file_name}: {type(e).__name__}",
                     extra={"step": "second_reader_error", "file_id": reading.file.file_id},
                 )
-                reading.second_items = []
-                reading.second_error = "api_error"
+
+            try:
+                reading.second_items, reading.second_error, retries = _extract_with_rate_retry(
+                    lambda: resources.second_ai.extract_from_file(reading.file),
+                    resources.second_ai,
+                    sleep,
+                    log_second_exception,
+                    on_retry=_rate_retry_notice(reading.file, "もう1人"),
+                )
+                reading.rate_retries += retries
             finally:
                 timings["second"] = _elapsed_ms(second_started)
         return reading

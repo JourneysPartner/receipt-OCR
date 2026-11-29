@@ -752,7 +752,8 @@ def test_main_logs_one_ai_config_line_without_the_key(monkeypatch):
     assert len(lines) == 1
     message = lines[0].args[0]
     assert message == (
-        "AI 設定: 型=gemini-3.5-flash-lite@low 指示文=v3 流れ=dual もう1人=gemini-3.8-flash@low"
+        "AI 設定: 型=gemini-3.5-flash-lite@low 指示文=v3 流れ=dual "
+        "もう1人=gemini-3.8-flash@low 並行=1"
     )
     assert FAKE_KEY not in message
 
@@ -790,7 +791,7 @@ def test_main_text_first_without_the_env_has_no_warning_and_no_second(monkeypatc
 
     assert _flow_warnings(fake_logger) == []
     assert _ai_config_messages(fake_logger) == [
-        "AI 設定: 型=gemini-3.5-flash-lite@low 指示文=v3 流れ=text_first もう1人=なし"
+        "AI 設定: 型=gemini-3.5-flash-lite@low 指示文=v3 流れ=text_first もう1人=なし 並行=1"
     ]
 
 
@@ -803,7 +804,7 @@ def test_main_text_first_with_the_env_warns_exactly_once(monkeypatch):
     assert main_module.main() == 0
 
     assert len(_flow_warnings(fake_logger)) == 1
-    assert _ai_config_messages(fake_logger)[-1].endswith("もう1人=なし")
+    assert _ai_config_messages(fake_logger)[-1].endswith("もう1人=なし 並行=1")
     assert create_mock.call_count == 1
 
 
@@ -814,7 +815,7 @@ def test_main_env_none_shows_no_second_reader(monkeypatch):
     assert main_module.main() == 0
 
     assert _ai_config_messages(fake_logger) == [
-        "AI 設定: 型=gemini-3.5-flash-lite@low 指示文=v3 流れ=dual もう1人=なし"
+        "AI 設定: 型=gemini-3.5-flash-lite@low 指示文=v3 流れ=dual もう1人=なし 並行=1"
     ]
     assert _flow_warnings(fake_logger) == []
 
@@ -828,7 +829,8 @@ def test_main_shows_none_thinking_level_for_both_readers(monkeypatch):
     assert main_module.main() == 0
 
     assert _ai_config_messages(fake_logger) == [
-        "AI 設定: 型=gemini-3.5-flash-lite@none 指示文=v3 流れ=dual もう1人=gemini-3.8-flash@none"
+        "AI 設定: 型=gemini-3.5-flash-lite@none 指示文=v3 流れ=dual "
+        "もう1人=gemini-3.8-flash@none 並行=1"
     ]
 
 

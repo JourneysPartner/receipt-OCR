@@ -227,6 +227,7 @@ class AppConfig:
     log_level: str = "INFO"
     reservation_ttl_minutes: int = 30
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    read_workers: int = 1  # 読みの並行の本数（1〜8。§4）
 
 
 def _parse_int_tuple(env_value: str | None, default: tuple[int, ...]) -> tuple[int, ...]:
@@ -399,6 +400,21 @@ def _parse_ai_request_timeout(raw: str | None) -> int | None:
     return value
 
 
+def _parse_read_workers(raw: str | None) -> int:
+    """READ_WORKERS を 1〜8 の整数にする。無し・空は 1。"""
+    if raw is None or not raw.strip():
+        return 1
+    try:
+        value = int(raw)
+    except ValueError as e:
+        raise ValueError(
+            f"READ_WORKERS は 1〜8 の整数でなければなりません (received={raw!r})"
+        ) from e
+    if not 1 <= value <= 8:
+        raise ValueError(f"READ_WORKERS は 1〜8 の整数でなければなりません (received={raw!r})")
+    return value
+
+
 def load_config() -> AppConfig:
     import json
 
@@ -526,4 +542,8 @@ def load_config() -> AppConfig:
         log_level=os.environ.get("LOG_LEVEL", "INFO"),
         reservation_ttl_minutes=int(os.environ.get("RESERVATION_TTL_MINUTES", "30")),
         runtime=runtime,
+        # 比較（RUN_MODE=compare）では読まない・検査しない（§4.1）。
+        read_workers=(
+            1 if runtime.is_compare else _parse_read_workers(os.environ.get("READ_WORKERS"))
+        ),
     )

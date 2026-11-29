@@ -4,7 +4,10 @@
 顧客ごとの処理結果を集計し、マスターF列に詳細な状態を書き戻す。
 """
 
+import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from src.ai.base import AiExtractor
@@ -445,22 +448,33 @@ class ProcessingManager:
         # 別のファイルの重複を照らす相手（§6.1）。同じ実行で先に処理した分も足していく。
         known_sources = self._load_duplicate_sources(cb)
 
-        # 全ファイルを処理し、結果を集計
-        total = CustomerResult()
-        for file in files:
-            file_result = self._process_file(
-                file,
-                cb,
-                processed_keys,
-                today,
-                now_str,
-                known_receipts=known_sources,
+        # 全ファイルを処理し、結果を集計（条件が揃ったときだけ読みを並行に、§5.3）
+        workers = self._config.read_workers
+        parallel = (
+            workers > 1
+            and self._read_resources_factory is not None
+            and getattr(self._config.ai, "flow", "text_first") == "dual"
+        )
+        if parallel:
+            total = self._process_files_parallel(
+                files, cb, processed_keys, today, now_str, known_sources, workers
             )
-            total.success += file_result.success
-            total.low_confidence += file_result.low_confidence
-            total.manual_entry += file_result.manual_entry
-            total.skipped += file_result.skipped
-            total.errors += file_result.errors
+        else:
+            total = CustomerResult()
+            for file in files:
+                file_result = self._process_file(
+                    file,
+                    cb,
+                    processed_keys,
+                    today,
+                    now_str,
+                    known_receipts=known_sources,
+                )
+                total.success += file_result.success
+                total.low_confidence += file_result.low_confidence
+                total.manual_entry += file_result.manual_entry
+                total.skipped += file_result.skipped
+                total.errors += file_result.errors
 
         # 集計結果からF列の状態文字列を生成
         status_str = total.to_status_string()
@@ -472,6 +486,88 @@ class ProcessingManager:
             f"顧客処理完了: {cust.customer_name} → {status_str}",
             extra={"step": "customer_complete"},
         )
+        return total
+
+    # ── 読みの並行（§5.3） ────────────────────────────
+    def _process_files_parallel(
+        self,
+        files: list[DriveFile],
+        cb: CashbookClient,
+        processed_keys: set[str],
+        today: str,
+        now: str,
+        known: list[ReceiptSource],
+        workers: int,
+    ) -> CustomerResult:
+        """読みだけを `workers` 本で先に進め、判定から先は `files` の順に主スレッドで行う。
+
+        読みの係は書き込みをしない（P3）。`processed_keys` は書き換えない。例外が出たら
+        未着手の読みを取り消し、進行中の読みの終わりを待ってから同じ例外を上げ直す（P7）。
+        """
+        total = CustomerResult()
+        local = threading.local()
+
+        def resources() -> ReadResources:
+            res = getattr(local, "res", None)
+            if res is None:
+                res = self._read_resources_factory()
+                local.res = res
+            return res
+
+        def kind_of(file: DriveFile) -> str:
+            """「skip」「text_first」「dual」のどれか（§5.2 の最初の 2 つの if と同じ）。"""
+            if f"{file.file_id}:-1" in processed_keys:
+                return "skip"
+            if file.mime_type not in RETRY_SUPPORTED_MIMES:
+                return "text_first"
+            return "dual"
+
+        def task(file: DriveFile, has_marks: bool) -> tuple[FileReading, float]:
+            reading = read_file_dual(file, resources(), has_marks=has_marks)
+            return reading, time.monotonic()  # 読み終わりの時刻（待ち時間の計算用）
+
+        window = workers * 2
+        futures: dict[int, tuple[Future, bool]] = {}  # ファイルの番号 → まだ受け取っていない読み
+        next_submit = 0
+        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="read")
+        try:
+            for i, file in enumerate(files):
+                # 先読み: 受け取っていない読みが window 本になるまで、順に出す
+                while next_submit < len(files) and len(futures) < window:
+                    candidate = files[next_submit]
+                    if kind_of(candidate) == "dual":
+                        marks = _has_numbered_marks(candidate.file_id, processed_keys)
+                        futures[next_submit] = (executor.submit(task, candidate, marks), marks)
+                    next_submit += 1
+                kind = kind_of(file)
+                if kind == "dual":
+                    future, marks = futures.pop(i)
+                    reading, finished = future.result()  # 読みの係の例外はここで上がる
+                    wait_ms = int((time.monotonic() - finished) * 1000)
+                    file_result = self._book_file_dual(
+                        file,
+                        reading,
+                        cb,
+                        processed_keys,
+                        today,
+                        now,
+                        known=known,
+                        has_marks=marks,
+                        wait_ms=wait_ms,
+                    )
+                else:
+                    # skip も text_first も、今の入口をそのまま呼ぶ（主スレッド・主の実体）
+                    file_result = self._process_file(
+                        file, cb, processed_keys, today, now, known_receipts=known
+                    )
+                total.success += file_result.success
+                total.low_confidence += file_result.low_confidence
+                total.manual_entry += file_result.manual_entry
+                total.skipped += file_result.skipped
+                total.errors += file_result.errors
+        finally:
+            # 未着手の読みを取り消し、進行中の読みの終わりを待つ（P7）。
+            executor.shutdown(wait=True, cancel_futures=True)
         return total
 
     # ── 1ファイルの処理 ────────────────────────────────

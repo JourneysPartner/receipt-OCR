@@ -11,6 +11,7 @@ from src.drive.client import DriveClient
 from src.logging.logger import setup_logger
 from src.ocr.factory import create_ocr_engine
 from src.processing.manager import ProcessingManager
+from src.processing.reading import ReadResources
 from src.rules.corrections import RuleCorrector
 from src.sheets.client import MasterSheetClient
 
@@ -80,7 +81,7 @@ def main() -> int:
         logger.info(
             f"AI 設定: 型={config.ai.model}@{config.ai.thinking_level or 'none'} "
             f"指示文={config.ai.prompt_version} 流れ={config.ai.flow} "
-            f"もう1人={second_reader}",
+            f"もう1人={second_reader} 並行={config.read_workers}",
             extra={"step": "ai_config"},
         )
 
@@ -103,6 +104,7 @@ def main() -> int:
         ocr = create_ocr_engine(config.ocr)
         ai = create_ai_extractor(config.ai, api_key=config.gemini_api_key)
         second_ai = None
+        second_config = None
         if config.ai.second_reader_model and config.ai.flow == "dual":
             second_config = replace(
                 config.ai,
@@ -110,6 +112,23 @@ def main() -> int:
                 thinking_level=config.ai.second_reader_thinking_level,
             )
             second_ai = create_ai_extractor(second_config, api_key=config.gemini_api_key)
+
+        def make_read_resources() -> ReadResources:
+            """読みの係がスレッドごとに作る実体（§5.3）。主スレッドの実体は渡さない。
+
+            呼ばれるたびに新しい実体を作る（キャッシュしない・共有しない。P5）。
+            """
+            return ReadResources(
+                drive=DriveClient(config.drive, cp),
+                ocr=create_ocr_engine(config.ocr),
+                ai=create_ai_extractor(config.ai, api_key=config.gemini_api_key),
+                second_ai=(
+                    create_ai_extractor(second_config, api_key=config.gemini_api_key)
+                    if second_config is not None
+                    else None
+                ),
+            )
+
         manager = ProcessingManager(
             config=config,
             drive=drive,
@@ -118,6 +137,7 @@ def main() -> int:
             ai=ai,
             corrector=RuleCorrector(confidence_threshold=config.ai.confidence_threshold),
             second_ai=second_ai,
+            read_resources_factory=make_read_resources,
         )
         summary = manager.run()
         logger.info(f"=== ジョブ完了: {summary} ===", extra={"step": "job_complete"})

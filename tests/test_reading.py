@@ -5,7 +5,7 @@ Drive・Vision・Gemini はすべて偽物。日付・金額・店名は架空�
 呼ばれたら失敗する偽物にして、読みの段から呼ばれないことを見る（P3・T2）。
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from unittest.mock import MagicMock
 
 import pytest
@@ -165,6 +165,49 @@ class FakeSecondReader:
             raise self.exception
         self.last_extraction_error = self.error
         return self.items
+
+
+@dataclass
+class Attempt:
+    """送り直しのテスト用に、1 回の呼び出しの結果を決める。"""
+
+    items: list = field(default_factory=list)
+    error: str | None = None
+    error_code: int | None = None
+    exception: Exception | None = None
+    call_info_is_a_dict: bool = True
+
+
+class ScriptedReader:
+    """画像からと文字からで別々の結果の列を返す読み手（T14）。"""
+
+    def __init__(self, *, image=(), text=()) -> None:
+        self._image = list(image)
+        self._text = list(text)
+        self.image_calls = 0
+        self.text_calls = 0
+        self.last_extraction_error: str | None = None
+        self.last_call_info: object = None
+
+    def _run(self, attempts: list[Attempt], calls: int) -> list:
+        attempt = attempts[min(calls, len(attempts) - 1)] if attempts else Attempt()
+        self.last_call_info = (
+            {"error_code": attempt.error_code} if attempt.call_info_is_a_dict else MagicMock()
+        )
+        if attempt.exception is not None:
+            raise attempt.exception
+        self.last_extraction_error = attempt.error
+        return list(attempt.items)
+
+    def extract_from_file(self, file: DriveFile) -> list:
+        calls = self.image_calls
+        self.image_calls += 1
+        return self._run(self._image, calls)
+
+    def extract_receipt_data(self, ocr: OcrResult, file_name: str) -> list:
+        calls = self.text_calls
+        self.text_calls += 1
+        return self._run(self._text, calls)
 
 
 @dataclass
@@ -609,6 +652,212 @@ class TestRateRetryIsNotImplementedYet:
 
         assert reading.second_called is True
         assert reading.rate_retries == 0
+
+
+class TestRateRetry:
+    """T14・§6: 429・503 の `api_error` だけ、5・15・30 秒待って送り直す。"""
+
+    @staticmethod
+    def _scene(reader: ScriptedReader, second: ScriptedReader | None = None) -> Scene:
+        recorder = Recorder()
+        return Scene(
+            recorder=recorder,
+            drive=FakeDrive(recorder),
+            ocr=FakeOcr(recorder, _ocr()),
+            readers=reader,
+            second=second,
+        )
+
+    @staticmethod
+    def _read(scene: Scene, sleeps: list[float]) -> FileReading:
+        return read_file_dual(_file(), scene.resources(), has_marks=False, sleep=sleeps.append)
+
+    def test_429_on_the_image_is_retried_and_the_second_success_is_used(self):
+        image = _item(TODAY, 1000)
+        reader = ScriptedReader(
+            image=[Attempt(error="api_error", error_code=429), Attempt(items=[image])],
+            text=[Attempt(items=[image])],
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader), sleeps)
+
+        assert reader.image_calls == 2
+        assert reading.image_items == [image]
+        assert reading.image_error is None
+        assert reading.rate_retries == 1
+        assert sleeps == [5.0]
+
+    def test_503_on_the_text_is_retried(self):
+        image = _item(TODAY, 1000)
+        text = _item(TODAY, 1000)
+        reader = ScriptedReader(
+            image=[Attempt(items=[image])],
+            text=[Attempt(error="api_error", error_code=503), Attempt(items=[text])],
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader), sleeps)
+
+        assert reader.text_calls == 2
+        assert reading.text_items == [text]
+        assert reading.text_error is None
+        assert reading.rate_retries == 1
+        assert sleeps == [5.0]
+
+    def test_three_retries_then_the_fourth_failure_is_kept(self):
+        reader = ScriptedReader(
+            image=[
+                Attempt(error="api_error", error_code=429),
+                Attempt(error="api_error", error_code=503),
+                Attempt(error="api_error", error_code=429),
+                Attempt(error="api_error", error_code=503),
+            ],
+            text=[Attempt(items=[_item()])],
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader), sleeps)
+
+        assert reader.image_calls == 4
+        assert reading.image_items == []
+        assert reading.image_error == "api_error"
+        assert reading.rate_retries == 3
+        assert sleeps == [5.0, 15.0, 30.0]
+
+    def test_a_success_after_a_retry_stops_retrying(self):
+        reader = ScriptedReader(
+            image=[
+                Attempt(error="api_error", error_code=429),
+                Attempt(items=[_item()]),
+            ],
+            text=[Attempt(items=[_item()])],
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader), sleeps)
+
+        assert reader.image_calls == 2
+        assert reading.rate_retries == 1
+        assert sleeps == [5.0]
+
+    @pytest.mark.parametrize("code", [400, 500, None])
+    def test_other_error_codes_are_not_retried(self, code):
+        reader = ScriptedReader(
+            image=[Attempt(error="api_error", error_code=code), Attempt(items=[_item()])],
+            text=[Attempt(items=[_item()])],
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader), sleeps)
+
+        assert reader.image_calls == 1
+        assert reading.rate_retries == 0
+        assert sleeps == []
+
+    def test_a_non_dict_last_call_info_is_not_retried(self):
+        reader = ScriptedReader(
+            image=[
+                Attempt(error="api_error", error_code=429, call_info_is_a_dict=False),
+                Attempt(items=[_item()]),
+            ],
+            text=[Attempt(items=[_item()])],
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader), sleeps)
+
+        assert reader.image_calls == 1
+        assert reading.rate_retries == 0
+        assert sleeps == []
+
+    @pytest.mark.parametrize("error", ["parse_error", "zero_items"])
+    def test_parse_and_zero_item_errors_are_not_retried_even_with_429(self, error):
+        reader = ScriptedReader(
+            image=[Attempt(error=error, error_code=429), Attempt(items=[_item()])],
+            text=[Attempt(items=[_item()])],
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader), sleeps)
+
+        assert reader.image_calls == 1
+        assert reading.image_error == error
+        assert reading.rate_retries == 0
+        assert sleeps == []
+
+    def test_the_second_reader_is_retried_too(self):
+        image = _item(TODAY, 1000)
+        second_item = _item(TODAY, 1000)
+        reader = ScriptedReader(
+            image=[Attempt(items=[image])],
+            text=[Attempt(items=[_item(TODAY, 1500)])],
+        )
+        second = ScriptedReader(
+            image=[
+                Attempt(error="api_error", error_code=429),
+                Attempt(items=[second_item]),
+            ]
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader, second), sleeps)
+
+        assert second.image_calls == 2
+        assert reading.second_called is True
+        assert reading.second_items == [second_item]
+        assert reading.second_error is None
+        assert reading.rate_retries == 1
+        assert sleeps == [5.0]
+
+    def test_an_exception_with_429_is_retried_and_logged_once_per_attempt(self, monkeypatch):
+        fake_logger = MagicMock()
+        monkeypatch.setattr(manager_module, "logger", fake_logger)
+        reader = ScriptedReader(
+            image=[
+                Attempt(error="api_error", error_code=429, exception=RuntimeError("サンプル429")),
+                Attempt(items=[_item()]),
+            ],
+            text=[Attempt(items=[_item()])],
+        )
+        sleeps: list[float] = []
+
+        reading = self._read(self._scene(reader), sleeps)
+
+        assert reader.image_calls == 2
+        assert reading.rate_retries == 1
+        assert sleeps == [5.0]
+        errors = [
+            call
+            for call in fake_logger.error.call_args_list
+            if call.kwargs.get("extra", {}).get("step") == "dual_image_error"
+        ]
+        assert len(errors) == 1
+        assert errors[0].args[0] == "両読み 画像からの抽出例外: sample-1.jpg: サンプル429"
+
+    def test_each_retry_logs_a_warning_with_the_rate_step(self, monkeypatch):
+        fake_logger = MagicMock()
+        monkeypatch.setattr(manager_module, "logger", fake_logger)
+        reader = ScriptedReader(
+            image=[
+                Attempt(error="api_error", error_code=429),
+                Attempt(error="api_error", error_code=503),
+                Attempt(items=[_item()]),
+            ],
+            text=[Attempt(items=[_item()])],
+        )
+
+        self._read(self._scene(reader), [])
+
+        warnings = [
+            call
+            for call in fake_logger.warning.call_args_list
+            if call.kwargs.get("extra", {}).get("step") == "ai_rate_retry"
+        ]
+        assert [call.args[0] for call in warnings] == [
+            "回数制限で送り直します: sample-1.jpg 画像から code=429 1回目",
+            "回数制限で送り直します: sample-1.jpg 画像から code=503 2回目",
+        ]
 
 
 class TestTimings:
