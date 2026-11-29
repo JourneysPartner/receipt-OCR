@@ -783,6 +783,10 @@ function purposeAbsentKeywordRule_(keywordRule) {
  * `purposeColumn: null`・`columnProfile` の幅を1つ狭める・`keywordRule` から
  * `使用用途` を除く・`purposeAbsentOf` の印。`formatId`・`version` は同じ。
  *
+ * 区切りの規則（`sectionBreakRule`）はそのまま写す。区切りの見出しは行の
+ * どの列にあっても当たり（`parserSectionBreakIndexes_`）、用途の列に頼らない
+ * ので、用途の列を外しても打ち切りは同じ。
+ *
  * @param {*} def
  * @return {?Object}
  */
@@ -796,7 +800,6 @@ function purposeAbsentVariant_(def) {
   var purposeIndex = detectorColumnIndex_(def.purposeColumn);
   if (purposeIndex < 0 || purposeIndex !== profile.maxColumns - 1) return null;
   if (!purposeAbsentColumnsAreLeft_(def, purposeIndex)) return null;
-  if (def.sectionBreakRule) return null;
   var keywordRule = purposeAbsentKeywordRule_(def.keywordRule);
   if (!keywordRule) return null;
   // 判定の語が少ない形式では予備を作らない。`使用用途` を除いた後の語が

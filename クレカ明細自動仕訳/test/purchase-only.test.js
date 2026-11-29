@@ -201,7 +201,6 @@ module.exports = ({test, assert, gas}) => {
         excludeRowRanges: [{from: 1, to: 1}], excludeWhenDateAndAmountEmpty: true,
         rules: [{id: 'r', target: 'cell', column: 'K', match: 'empty'}]}}),
       '予備金額が用途の列': Object.assign({}, ucs, {amountFallbackColumn: 'K'}),
-      '区切りの規則あり': Object.assign({}, ucs, {sectionBreakRule: {patterns: ['架空']}}),
       '列構造の index が用途の列': Object.assign({}, ucs, {columnProfile: Object.assign(
         {}, ucs.columnProfile, {columns: ucs.columnProfile.columns.concat([
           {index: 10, type: 'text', required: false}])})}),

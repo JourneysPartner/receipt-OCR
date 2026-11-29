@@ -776,8 +776,10 @@ var ANNOTATED_FORMAT_SPECS_ = [
   {
     formatId: 'ucs_family', formatName: 'UCS系Excel（11列・数値YYYYMMDD・用途K）',
     fileTypes: ['xlsx'],
+    // 見出しのセルが1つ欠けた明細を読むため、5語中4語で通す。幅（11）と
+    // 列の型（C日付・D文字・E数）が別の形式とは分かれる。
     keywordRule: {allOf: [{maxRow: 1,
-      keywords: ['支払方法コード', '支払方法', '利用日', '加盟店名称', '利用金額'], minMatch: 5}]},
+      keywords: ['支払方法コード', '支払方法', '利用日', '加盟店名称', '利用金額'], minMatch: 4}]},
     headerRow: 1, dataStartRow: 2,
     dateColumn: 'C', merchantColumn: 'D', amountColumn: 'E', purposeColumn: 'K',
     columnProfile: {minColumns: 11, maxColumns: 11, sampleRows: 5, columns: [
@@ -896,8 +898,10 @@ var ANNOTATED_FORMAT_SPECS_ = [
   {
     formatId: 'aeon_x9', formatName: 'イオン系Excel（9列・数値YYMMDD・用途I）',
     fileTypes: ['xlsx'],
+    // 見出しのセルが1つ欠けた明細を読むため、5語中4語で通す。幅（9）と
+    // 列の型（A日付・C文字・G数）が別の形式とは分かれる。
     keywordRule: {allOf: [{maxRow: 8,
-      keywords: ['ご利用カード', 'ご利用明細', 'ご利用日', 'ご利用先', 'ご利用金額'], minMatch: 5}]},
+      keywords: ['ご利用カード', 'ご利用明細', 'ご利用日', 'ご利用先', 'ご利用金額'], minMatch: 4}]},
     headerRow: 8, dataStartRow: 9,
     dateColumn: 'A', merchantColumn: 'C', amountColumn: 'G', purposeColumn: 'I',
     columnProfile: {minColumns: 9, maxColumns: 9, sampleRows: 5, columns: [
@@ -920,8 +924,10 @@ var ANNOTATED_FORMAT_SPECS_ = [
     // イオン系の10列。9列（aeon_x9）と同じ並びで、用途の列だけが J に増える。
     formatId: 'aeon_x10', formatName: 'イオン系Excel（10列・数値YYMMDD・用途J）',
     fileTypes: ['xlsx'],
+    // 見出しのセルが1つ欠けた明細を読むため、5語中4語で通す。幅（10）と
+    // 列の型（A日付・C文字・G数）が別の形式とは分かれる。
     keywordRule: {allOf: [{maxRow: 8,
-      keywords: ['ご利用カード', 'ご利用明細', 'ご利用日', 'ご利用先', 'ご利用金額'], minMatch: 5}]},
+      keywords: ['ご利用カード', 'ご利用明細', 'ご利用日', 'ご利用先', 'ご利用金額'], minMatch: 4}]},
     headerRow: 8, dataStartRow: 9,
     dateColumn: 'A', merchantColumn: 'C', amountColumn: 'G', purposeColumn: 'J',
     columnProfile: {minColumns: 10, maxColumns: 10, sampleRows: 5, columns: [
@@ -1117,6 +1123,15 @@ function installDocomoDepositRules() {
 /** 第3段で足す新しい形式。この順に投入する。 */
 var PHASE3_NEW_FORMAT_IDS_ = Object.freeze(['aeon_x10', 'smbc_family_x6']);
 
+/** 判定の語を「5 語中 4 語」にゆるめる形式と、その 5 語（本番の定義がこの 5 語のときだけ直す）。 */
+var RELAXED_KEYWORD_FORMATS_ = Object.freeze({
+  ucs_family: Object.freeze(['支払方法コード', '支払方法', '利用日', '加盟店名称', '利用金額']),
+  aeon_x9: Object.freeze(['ご利用カード', 'ご利用明細', 'ご利用日', 'ご利用先', 'ご利用金額']),
+  aeon_x10: Object.freeze(['ご利用カード', 'ご利用明細', 'ご利用日', 'ご利用先', 'ご利用金額'])
+});
+var RELAXED_KEYWORD_FROM_ = 5;
+var RELAXED_KEYWORD_TO_ = 4;
+
 /**
  * 第3段の形式と規則をカード形式マスターへ入れる。既定は見るだけ（何も書かない）。
  *
@@ -1191,6 +1206,108 @@ function installPhase3Formats(apply) {
     var patched = patchFormatField_('exclusionRule', wanted, 'ENHANCEMENT');
     patched.forEach(function(entry) {
       var slot = result.memberRule.filter(function(item) {
+        return item.formatId === entry.formatId;
+      })[0];
+      if (!slot) return;
+      if (entry.skipped) {
+        slot.action = entry.skipped;
+        return;
+      }
+      slot.version = entry.version;
+    });
+    forgetFormatDefinitions_();
+  }
+
+  Logger.log(JSON.stringify(result, null, 2));
+  return result;
+}
+
+/**
+ * 本番の判定キーワードが「見込みどおりの形」なら、その条件（allOf[0]）を返す。違えば null。
+ * 見込みどおり＝allOf がちょうど 1 条件・anyOf が無い（undefined・null・空の配列）・
+ * 語が expectedWords と同じ集まり（数も同じ・重なりなし）・maxRow と minMatch が整数。
+ * @param {*} keywordRule
+ * @param {!Array<string>} expectedWords
+ * @return {?Object}
+ */
+function relaxedKeywordCondition_(keywordRule, expectedWords) {
+  if (!keywordRule || typeof keywordRule !== 'object') return null;
+  if (!Array.isArray(keywordRule.allOf) || keywordRule.allOf.length !== 1) return null;
+  var anyOf = keywordRule.anyOf;
+  if (anyOf !== undefined && anyOf !== null &&
+      !(Array.isArray(anyOf) && anyOf.length === 0)) return null;
+  var condition = keywordRule.allOf[0];
+  if (!condition || typeof condition !== 'object') return null;
+  if (!Array.isArray(condition.keywords)) return null;
+  if (!Number.isInteger(condition.maxRow)) return null;
+  if (!Number.isInteger(condition.minMatch)) return null;
+  if (!Array.isArray(expectedWords)) return null;
+  var actualWords = condition.keywords.map(function(word) {
+    return normalizeMerchant(String(word));
+  }).sort();
+  var wantedWords = expectedWords.map(function(word) {
+    return normalizeMerchant(String(word));
+  }).sort();
+  if (JSON.stringify(actualWords) !== JSON.stringify(wantedWords)) return null;
+  return condition;
+}
+
+/**
+ * 判定の語を「5 語中 4 語」にゆるめた版をカード形式マスターへ入れる。既定は見るだけ（何も書かない）。
+ * 本番の今の定義を写して minMatch だけを直す（コードの定義で置き換えない）。
+ * @param {boolean=} apply true のときだけ書く
+ * @return {{apply:boolean, formats:!Array<!Object>}}
+ */
+function installKeywordRelaxation(apply) {
+  loadSettingsFromProperties();
+  var doApply = apply === true;
+  var result = {apply: doApply, formats: []};
+  var wanted = Object.create(null);
+
+  Object.keys(RELAXED_KEYWORD_FORMATS_).forEach(function(formatId) {
+    var current = loadFormatDefinitions({formatId: formatId, enabled: true})[0];
+    if (!current) {
+      // 無効な版だけがあるときもここへ来る。無効な形式を戻さない。
+      result.formats.push({formatId: formatId, action: 'NOT_INSTALLED'});
+      return;
+    }
+    if (current.valid !== true) {
+      result.formats.push({formatId: formatId, action: 'INVALID_DEFINITION'});
+      return;
+    }
+    var condition = relaxedKeywordCondition_(current.keywordRule,
+      RELAXED_KEYWORD_FORMATS_[formatId]);
+    if (!condition) {
+      // 画面や別の後付けで語が変わっていたら触らない。
+      result.formats.push({formatId: formatId, action: 'UNEXPECTED_RULE'});
+      return;
+    }
+    if (condition.minMatch === RELAXED_KEYWORD_TO_) {
+      result.formats.push({formatId: formatId, action: 'ALREADY_SET'});
+      return;
+    }
+    if (condition.minMatch !== RELAXED_KEYWORD_FROM_) {
+      // 3 以下を 4 に上げることも、6 以上を下げることもしない。
+      result.formats.push({formatId: formatId, action: 'UNEXPECTED_RULE',
+        minMatch: condition.minMatch});
+      return;
+    }
+    // 本番の定義を深く写し、minMatch だけを直したものを「あるべき値」にする。
+    var next = JSON.parse(JSON.stringify(current.keywordRule));
+    next.allOf[0].minMatch = RELAXED_KEYWORD_TO_;
+    if (!doApply) {
+      result.formats.push({formatId: formatId, action: 'WOULD_RELAX',
+        version: current.version});
+      return;
+    }
+    wanted[formatId] = next;
+    result.formats.push({formatId: formatId, action: 'RELAXED'});
+  });
+
+  if (doApply && Object.keys(wanted).length) {
+    var patched = patchFormatField_('keywordRule', wanted, 'ENHANCEMENT');
+    patched.forEach(function(entry) {
+      var slot = result.formats.filter(function(item) {
         return item.formatId === entry.formatId;
       })[0];
       if (!slot) return;
