@@ -9,7 +9,7 @@ Google Sheets API クライアント
 import random
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from google.oauth2 import service_account
@@ -198,6 +198,31 @@ class ActiveReservation:
     reservation_id: str
     status: str
     processed_at: str
+
+
+@dataclass(frozen=True)
+class RowRequest:
+    """予約したい 1 行（仕様 §5.2）。"""
+
+    file_id: str
+    file_name: str
+    receipt_index: int
+    details: ReceiptDetails = field(default_factory=ReceiptDetails)
+
+
+@dataclass(frozen=True)
+class RowWrite:
+    """「入力用」の 1 行に書く中身。kind は "item"（通常の行）か "manual"（要手入力の行）。"""
+
+    kind: str
+    file_link: str
+    item: CorrectedItem | None = None  # kind="item" のとき必須
+    error_detail: str | None = None  # kind="item": O 列の注記
+    date_hint: str = ""  # 以下は kind="manual"
+    error_hint: str = ""
+    corrected: CorrectedItem | None = None
+    short_label: str | None = None
+    amount: int | None = None
 
 
 # ================================================================
@@ -656,6 +681,127 @@ class CashbookClient:
             res.append((row, rid))
         return res
 
+    # ── 行予約（複数ファイル分をまとめる） ─────────────
+    def reserve_rows_group(
+        self, entries: list[RowRequest | ProcessRecord]
+    ) -> list[tuple[int, str]]:
+        """予約を 1 回の追記にまとめる（仕様 §5.4）。
+
+        `entries` は処理管理に足す行を足したい順に並べたもの。`RowRequest` は
+        予約する行、`ProcessRecord` はそのまま足す行（重複の記録）。
+        戻り値は `RowRequest` の順の (出納帳の行, 予約 ID)。
+        重複の記録は最初の追記にだけ入れる（W4）。
+        """
+        requests = [e for e in entries if isinstance(e, RowRequest)]
+        if not requests:
+            self.append_process_records([e for e in entries if isinstance(e, ProcessRecord)])
+            return []
+
+        now = datetime.now(JST).isoformat()
+        for attempt in range(3):
+            rows = self.find_available_rows(len(requests))
+            reservation_records: list[ProcessRecord] = []
+            reservations: list[tuple[int, str]] = []
+            for row, request in zip(rows, requests):
+                rid = str(uuid.uuid4())
+                reservation_records.append(
+                    ProcessRecord(
+                        file_id=request.file_id,
+                        file_name=request.file_name,
+                        receipt_index=request.receipt_index,
+                        processed_at=now,
+                        status=ProcessStatus.RESERVED.value,
+                        cashbook_row=row,
+                        reservation_id=rid,
+                        details=request.details,
+                    )
+                )
+                reservations.append((row, rid))
+
+            if attempt == 0:
+                # 足したい順のまま、RowRequest の所を予約の record にする。
+                ordered: list[ProcessRecord] = []
+                by_request = iter(reservation_records)
+                for entry in entries:
+                    if isinstance(entry, RowRequest):
+                        ordered.append(next(by_request))
+                    elif isinstance(entry, ProcessRecord):
+                        ordered.append(entry)
+                self.append_process_records(ordered)
+            else:
+                # やり直しでは重複の記録を足さない（W4）。
+                self.append_process_records(list(reservation_records))
+
+            my_rids = {rid for _, rid in reservations}
+            occupied, log = self._read_occupied_and_log()
+            active = self._active_from_log(log)
+            conflict = False
+            for row, _ in reservations:
+                if row in occupied:
+                    conflict = True
+                    break
+                if any(a.reservation_id not in my_rids for a in active.get(row, [])):
+                    conflict = True
+                    break
+            if not conflict:
+                self._remember_reservation_rows(my_rids, active)
+                logger.info(f"行予約成功: {rows}", extra={"step": "row_reserve"})
+                return reservations
+
+            # この回の自分の予約だけを期限切れにする。確かめで見た行が 1 つに
+            # 決まる物は 1 回の batchUpdate にまとめる（§5.4）。
+            rows_by_rid: dict[str, list[int]] = {}
+            for active_reservations in active.values():
+                for a in active_reservations:
+                    rows_by_rid.setdefault(a.reservation_id, []).append(a.sheet_row)
+            sheet = self._config.process_log_sheet_name
+            data: list[dict] = []
+            missing: list[str] = []
+            for _row, rid in reservations:
+                found = rows_by_rid.get(rid, [])
+                if len(found) == 1:
+                    data.append(
+                        {
+                            "range": f"'{sheet}'!F{found[0]}",
+                            "values": [[ProcessStatus.EXPIRED.value]],
+                        }
+                    )
+                else:
+                    missing.append(rid)
+            if data:
+                _execute(
+                    self._sheets.values().batchUpdate(
+                        spreadsheetId=self._spreadsheet_id,
+                        body={"valueInputOption": "RAW", "data": data},
+                    ),
+                    idempotent=True,
+                    sleep=self._sleep,
+                )
+            for rid in missing:
+                self.update_reservation_status(rid, ProcessStatus.EXPIRED.value)
+
+        # 3 回ぶつかった後は、今と同じく確かめをしない最後の予約（行は覚えない）。
+        rows = self.find_available_rows(len(requests))
+        res: list[tuple[int, str]] = []
+        final_records: list[ProcessRecord] = []
+        for row, request in zip(rows, requests):
+            rid = str(uuid.uuid4())
+            final_records.append(
+                ProcessRecord(
+                    file_id=request.file_id,
+                    file_name=request.file_name,
+                    receipt_index=request.receipt_index,
+                    processed_at=now,
+                    status=ProcessStatus.RESERVED.value,
+                    cashbook_row=row,
+                    reservation_id=rid,
+                    details=request.details,
+                )
+            )
+            res.append((row, rid))
+        self.append_process_records(final_records)
+        return res
+
     # ── 予約ステータス更新 ─────────────────────────────
     def _remember_reservation_rows(
         self,
@@ -710,6 +856,36 @@ class CashbookClient:
                 )
                 return True
         return False
+
+    # ── 予約ステータス更新（まとめる） ─────────────────
+    def update_reservation_statuses(self, updates: list[tuple[str, str]]) -> None:
+        """(予約 ID, 新しい状態) を 1 回の batchUpdate にまとめる（仕様 §5.8）。
+
+        覚えの無い予約 ID は、今の「読み直して探す」へ 1 件ずつ回す（W9）。
+        """
+        if not updates:
+            return
+        sheet = self._config.process_log_sheet_name
+        remembered = getattr(self, "_reservation_rows", {})
+        data: list[dict] = []
+        unknown: list[tuple[str, str]] = []
+        for rid, new_status in updates:
+            row_number = remembered.get(rid)
+            if row_number is None:
+                unknown.append((rid, new_status))
+            else:
+                data.append({"range": f"'{sheet}'!F{row_number}", "values": [[new_status]]})
+        if data:
+            _execute(
+                self._sheets.values().batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"valueInputOption": "RAW", "data": data},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
+        for rid, new_status in unknown:
+            self.update_reservation_status(rid, new_status)
 
     # ── stale reserved 回収 ────────────────────────────
     def cleanup_stale_reservations(self, ttl_minutes: int = 30) -> int:
@@ -823,6 +999,59 @@ class CashbookClient:
             sleep=self._sleep,
         )
 
+    # ── 数式コピー（複数行をまとめる） ─────────────────
+    def copy_formulas_to_rows(self, rows: list[int]) -> None:
+        """数式の写しを 1 回の batchUpdate にまとめる（仕様 §5.5）。
+
+        行番号の小さい順に並べ、各行の要求は `copy_formulas_to_row` と同じ
+        （開始行そのものは飛ばす。W10）。
+        """
+        cols = self._config.formula_copy_columns
+        if not cols or not rows:
+            return
+        start_row = self._config.cashbook_data_start_row
+        pairs: list[tuple[int, int]] = []
+        for target_row in sorted(rows):
+            src = max(target_row - 1, start_row)
+            if src == target_row:
+                continue
+            pairs.append((src, target_row))
+        if not pairs:
+            return
+        sid = self._get_sheet_id(self.cashbook_sheet_name)
+        reqs = [
+            {
+                "copyPaste": {
+                    "source": {
+                        "sheetId": sid,
+                        "startRowIndex": src - 1,
+                        "endRowIndex": src,
+                        "startColumnIndex": c,
+                        "endColumnIndex": c + 1,
+                    },
+                    "destination": {
+                        "sheetId": sid,
+                        "startRowIndex": target_row - 1,
+                        "endRowIndex": target_row,
+                        "startColumnIndex": c,
+                        "endColumnIndex": c + 1,
+                    },
+                    "pasteType": "PASTE_FORMULA",
+                    "pasteOrientation": "NORMAL",
+                }
+            }
+            for src, target_row in pairs
+            for c in cols
+        ]
+        _execute(
+            self._sheets.batchUpdate(
+                spreadsheetId=self._spreadsheet_id,
+                body={"requests": reqs},
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
+
     # ── 出納帳: 通常行 ─────────────────────────────────
     def write_cashbook_row(
         self,
@@ -838,6 +1067,27 @@ class CashbookClient:
         vals に含まれないフィールドは一切書き込まない（既存値/数式を保護する）。
         `error_detail` は O 列（同じファイルの中の重複の注記。仕様 §5・§11.4）。
         """
+        data = self._cashbook_row_data(row, item, file_link, error_detail=error_detail)
+        if data:
+            _execute(
+                self._sheets.values().batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"valueInputOption": "USER_ENTERED", "data": data},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
+        return row
+
+    def _cashbook_row_data(
+        self,
+        row: int,
+        item: CorrectedItem,
+        file_link: str,
+        *,
+        error_detail: str | None = None,
+    ) -> list[dict]:
+        """write_cashbook_row が送る data（range と values の並び）。"""
         sheet = self.cashbook_sheet_name
         col_map = self._config.cashbook_column_map
         prot = set(self._config.protected_columns)
@@ -878,16 +1128,7 @@ class CashbookClient:
                     "values": [[error_detail]],
                 }
             )
-        if data:
-            _execute(
-                self._sheets.values().batchUpdate(
-                    spreadsheetId=self._spreadsheet_id,
-                    body={"valueInputOption": "USER_ENTERED", "data": data},
-                ),
-                idempotent=True,
-                sleep=self._sleep,
-            )
-        return row
+        return data
 
     # ── 出納帳: 要手入力行 ─────────────────────────────
     # 書き込み仕様:
@@ -923,6 +1164,38 @@ class CashbookClient:
         ときだけ M列にも書く。`amount` が None・1 未満・bool・整数でない・
         `支出金額` の列が無い・守る列のときは M列を触らない（仕様 §5）。
         """
+        data = self._manual_entry_row_data(
+            row,
+            file_link,
+            date_hint,
+            error_hint,
+            corrected=corrected,
+            short_label=short_label,
+            amount=amount,
+        )
+        if data:
+            _execute(
+                self._sheets.values().batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"valueInputOption": "USER_ENTERED", "data": data},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
+        return row
+
+    def _manual_entry_row_data(
+        self,
+        row: int,
+        file_link: str,
+        date_hint: str,
+        error_hint: str,
+        *,
+        corrected: CorrectedItem | None = None,
+        short_label: str | None = None,
+        amount: int | None = None,
+    ) -> list[dict]:
+        """write_manual_entry_row が送る data。"""
         sheet = self.cashbook_sheet_name
         col_map = self._config.cashbook_column_map
         prot = set(self._config.protected_columns)
@@ -972,7 +1245,57 @@ class CashbookClient:
                     "values": [[error_hint]],
                 }
             )
+        return data
 
+    # ── 出納帳: 行＋written を 1 回で書く（まとめ） ────────
+    def write_rows_and_mark_written(self, writes: list[tuple[int, str, RowWrite]]) -> None:
+        """「入力用」の行の値と状態 `written` を同じ 1 回の要求で書く（仕様 §5.6・W3）。
+
+        `writes` は (出納帳の行, 予約 ID, 書く中身)。確かめで行を覚えている予約 ID は
+        F 列に `written` を同じ要求へ入れる。覚えの無い予約 ID は、その後に
+        `update_reservation_status` で 1 件ずつ（W9）。
+        """
+        if not writes:
+            return
+        # 知らない kind は、どの要求（読みも）より先に落とす。
+        for _row, _rid, write in writes:
+            if write.kind not in ("item", "manual"):
+                raise ValueError(f"知らない kind: {write.kind}")
+        data: list[dict] = []
+        for row, _rid, write in writes:
+            if write.kind == "item":
+                data.extend(
+                    self._cashbook_row_data(
+                        row,
+                        write.item,
+                        write.file_link,
+                        error_detail=write.error_detail,
+                    )
+                )
+            else:
+                data.extend(
+                    self._manual_entry_row_data(
+                        row,
+                        write.file_link,
+                        write.date_hint,
+                        write.error_hint,
+                        corrected=write.corrected,
+                        short_label=write.short_label,
+                        amount=write.amount,
+                    )
+                )
+
+        sheet = self._config.process_log_sheet_name
+        remembered = getattr(self, "_reservation_rows", {}) or {}
+        for _row, rid, _write in writes:
+            row_number = remembered.get(rid)
+            if row_number is not None:
+                data.append(
+                    {
+                        "range": f"'{sheet}'!F{row_number}",
+                        "values": [[ProcessStatus.WRITTEN.value]],
+                    }
+                )
         if data:
             _execute(
                 self._sheets.values().batchUpdate(
@@ -982,7 +1305,9 @@ class CashbookClient:
                 idempotent=True,
                 sleep=self._sleep,
             )
-        return row
+        for _row, rid, _write in writes:
+            if remembered.get(rid) is None:
+                self.update_reservation_status(rid, ProcessStatus.WRITTEN.value)
 
     # ── 重複防止 ───────────────────────────────────
     def get_processed_keys(self) -> set[str]:
@@ -1047,8 +1372,8 @@ class CashbookClient:
             )
         return records
 
-    def append_process_record(self, record: ProcessRecord) -> None:
-        sheet = self._config.process_log_sheet_name
+    def _process_record_row(self, record: ProcessRecord) -> tuple[list, bool]:
+        """処理管理の 1 行（A..K の 11 個＋L..Q の 6 個）と、L..Q に値があるか。"""
         row = [
             record.file_id,
             record.file_name,
@@ -1071,7 +1396,12 @@ class CashbookClient:
             _log_cell(details.receipt_no),
             _log_cell(record.duplicate_of),
         ]
-        if any(new_cells):
+        return row + new_cells, any(new_cells)
+
+    def append_process_record(self, record: ProcessRecord) -> None:
+        sheet = self._config.process_log_sheet_name
+        row, has_details = self._process_record_row(record)
+        if has_details:
             # A..K は今までどおり。L..Q は ' 付きの文字列で足す。
             _execute(
                 self._sheets.values().append(
@@ -1079,7 +1409,7 @@ class CashbookClient:
                     range=f"'{sheet}'!A:Q",
                     valueInputOption="USER_ENTERED",
                     insertDataOption="INSERT_ROWS",
-                    body={"values": [row + new_cells]},
+                    body={"values": [row]},
                 ),
                 idempotent=False,
                 sleep=self._sleep,
@@ -1091,16 +1421,37 @@ class CashbookClient:
                 range=f"'{sheet}'!A:K",
                 valueInputOption="USER_ENTERED",
                 insertDataOption="INSERT_ROWS",
-                body={"values": [row]},
+                body={"values": [row[:11]]},
+            ),
+            idempotent=False,
+            sleep=self._sleep,
+        )
+
+    def append_process_records(self, records: list[ProcessRecord]) -> None:
+        """処理管理の行を 1 回の追記にまとめる（仕様 §5.3）。
+
+        空なら何も送らない。L..Q が空の record は `""` を 6 個にして 17 個で送る。
+        """
+        if not records:
+            return
+        sheet = self._config.process_log_sheet_name
+        values = [self._process_record_row(record)[0] for record in records]
+        _execute(
+            self._sheets.values().append(
+                spreadsheetId=self._spreadsheet_id,
+                range=f"'{sheet}'!A:Q",
+                valueInputOption="USER_ENTERED",
+                insertDataOption="INSERT_ROWS",
+                body={"values": values},
             ),
             idempotent=False,
             sleep=self._sleep,
         )
 
     # ── AI詳細ログ ─────────────────────────────────
-    def append_ai_log(self, record: AiLogRecord) -> None:
-        sheet = self._config.ai_log_sheet_name
-        row = [
+    def _ai_log_row(self, record: AiLogRecord) -> list:
+        """AI 詳細ログの 1 行（17 個）。"""
+        return [
             record.timestamp,
             record.file_id,
             record.file_name,
@@ -1119,13 +1470,33 @@ class CashbookClient:
             str(record.needs_review),
             record.memo,
         ]
+
+    def append_ai_log(self, record: AiLogRecord) -> None:
+        sheet = self._config.ai_log_sheet_name
         _execute(
             self._sheets.values().append(
                 spreadsheetId=self._spreadsheet_id,
                 range=f"'{sheet}'!A:Q",
                 valueInputOption="USER_ENTERED",
                 insertDataOption="INSERT_ROWS",
-                body={"values": [row]},
+                body={"values": [self._ai_log_row(record)]},
+            ),
+            idempotent=False,
+            sleep=self._sleep,
+        )
+
+    def append_ai_logs(self, records: list[AiLogRecord]) -> None:
+        """AI 詳細ログの行を 1 回の追記にまとめる（仕様 §5.7）。空なら送らない。"""
+        if not records:
+            return
+        sheet = self._config.ai_log_sheet_name
+        _execute(
+            self._sheets.values().append(
+                spreadsheetId=self._spreadsheet_id,
+                range=f"'{sheet}'!A:Q",
+                valueInputOption="USER_ENTERED",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [self._ai_log_row(record) for record in records]},
             ),
             idempotent=False,
             sleep=self._sleep,
