@@ -228,6 +228,7 @@ class AppConfig:
     reservation_ttl_minutes: int = 30
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     read_workers: int = 1  # 読みの並行の本数（1〜8。§4）
+    write_group_files: int = 1  # 書き込みをまとめるファイル数（1〜20。§4）
 
 
 def _parse_int_tuple(env_value: str | None, default: tuple[int, ...]) -> tuple[int, ...]:
@@ -415,6 +416,23 @@ def _parse_read_workers(raw: str | None) -> int:
     return value
 
 
+def _parse_write_group_files(raw: str | None) -> int:
+    """WRITE_GROUP_FILES を 1〜20 の整数にする。無し・空は 1。"""
+    if raw is None or not raw.strip():
+        return 1
+    try:
+        value = int(raw)
+    except ValueError as e:
+        raise ValueError(
+            f"WRITE_GROUP_FILES は 1〜20 の整数でなければなりません (received={raw!r})"
+        ) from e
+    if not 1 <= value <= 20:
+        raise ValueError(
+            f"WRITE_GROUP_FILES は 1〜20 の整数でなければなりません (received={raw!r})"
+        )
+    return value
+
+
 def load_config() -> AppConfig:
     import json
 
@@ -545,5 +563,11 @@ def load_config() -> AppConfig:
         # 比較（RUN_MODE=compare）では読まない・検査しない（§4.1）。
         read_workers=(
             1 if runtime.is_compare else _parse_read_workers(os.environ.get("READ_WORKERS"))
+        ),
+        # 比較（RUN_MODE=compare）では読まない・検査しない（§4.1）。
+        write_group_files=(
+            1
+            if runtime.is_compare
+            else _parse_write_group_files(os.environ.get("WRITE_GROUP_FILES"))
         ),
     )

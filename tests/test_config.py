@@ -9,6 +9,7 @@ from src.config import (
     _parse_ai_thinking_level,
     _parse_int_tuple,
     _parse_read_workers,
+    _parse_write_group_files,
     load_config,
 )
 
@@ -519,6 +520,44 @@ class TestReadWorkers:
         c = load_config()
 
         assert c.read_workers == 1
+        assert c.runtime.is_compare
+
+
+class TestWriteGroupFiles:
+    """U17: WRITE_GROUP_FILES（仕様 speed phase2 §4）。"""
+
+    @pytest.mark.parametrize("raw", [None, "", "   "])
+    def test_absent_or_blank_is_one(self, raw):
+        assert _parse_write_group_files(raw) == 1
+
+    @pytest.mark.parametrize(("raw", "expected"), [("1", 1), ("3", 3), ("10", 10), ("20", 20)])
+    def test_valid_values(self, raw, expected):
+        assert _parse_write_group_files(raw) == expected
+
+    @pytest.mark.parametrize("raw", ["0", "21", "-1", "a", "1.5", "10.0"])
+    def test_invalid_values_raise(self, raw):
+        with pytest.raises(ValueError) as e:
+            _parse_write_group_files(raw)
+        assert "WRITE_GROUP_FILES" in str(e.value)
+        assert "1〜20" in str(e.value)
+
+    def test_load_config_reads_the_value(self, monkeypatch):
+        monkeypatch.delenv("RUN_MODE", raising=False)
+        monkeypatch.setenv("WRITE_GROUP_FILES", "10")
+        assert load_config().write_group_files == 10
+
+    def test_load_config_default_is_one(self, monkeypatch):
+        monkeypatch.delenv("RUN_MODE", raising=False)
+        monkeypatch.delenv("WRITE_GROUP_FILES", raising=False)
+        assert load_config().write_group_files == 1
+
+    def test_compare_does_not_read_or_validate(self, monkeypatch):
+        monkeypatch.setenv("RUN_MODE", "compare")
+        monkeypatch.setenv("WRITE_GROUP_FILES", "0")
+
+        c = load_config()
+
+        assert c.write_group_files == 1
         assert c.runtime.is_compare
 
 

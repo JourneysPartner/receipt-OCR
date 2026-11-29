@@ -38,6 +38,7 @@ from src.processing.duplicates import (
     same_file_duplicate_indices,
     source_of,
 )
+from src.processing.planning import FilePlan, PlannedRow
 from src.processing.reading import FileReading, ReadResources, read_file_dual
 from src.processing.reconcile import (
     LABEL_COUNT,
@@ -53,7 +54,7 @@ from src.processing.reconcile import (
 )
 from src.rules.amount_validation import AmountValidation, build_review_label, validate_amount
 from src.rules.corrections import RuleCorrector
-from src.sheets.client import CashbookClient, MasterSheetClient
+from src.sheets.client import CashbookClient, MasterSheetClient, RowRequest, RowWrite
 
 logger = setup_logger()
 JST = timezone(timedelta(hours=9))
@@ -132,6 +133,8 @@ class ProcessingManager:
         self._second_reader_matched_items = 0
         # 顧客ごとの (読みの合計 ms, 書きの合計 ms)。customer_timing に使う（§8）。
         self._customer_file_timings: list[tuple[int, int]] = []
+        # まとめの組の書きの合計 ms（§8）。`customer_timing` の書き合計に足す。
+        self._customer_group_write_ms = 0
 
     # ── 全顧客処理 ─────────────────────────────────
     def run(self) -> dict:
@@ -441,6 +444,7 @@ class ProcessingManager:
     def _process_customer(self, cust: CustomerRow) -> CustomerResult:
         customer_started = time.monotonic()
         self._customer_file_timings = []
+        self._customer_group_write_ms = 0
         now_str = datetime.now(JST).isoformat()
         today = datetime.now(JST).strftime("%Y-%m-%d")
 
@@ -523,20 +527,34 @@ class ProcessingManager:
             f"顧客処理完了: {cust.customer_name} → {status_str}",
             extra={"step": "customer_complete"},
         )
-        self._log_customer_timing(customer_started, len(files), workers if parallel else 1)
+        grouped = parallel and not self._config.dry_run and self._config.write_group_files > 1
+        self._log_customer_timing(
+            customer_started,
+            len(files),
+            workers if parallel else 1,
+            self._config.write_group_files if grouped else 1,
+        )
         return total
 
-    def _log_customer_timing(self, started: float, file_count: int, workers: int) -> None:
+    def _log_customer_timing(
+        self,
+        started: float,
+        file_count: int,
+        workers: int,
+        group: int = 1,
+    ) -> None:
         """顧客ごとの所要の行（§8）。ファイル名と数字だけ（P14）。"""
         elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
         read_ms = sum(read for read, _write in self._customer_file_timings)
         write_ms = sum(write for _read, write in self._customer_file_timings)
+        write_ms += self._customer_group_write_ms
         logger.info(
             f"所要（顧客）: ファイル={file_count} "
             f"全体={_seconds(elapsed_ms)}秒 "
             f"読み合計={_seconds(read_ms)}秒 "
             f"書き合計={_seconds(write_ms)}秒 "
-            f"並行={workers}",
+            f"並行={workers} "
+            f"まとめ={group}",
             extra={"step": "customer_timing"},
         )
 
@@ -558,6 +576,25 @@ class ProcessingManager:
         """
         total = CustomerResult()
         local = threading.local()
+        # まとめ書き（§7.3）。`WRITE_GROUP_FILES=1`・`dry_run` では今の道のまま。
+        group = self._config.write_group_files
+        grouped = group > 1 and not self._config.dry_run
+        plans: list[FilePlan] = []
+
+        def add(file_result: CustomerResult) -> None:
+            total.success += file_result.success
+            total.low_confidence += file_result.low_confidence
+            total.manual_entry += file_result.manual_entry
+            total.skipped += file_result.skipped
+            total.errors += file_result.errors
+
+        def flush() -> None:
+            """たまった計画を 1 組として書く。空なら何もしない（§7.3）。"""
+            if not plans:
+                return
+            batch = list(plans)
+            plans.clear()
+            add(self._commit_group(batch, cb))
 
         def resources() -> ReadResources:
             res = getattr(local, "res", None)
@@ -596,27 +633,45 @@ class ProcessingManager:
                     future, marks = futures.pop(i)
                     reading, finished = future.result()  # 読みの係の例外はここで上がる
                     wait_ms = int((time.monotonic() - finished) * 1000)
-                    file_result = self._book_file_dual(
-                        file,
-                        reading,
-                        cb,
-                        processed_keys,
-                        today,
-                        now,
-                        known=known,
-                        has_marks=marks,
-                        wait_ms=wait_ms,
-                    )
+                    if grouped:
+                        plans.append(
+                            self._plan_file_dual(
+                                file,
+                                reading,
+                                cb,
+                                processed_keys,
+                                today,
+                                now,
+                                known=known,
+                                has_marks=marks,
+                                wait_ms=wait_ms,
+                            )
+                        )
+                        if len(plans) >= group:
+                            flush()
+                    else:
+                        file_result = self._book_file_dual(
+                            file,
+                            reading,
+                            cb,
+                            processed_keys,
+                            today,
+                            now,
+                            known=known,
+                            has_marks=marks,
+                            wait_ms=wait_ms,
+                        )
+                        add(file_result)
                 else:
-                    # skip も text_first も、今の入口をそのまま呼ぶ（主スレッド・主の実体）
+                    # skip も text_first も、先にたまっている組を書き終えてから
+                    # 今の入口をそのまま呼ぶ（主スレッド・主の実体。W8）。
+                    flush()
                     file_result = self._process_file(
                         file, cb, processed_keys, today, now, known_receipts=known
                     )
-                total.success += file_result.success
-                total.low_confidence += file_result.low_confidence
-                total.manual_entry += file_result.manual_entry
-                total.skipped += file_result.skipped
-                total.errors += file_result.errors
+                    add(file_result)
+            # ループの最後の組を書き終える（例外で抜けるときは呼ばない。W12）。
+            flush()
         finally:
             # 未着手の読みを取り消し、進行中の読みの終わりを待つ（P7）。
             executor.shutdown(wait=True, cancel_futures=True)
@@ -1410,6 +1465,477 @@ class ProcessingManager:
 
         return result
 
+    # ── まとめ書きの計画と組の書き込み（仕様 speed phase 2 §7） ──────
+    def _plan_file_dual(
+        self,
+        file: DriveFile,
+        reading: FileReading,
+        cb: CashbookClient,
+        processed_keys: set[str],
+        today: str,
+        now: str,
+        *,
+        known: list[ReceiptSource],
+        has_marks: bool,
+        wait_ms: int,
+    ) -> FilePlan:
+        """読みの結果から、書く中身を全部決める。Sheets・Drive には 1 回も書かない。"""
+        started = time.monotonic()
+        file = reading.file
+        plan = FilePlan(file=file, reading=reading, has_marks=has_marks, wait_ms=wait_ms)
+
+        # ダウンロード失敗 → 今と同じ文の要手入力
+        if reading.download_error is not None:
+            msg = f"DL失敗: {reading.download_error}"
+            self._log_manual_entry(file, msg, None)
+            plan.rows.append(
+                PlannedRow(
+                    receipt_index=-1,
+                    write=RowWrite(
+                        kind="manual",
+                        file_link=file.drive_link,
+                        date_hint=today,
+                        error_hint=f"{file.file_name}: {msg}",
+                        short_label=None,
+                    ),
+                    ai_log=None,
+                    final_status=ProcessStatus.MANUAL_ENTRY.value,
+                    details=ReceiptDetails(),
+                )
+            )
+            plan.plan_ms = max(0, int((time.monotonic() - started) * 1000))
+            return plan
+
+        # どちらも空 → 今の「抽出失敗」と同じ要確認の行を 1 行
+        if not reading.image_items and not reading.text_items:
+            reason_label = "※OCR/抽出要確認" if not reading.ocr_ok else "※AI抽出要確認"
+            msg = (
+                f"AI抽出失敗（両読み）: 画像={reading.image_error or 'none'}, "
+                f"文字={reading.text_error or 'none'}"
+            )
+            self._log_manual_entry(file, msg, reason_label)
+            plan.rows.append(
+                PlannedRow(
+                    receipt_index=-1,
+                    write=RowWrite(
+                        kind="manual",
+                        file_link=file.drive_link,
+                        date_hint=today,
+                        error_hint=f"{file.file_name}: {msg}",
+                        short_label=reason_label,
+                    ),
+                    ai_log=None,
+                    final_status=ProcessStatus.MANUAL_ENTRY.value,
+                    details=ReceiptDetails(),
+                )
+            )
+            plan.plan_ms = max(0, int((time.monotonic() - started) * 1000))
+            return plan
+
+        # 画像からが空で文字からがある → 文字からの明細を全部要確認
+        d0 = reading.d0
+        items: list[ReceiptItem]
+        decisions: list[ItemDecision]
+        if not reading.image_items:
+            items = reading.text_items
+            decisions = [
+                ItemDecision(False, LABEL_READ, "画像からの読みが無い", None) for _ in items
+            ]
+        else:
+            items = reading.image_items
+            decisions = d0 if d0 is not None else []
+
+        # 未処理明細（番号は使う明細の並び順）
+        pending = [i for i in range(len(items)) if f"{file.file_id}:{i}" not in processed_keys]
+
+        # もう 1 人（形 B）。今と同じ条件・同じログ（§5.1・§5.2）。
+        second_called = reading.second_called
+        second_items: list[ReceiptItem] = []
+        second_error: str | None = None
+        second_decisions: list[ItemDecision] = []
+        second_matched: set[int] = set()
+        if second_called:
+            second_items = reading.second_items
+            second_error = reading.second_error
+            second_decisions = reconcile(reading.image_items, second_items, reading.ocr_text)
+            decisions, second_matched = merge_second_reader(d0, second_decisions)
+            self._second_reader_called_files += 1
+            self._second_reader_matched_items += len(second_matched)
+            logger.info(
+                f"もう1人で読みました: {file.file_name} "
+                f"型={self._config.ai.second_reader_model or ''} "
+                f"明細={len(second_items)} 失敗={second_error or 'none'} "
+                f"もう1人で一致={len(second_matched)}",
+                extra={"step": "second_reader", "file_id": file.file_id},
+            )
+
+        corrected = [self._corrector.apply(it) for it in items]
+        # 金額検証（記録用。合ったかどうかの判断には使わない）
+        validations = [validate_amount(it.amount, reading.ocr_text) for it in items]
+        summary = readings_text(
+            reading.image_items, reading.text_items, second_items if second_called else None
+        )
+        fallback_items = reading.text_items if reading.image_items else []
+        details_by_index = self._details_for_items(items, fallback_items, decisions)
+        same_file_duplicates = same_file_duplicate_indices(items)
+
+        # 読み直し: 前の回の印があるファイルは、まだ印の無い明細を自動にしない。
+        if has_marks:
+            reread = ItemDecision(False, LABEL_REREAD, "前の回と明細の数か並びが変わった疑い", None)
+            decisions = [reread if i in pending else d for i, d in enumerate(decisions)]
+
+        # 未処理明細の数から、処理済みの数を残す。重複は予約しない。
+        # 前の回の印があるファイルでは、別のファイルとの重複で外さない（§11.3）。
+        reread_cross = self._cross_file_duplicates(file, details_by_index, pending, known)
+        if has_marks:
+            cross_file: dict[int, ReceiptSource] = {}
+        else:
+            cross_file = reread_cross
+            reread_cross = {}
+        bookable = [i for i in pending if i not in cross_file]
+        plan.skipped = (len(items) - len(pending)) + len(cross_file)
+        plan.item_count = len(items)
+        plan.cross_file = cross_file
+        self._log_duplicate_decisions(file, same_file_duplicates, cross_file or reread_cross)
+
+        # 重複の記録は、今の `_append_duplicate_records` と同じ record を作る（追記はしない）。
+        for index, source in sorted(cross_file.items()):
+            plan.duplicate_records.append(
+                ProcessRecord(
+                    file_id=file.file_id,
+                    file_name=file.file_name,
+                    receipt_index=index,
+                    mime_type=file.mime_type,
+                    processed_at=now,
+                    status=ProcessStatus.DUPLICATE.value,
+                    source_folder_id=file.folder_id,
+                    details=details_by_index[index],
+                    duplicate_of=source.key,
+                )
+            )
+
+        # M 列に書く金額は 1 対 1 で 1 回だけ決める。行番号に依らないので予約の前に作る。
+        review_amounts: dict[int, int] = {}
+        if bookable and not has_marks and d0 is not None:
+            eligible = [
+                i
+                for i in bookable
+                if not decisions[i].matched
+                and decisions[i].label not in (LABEL_REREAD, LABEL_COUNT)
+            ]
+            review_amounts = assign_review_amounts(
+                reading.image_items,
+                reading.text_items,
+                second_items if second_called else [],
+                d0,
+                second_decisions if second_called else None,
+                reading.ocr_text,
+                eligible,
+            )
+
+        for idx in bookable:
+            decision = decisions[idx]
+            note_parts: list[str] = []
+            if idx in same_file_duplicates:
+                note_parts.append(SAME_FILE_DUPLICATE_NOTE)
+            cross_source = reread_cross.get(idx)
+            if cross_source is not None:
+                note_parts.append(cross_file_duplicate_note(cross_source))
+            duplicate_note = "／".join(note_parts) if note_parts else None
+
+            if decision.matched:
+                if idx in second_matched:
+                    extraction_memo = (
+                        f"両読み=一致（もう1人: {self._config.ai.second_reader_model or ''}）"
+                        f" | {summary}"
+                    )
+                else:
+                    extraction_memo = f"両読み=一致 | {summary}"
+                memo = self._item_memo(
+                    corrected[idx],
+                    validation=validations[idx],
+                    extraction_memo=extraction_memo,
+                )
+                plan.rows.append(
+                    PlannedRow(
+                        receipt_index=idx,
+                        write=RowWrite(
+                            kind="item",
+                            item=corrected[idx],
+                            file_link=file.drive_link,
+                            error_detail=duplicate_note,
+                        ),
+                        ai_log=self._ai_log_record(
+                            file,
+                            items[idx],
+                            corrected[idx],
+                            idx,
+                            reading.ocr,
+                            now,
+                            needs_review=corrected[idx].needs_review,
+                            memo=memo,
+                        ),
+                        final_status=(
+                            ProcessStatus.LOW_CONFIDENCE
+                            if corrected[idx].needs_review
+                            else ProcessStatus.SUCCESS
+                        ).value,
+                        details=details_by_index[idx],
+                    )
+                )
+                continue
+
+            second_reason = None
+            if second_called:
+                dx_decision = second_decisions[idx] if idx < len(second_decisions) else None
+                second_reason = second_reader_reason(
+                    second_items,
+                    len(reading.image_items),
+                    dx_decision,
+                    second_error,
+                )
+            # 読み手の間で金額が合った要確認の行だけ、M 列に主の画像からの金額を書く。
+            amount = review_amounts.get(idx)
+            error_msg = self._dual_review_error_msg(
+                decision,
+                summary,
+                second_reason=second_reason,
+                amount=amount,
+                duplicate_note=duplicate_note,
+            )
+            self._log_dual_review(file, idx, error_msg)
+            plan.rows.append(
+                PlannedRow(
+                    receipt_index=idx,
+                    write=RowWrite(
+                        kind="manual",
+                        file_link=file.drive_link,
+                        date_hint=corrected[idx].date or today,
+                        error_hint=error_msg,
+                        corrected=corrected[idx],
+                        short_label=LABEL_DATE if amount is not None else decision.label,
+                        amount=amount,
+                    ),
+                    ai_log=self._ai_log_record(
+                        file,
+                        items[idx],
+                        corrected[idx],
+                        idx,
+                        reading.ocr,
+                        now,
+                        needs_review=True,
+                        memo=error_msg,
+                    ),
+                    final_status=ProcessStatus.MANUAL_ENTRY.value,
+                    details=details_by_index[idx],
+                )
+            )
+
+        self._remember_booked(known, file, details_by_index, bookable)
+        plan.plan_ms = max(0, int((time.monotonic() - started) * 1000))
+        return plan
+
+    def _commit_group(self, plans: list[FilePlan], cb: CashbookClient) -> CustomerResult:
+        """たまった計画を 1 組として書く。戻り値は組の合計。"""
+        result = CustomerResult()
+        if not plans:
+            return result
+        started = time.monotonic()
+
+        # 2. 計画の順に、重複の記録 → そのファイルの予約の行。
+        entries: list[RowRequest | ProcessRecord] = []
+        for plan in plans:
+            entries.extend(plan.duplicate_records)
+            for row in plan.rows:
+                entries.append(
+                    RowRequest(
+                        file_id=plan.file.file_id,
+                        file_name=plan.file.file_name,
+                        receipt_index=row.receipt_index,
+                        details=row.details,
+                    )
+                )
+
+        # 3. 予約（重複の記録も同じ 1 回の追記）。例外はそのまま上げる（W5）。
+        reservations: list[tuple[int, str]] = []
+        if entries:
+            reservations = cb.reserve_rows_group(entries)
+
+        rows = [row for plan in plans for row in plan.rows]
+
+        # 4. 数式の写し。例外はそのまま（W5）。
+        cb.copy_formulas_to_rows([row for row, _ in reservations])
+
+        # 5. 行の値と `written`。例外はそのまま（W5）。
+        cb.write_rows_and_mark_written(
+            [(reservations[i][0], reservations[i][1], rows[i].write) for i in range(len(rows))]
+        )
+
+        # 6. AI 詳細ログ。失敗しても外へ出さない（W6）。
+        ai_logs = [row.ai_log for plan in plans for row in plan.rows if row.ai_log is not None]
+        try:
+            cb.append_ai_logs(ai_logs)
+        except Exception as e:
+            logger.error(
+                f"AI詳細ログの追記に失敗（まとめ）: 明細={len(ai_logs)} {type(e).__name__}",
+                extra={"step": "group_ai_log_error"},
+            )
+
+        # 7. 完了の状態。失敗しても外へ出さない（W6）。
+        statuses = [(reservations[i][1], rows[i].final_status) for i in range(len(rows))]
+        try:
+            cb.update_reservation_statuses(statuses)
+        except Exception as e:
+            logger.error(
+                f"完了の状態にできない（まとめ）: 明細={len(statuses)} {type(e).__name__}",
+                extra={"step": "group_final_status_error"},
+            )
+
+        commit_ms = max(0, int((time.monotonic() - started) * 1000))
+
+        # 8. ファイルごとの後始末（今の `_book_file_dual_body` の終わりと同じ条件）。
+        for plan in plans:
+            result.skipped += plan.skipped
+            success = 0
+            low_confidence = 0
+            manual_entry = 0
+            for row in plan.rows:
+                if row.final_status == ProcessStatus.SUCCESS.value:
+                    success += 1
+                elif row.final_status == ProcessStatus.LOW_CONFIDENCE.value:
+                    low_confidence += 1
+                elif row.final_status == ProcessStatus.MANUAL_ENTRY.value:
+                    manual_entry += 1
+            result.success += success
+            result.low_confidence += low_confidence
+            result.manual_entry += manual_entry
+
+            self._write_duplicate_descriptions(plan.file, plan.cross_file)
+            if plan.item_count > 0 and len(plan.cross_file) == plan.item_count:
+                self._rename_as_duplicate(plan.file)
+            elif (success + low_confidence) > 0 and manual_entry == 0:
+                try:
+                    self._drive.rename_file_as_done(plan.file)
+                except Exception as e:
+                    logger.error(
+                        f"【済】付与失敗: {plan.file.file_name}: {e}",
+                        extra={"step": "rename_failed", "file_id": plan.file.file_id},
+                    )
+
+            timings = plan.reading.timings_ms or {}
+            self._customer_file_timings.append((int(timings.get("total", 0)), plan.plan_ms))
+            logger.info(
+                _file_timing_line(
+                    plan.file.file_name,
+                    timings,
+                    plan.wait_ms,
+                    plan.plan_ms,
+                    plan.reading.rate_retries,
+                ),
+                extra={"step": "file_timing"},
+            )
+
+        # 9. 組の所要（2〜7）。
+        self._customer_group_write_ms += commit_ms
+        logger.info(
+            f"所要（まとめ）: ファイル={len(plans)} 明細={len(rows)} 書き={commit_ms}ms",
+            extra={"step": "group_timing"},
+        )
+        return result
+
+    # ── 共通の文と行（まとめの道と今の道で同じにする） ─────────────
+    def _item_memo(
+        self,
+        corrected: CorrectedItem,
+        *,
+        validation: AmountValidation | None,
+        primary_validation: AmountValidation | None = None,
+        retry_attempted: bool = False,
+        retry_validation: AmountValidation | None = None,
+        adopted_engine: str = "primary",
+        extraction_memo: str | None = None,
+    ) -> str:
+        """`_write_item` が AI 詳細ログに書くメモ。"""
+        memo = corrected.memo or ""
+        retry_memo = self._format_retry_memo(
+            primary=primary_validation or validation,
+            retry_attempted=retry_attempted,
+            retry=retry_validation,
+            adopted=adopted_engine,
+        )
+        memo = f"{memo} | {retry_memo}" if memo else retry_memo
+        if extraction_memo:
+            memo = f"{extraction_memo} | {memo}" if memo else extraction_memo
+        if validation and validation.matched_candidates:
+            v_memo = f"金額候補: {validation.matched_candidates} (status={validation.status})"
+            memo = f"{memo} | {v_memo}" if memo else v_memo
+        return memo
+
+    def _ai_log_record(
+        self,
+        file: DriveFile,
+        item: ReceiptItem,
+        corrected: CorrectedItem,
+        idx: int,
+        ocr: OcrResult,
+        now: str,
+        *,
+        needs_review: bool,
+        memo: str,
+    ) -> AiLogRecord:
+        """AI 詳細ログの 1 行（今の書き方と同じ欄・同じ値）。"""
+        return AiLogRecord(
+            timestamp=now,
+            file_id=file.file_id,
+            file_name=file.file_name,
+            receipt_index=idx,
+            ocr_engine=ocr.engine,
+            ocr_confidence=ocr.confidence,
+            date=item.date or "",
+            amount=str(item.amount) if item.amount else "",
+            vendor=item.vendor or "",
+            description=item.description or "",
+            account=item.account or "",
+            tax_category=item.tax_category or "",
+            corrected_account=corrected.account or "",
+            corrected_tax_category=corrected.tax_category or "",
+            corrections_applied=", ".join(corrected.corrections_applied),
+            needs_review=needs_review,
+            memo=memo,
+        )
+
+    def _dual_review_error_msg(
+        self,
+        decision: ItemDecision,
+        summary: str,
+        *,
+        second_reason: str | None = None,
+        amount: int | None = None,
+        duplicate_note: str | None = None,
+    ) -> str:
+        """`_write_dual_review` が O 列と AI 詳細ログに書く文。"""
+        if second_reason is None:
+            error_msg = f"両読み要確認（{decision.reason}）: {summary}"
+        else:
+            error_msg = f"両読み要確認（{decision.reason}／もう1人: {second_reason}）: {summary}"
+        if amount is not None:
+            error_msg = f"{error_msg}／{REVIEW_AMOUNT_NOTE}"
+        if duplicate_note:
+            error_msg = f"{error_msg}／{duplicate_note}"
+        return error_msg
+
+    def _log_dual_review(self, file: DriveFile, idx: int, error_msg: str) -> None:
+        logger.warning(
+            f"両読み要確認 → manual_entry: {file.file_name}[{idx}]: {error_msg}",
+            extra={"step": "dual_review", "file_id": file.file_id},
+        )
+
+    def _log_manual_entry(self, file: DriveFile, msg: str, short_label: str | None) -> None:
+        logger.warning(
+            f"要手入力: {file.file_name}: {msg} (label={short_label or '※要手入力'})",
+            extra={"step": "manual_entry"},
+        )
+
     # ── 両読みで合わなかった明細を manual_entry として書き込む ─────
     def _write_dual_review(
         self,
@@ -1436,18 +1962,14 @@ class ProcessingManager:
         渡したときだけ M 列に書き、K 列のラベルを `※日付要確認` にし、O 列と
         AI 詳細ログに一言足す（§5）。None のときの文と要求は今までと変わらない。
         """
-        if second_reason is None:
-            error_msg = f"両読み要確認（{decision.reason}）: {summary}"
-        else:
-            error_msg = f"両読み要確認（{decision.reason}／もう1人: {second_reason}）: {summary}"
-        if amount is not None:
-            error_msg = f"{error_msg}／{REVIEW_AMOUNT_NOTE}"
-        if duplicate_note:
-            error_msg = f"{error_msg}／{duplicate_note}"
-        logger.warning(
-            f"両読み要確認 → manual_entry: {file.file_name}[{idx}]: {error_msg}",
-            extra={"step": "dual_review", "file_id": file.file_id},
+        error_msg = self._dual_review_error_msg(
+            decision,
+            summary,
+            second_reason=second_reason,
+            amount=amount,
+            duplicate_note=duplicate_note,
         )
+        self._log_dual_review(file, idx, error_msg)
         cb.copy_formulas_to_row(row)
         row_args: dict[str, object] = {}
         if amount is not None:
@@ -1468,22 +1990,13 @@ class ProcessingManager:
             cb.update_reservation_status(rid, ProcessStatus.WRITTEN.value)
 
             cb.append_ai_log(
-                AiLogRecord(
-                    timestamp=now,
-                    file_id=file.file_id,
-                    file_name=file.file_name,
-                    receipt_index=idx,
-                    ocr_engine=ocr.engine,
-                    ocr_confidence=ocr.confidence,
-                    date=item.date or "",
-                    amount=str(item.amount) if item.amount else "",
-                    vendor=item.vendor or "",
-                    description=item.description or "",
-                    account=item.account or "",
-                    tax_category=item.tax_category or "",
-                    corrected_account=corrected.account or "",
-                    corrected_tax_category=corrected.tax_category or "",
-                    corrections_applied=", ".join(corrected.corrections_applied),
+                self._ai_log_record(
+                    file,
+                    item,
+                    corrected,
+                    idx,
+                    ocr,
+                    now,
                     needs_review=True,
                     memo=error_msg,
                 )
@@ -1612,37 +2125,24 @@ class ProcessingManager:
         cb.write_cashbook_row(row, corrected, file.drive_link, error_detail=duplicate_note)
         cb.update_reservation_status(rid, ProcessStatus.WRITTEN.value)
 
-        memo = corrected.memo or ""
-        retry_memo = self._format_retry_memo(
-            primary=primary_validation or validation,
+        memo = self._item_memo(
+            corrected,
+            validation=validation,
+            primary_validation=primary_validation,
             retry_attempted=retry_attempted,
-            retry=retry_validation,
-            adopted=adopted_engine,
+            retry_validation=retry_validation,
+            adopted_engine=adopted_engine,
+            extraction_memo=extraction_memo,
         )
-        memo = f"{memo} | {retry_memo}" if memo else retry_memo
-        if extraction_memo:
-            memo = f"{extraction_memo} | {memo}" if memo else extraction_memo
-        if validation and validation.matched_candidates:
-            v_memo = f"金額候補: {validation.matched_candidates} (status={validation.status})"
-            memo = f"{memo} | {v_memo}" if memo else v_memo
 
         cb.append_ai_log(
-            AiLogRecord(
-                timestamp=now,
-                file_id=file.file_id,
-                file_name=file.file_name,
-                receipt_index=idx,
-                ocr_engine=ocr.engine,
-                ocr_confidence=ocr.confidence,
-                date=item.date or "",
-                amount=str(item.amount) if item.amount else "",
-                vendor=item.vendor or "",
-                description=item.description or "",
-                account=item.account or "",
-                tax_category=item.tax_category or "",
-                corrected_account=corrected.account or "",
-                corrected_tax_category=corrected.tax_category or "",
-                corrections_applied=", ".join(corrected.corrections_applied),
+            self._ai_log_record(
+                file,
+                item,
+                corrected,
+                idx,
+                ocr,
+                now,
                 needs_review=corrected.needs_review,
                 memo=memo,
             )
@@ -1742,10 +2242,7 @@ class ProcessingManager:
         *,
         short_label: str | None = None,
     ) -> None:
-        logger.warning(
-            f"要手入力: {file.file_name}: {msg} (label={short_label or '※要手入力'})",
-            extra={"step": "manual_entry"},
-        )
+        self._log_manual_entry(file, msg, short_label)
         if self._config.dry_run:
             return
         try:

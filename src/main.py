@@ -81,7 +81,8 @@ def main() -> int:
         logger.info(
             f"AI 設定: 型={config.ai.model}@{config.ai.thinking_level or 'none'} "
             f"指示文={config.ai.prompt_version} 流れ={config.ai.flow} "
-            f"もう1人={second_reader} 並行={config.read_workers}",
+            f"もう1人={second_reader} 並行={config.read_workers} "
+            f"まとめ={config.write_group_files}",
             extra={"step": "ai_config"},
         )
 

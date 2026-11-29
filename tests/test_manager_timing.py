@@ -41,7 +41,8 @@ CUSTOMER_TIMING_RE = re.compile(
     r"全体=(?P<all>\d+\.\d)秒 "
     r"読み合計=(?P<read>\d+\.\d)秒 "
     r"書き合計=(?P<write>\d+\.\d)秒 "
-    r"並行=(?P<workers>\d+)$"
+    r"並行=(?P<workers>\d+) "
+    r"まとめ=(?P<group>\d+)$"
 )
 
 
