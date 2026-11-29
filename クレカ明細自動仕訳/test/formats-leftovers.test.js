@@ -287,13 +287,13 @@ module.exports = ({test, assert, gas}) => {
       assert.equal(newVersion.revisionReason, 'ENHANCEMENT', id);
       assert.equal(newVersion.keywordRule.allOf[0].minMatch, 4, id);
       assert.equal(oldVersion.keywordRule.allOf[0].minMatch, 5, id);
-      assert.deepEqual(newVersion.keywordRule.allOf[0].keywords,
-        oldVersion.keywordRule.allOf[0].keywords, id);
-      assert.equal(newVersion.keywordRule.allOf[0].maxRow,
-        oldVersion.keywordRule.allOf[0].maxRow, id);
+      const expectedKeywordRule = plain(oldVersion.keywordRule);
+      expectedKeywordRule.allOf[0].minMatch = 4;
+      assert.deepEqual(newVersion.keywordRule, expectedKeywordRule, id + ' / keywordRule');
       for (const field of ['columnProfile', 'exclusionRule', 'cardNameRule', 'billingRule',
         'sectionBreakRule', 'amountFallbackColumn', 'answers', 'purposeColumn',
-        'dateColumn', 'merchantColumn', 'amountColumn', 'headerRow', 'dataStartRow']) {
+        'dateColumn', 'merchantColumn', 'amountColumn', 'headerRow', 'dataStartRow',
+        'countTotalRule', 'fileTypes', 'formatName', 'parserKind', 'dateAltColumn']) {
         assert.deepEqual(newVersion[field], oldVersion[field], id + ' / ' + field);
       }
     }
@@ -519,6 +519,10 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(parsed.stop.reason, 'SECTION_BREAK');
     assert.equal(parsed.txs.some((tx) => String(tx.merchantOriginal).indexOf('架空下段') >= 0),
       false, '見出しより下の行を取引にしない');
+    // 71 が実際に読む値（validation.scanTruncation = parsed.truncation）。
+    assert.equal(parsed.truncation.ok, false);
+    assert.equal(parsed.truncation.remainingCandidateRows, 2);
+    assert.equal(parsed.remainingCandidateRows, 2);
     const truncation = plain(gas.call('checkScanTruncation',
       [Object.assign({}, parsed, {
         rows: rows,
@@ -606,13 +610,14 @@ module.exports = ({test, assert, gas}) => {
   const written = () => destinationSheet().getDataRange().getValues().slice(1)
     .filter((row) => row[6] !== '');
 
-  // 取込の通しは、見出しより下の行を「日付が読めない」形にして打切りだけを見る
-  // （日付と金額が読める行があると 71 は今までどおり SCAN_TRUNCATED で止まり、
-  // 転記まで進まない。打切りそのものは fl 16 で固定する）。
+  // 取込の通しは、見出しより下の行の金額だけを空にして打切りだけを見る
+  // （日付は残す ── 区切りが失われたら取引になってしまう行でなければ、
+  // 「下の表を転記しない」ことを確かめた意味がない。日付と金額の両方が
+  // 読めると 71 は SCAN_TRUNCATED で止まり転記まで進まないので、その形は
+  // fl 17b で確かめる。打切りそのものは fl 16 で固定する）。
   function importRows() {
     const rows = sectionRows();
     for (let index = rows.length - 2; index < rows.length; index += 1) {
-      rows[index][0] = '';
       rows[index][6] = '';
     }
     return rows;
@@ -642,5 +647,23 @@ module.exports = ({test, assert, gas}) => {
     const reviews = plain(gas.call('openReviews', [{reviewType: 'FORMAT_UNKNOWN'}]));
     assert.equal(reviews.length, 1);
     assert.equal(written().length, 0);
+  });
+
+  test('fl 17b: 下の表の日付と金額が読める「仕入れ専用」は転記せず、打切りの要確認を1件だけ出す', () => {
+    const fileId = importSetup(sectionRows(), PURCHASE_NAME);
+    const report = plain(gas.call('runImport', [{}]));
+    assert.equal(report.stoppedBy, null, JSON.stringify(report));
+    const fileReport = report.customers[0].files[0];
+    assert.notEqual(fileReport.outcome, 'WRITTEN', JSON.stringify(fileReport));
+    assert.equal(fileReport.written, 0, JSON.stringify(fileReport));
+    assert.equal(written().length, 0, '1行も転記しない');
+
+    const scanType = gas.evaluate('REVIEW_TYPE.SCAN_TRUNCATED');
+    const truncationReviews = plain(gas.call('openReviews', [{reviewType: scanType}]));
+    assert.equal(truncationReviews.length, 1, JSON.stringify(truncationReviews));
+    assert.equal(truncationReviews[0].fileId, fileId);
+    assert.equal(plain(gas.call('openReviews',
+      [{reviewType: gas.evaluate('REVIEW_TYPE.FORMAT_UNKNOWN')}])).length, 0,
+    '形式不明の要確認は出さない');
   });
 };
