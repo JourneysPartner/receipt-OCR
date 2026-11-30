@@ -239,7 +239,10 @@ class RunLock:
 
         最後に書けた合図から 10 分を過ぎていたら `RunLockLostError`。名乗っていない
         （`acquire()` が通っていない）・終わっているときも同じく止める（fail-closed）。
+        一度でも名乗りを失っていたら、書かずに止める（仕様 4.8 の 2）。
         """
+        if self._lost:
+            self._lose()
         if self._finished or self._last_signal is None:
             self._lose()
         if self._is_stale(self._monotonic()):
@@ -247,6 +250,8 @@ class RunLock:
 
     def heartbeat(self) -> None:
         """書き込みの直前に呼ぶ。(a) 60 秒たっていなければ何もしない。"""
+        if self._lost:
+            self._lose()
         if self._finished:
             return
         now_mono = self._monotonic()
@@ -257,7 +262,18 @@ class RunLock:
             return
 
         # (b) 書く前に自分の行を読み、A が自分の claimId・F が running でなければ止まる
-        rows = self._read()
+        try:
+            rows = self._read()
+        except Exception as e:
+            # 読みの失敗は書きの失敗と同じ扱い。型の名前だけ出し、10 分を過ぎていれば
+            # 止め、そうでなければ書かず・時刻も新しくせずに戻る（仕様 4.8 の 1）。
+            logger.error(
+                f"実行状況を読めません: {type(e).__name__}",
+                extra={"step": "run_lock_heartbeat_read_error"},
+            )
+            if self._is_stale(self._monotonic()):
+                self._lose(cause=e)
+            return
         now = self._now()
         # 読みの後に、前の合図から 10 分を過ぎていたら書かずに止まる（仕様 4.6 の 2）。
         if self._is_stale(self._monotonic()):

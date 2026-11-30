@@ -510,9 +510,10 @@ class ProcessingManager:
                 logger.info(
                     f"レシートなし: {cust.customer_name}", extra={"step": "customer_no_files"}
                 )
-                # 名乗りを失っていたら、マスターにも `done` にも書かない（仕様 4.7 の 2）。
-                if lock is not None and lock.lost:
-                    raise RunLockLostError()
+                # 名乗りが切れていたら、マスターにも `done` にも書かない（仕様 4.7 の 2・
+                # 4.8 の 3。10 分を過ぎて書くものが無かったときも完了にしない）。
+                if lock is not None:
+                    lock.ensure_valid()
                 if not self._config.runtime.is_validate:
                     self._master.update_customer_status(
                         cust.row_number, "完了（対象なし）", now_str
@@ -559,9 +560,10 @@ class ProcessingManager:
             # 集計結果からF列の状態文字列を生成
             status_str = total.to_status_string()
             now_final = datetime.now(JST).isoformat()
-            # 名乗りを失っていたら、マスターに完了を書かない（仕様 4.7 の 2）。
-            if lock is not None and lock.lost:
-                raise RunLockLostError()
+            # 名乗りを失っていたら、マスターに完了を書かない（仕様 4.7 の 2・4.8 の 3。
+            # 10 分を過ぎて書くものが無かったときも完了にしない）。
+            if lock is not None:
+                lock.ensure_valid()
             if not self._config.runtime.is_validate:
                 self._master.update_customer_status(cust.row_number, status_str, now_final)
 
