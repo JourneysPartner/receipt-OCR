@@ -123,6 +123,13 @@ class RunLock:
         self._row: int | None = None
         self._last_signal: float | None = None
         self._finished = False
+        # 一度でも名乗りを失ったら、その実行ではもう戻らない（仕様 4.7 の 2）。
+        self._lost = False
+
+    @property
+    def lost(self) -> bool:
+        """名乗りを失ったか（`RunLockLostError` を上げたことがあるか）。"""
+        return self._lost
 
     # ── 名乗り ─────────────────────────────────────
     def acquire(self) -> None:
@@ -185,7 +192,7 @@ class RunLock:
         if index is not None:
             self._row = index
         elif self._row is None:
-            raise RunLockLostError("実行状況の自分の行を見つけられません")
+            self._lose("実行状況の自分の行を見つけられません")
 
         self._check_above(rows, now)
 
@@ -219,9 +226,14 @@ class RunLock:
             if _cell(row, _B_EXECUTION) == self._execution:
                 continue
             if self._is_live(row, now):
-                raise RunLockLostError()
+                self._lose()
 
     # ── 合図 ──────────────────────────────────────
+    def guard(self) -> None:
+        """書き込みの入口で呼ぶ。合図（60 秒に 1 回まで）→ 名乗りの確かめ（仕様 4.7 の 1）。"""
+        self.heartbeat()
+        self.ensure_valid()
+
     def ensure_valid(self) -> None:
         """書いてよい名乗りか確かめる（API は呼ばない。仕様 4.6 の 1）。
 
@@ -229,9 +241,9 @@ class RunLock:
         （`acquire()` が通っていない）・終わっているときも同じく止める（fail-closed）。
         """
         if self._finished or self._last_signal is None:
-            raise RunLockLostError()
+            self._lose()
         if self._is_stale(self._monotonic()):
-            raise RunLockLostError()
+            self._lose()
 
     def heartbeat(self) -> None:
         """書き込みの直前に呼ぶ。(a) 60 秒たっていなければ何もしない。"""
@@ -249,13 +261,13 @@ class RunLock:
         now = self._now()
         # 読みの後に、前の合図から 10 分を過ぎていたら書かずに止まる（仕様 4.6 の 2）。
         if self._is_stale(self._monotonic()):
-            raise RunLockLostError()
+            self._lose()
         index = self._find_own(rows)
         if index is None:
-            raise RunLockLostError()
+            self._lose()
         self._row = index
         if _cell(rows[index - 1], _F_STATE) != RUNNING:
-            raise RunLockLostError()
+            self._lose()
         # 読んだ行で、自分より上にほかの実行の生きている名乗りがあれば書かずに止まる
         # （仕様 4.6 の 4）。
         self._check_above_live(rows, now)
@@ -271,19 +283,26 @@ class RunLock:
                 extra={"step": "run_lock_heartbeat_error"},
             )
             if self._is_stale(self._monotonic()):
-                raise RunLockLostError() from e
+                self._lose(cause=e)
             return
         if self._is_stale(self._monotonic()):
             # 遅れて届いた合図で、取られた名乗りを生き返らせない。書けた合図も
             # ここでは確定しない（仕様 4.6 の 2）。
-            raise RunLockLostError()
+            self._lose()
         self._last_signal = signal
 
     # ── 終わり ─────────────────────────────────────
     def finish(self, state: str, summary: str) -> None:
-        """結果を書く。例外は外へ出さない（自分の行でなければ書かない）。"""
+        """結果を書く。例外は外へ出さない（自分の行でなければ書かない）。
+
+        名乗りを失った後に `done` を書こうとしたら、`error` / `RunLockLostError`
+        に変える（仕様 4.7 の 2）。
+        """
         if self._finished:
             return
+        if state == DONE and self._lost:
+            state = ERROR
+            summary = "RunLockLostError"
         self._finished = True
         try:
             rows = self._read()
@@ -306,6 +325,16 @@ class RunLock:
             )
 
     # ── 中で使う ────────────────────────────────────
+    def _lose(
+        self,
+        message: str | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        """名乗りを失ったことを覚えてから `RunLockLostError` を上げる（仕様 4.7 の 2）。"""
+        self._lost = True
+        error = RunLockLostError() if message is None else RunLockLostError(message)
+        raise error from cause
+
     def _read(self) -> list[list]:
         rows = self._cb.read_lock_rows()
         return rows if isinstance(rows, list) else []
@@ -363,7 +392,7 @@ class RunLock:
                 f"実行状況の合図を書けません: {type(e).__name__}",
                 extra={"step": "run_lock_heartbeat_error"},
             )
-            raise RunLockLostError() from e
+            self._lose(cause=e)
         self._last_signal = signal
 
     def _supersede(self, row: int, now: datetime) -> None:

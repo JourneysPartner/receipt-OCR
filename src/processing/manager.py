@@ -55,7 +55,7 @@ from src.processing.reconcile import (
 from src.rules.amount_validation import AmountValidation, build_review_label, validate_amount
 from src.rules.corrections import RuleCorrector
 from src.sheets.client import CashbookClient, MasterSheetClient, RowRequest, RowWrite
-from src.sheets.run_lock import RunLock
+from src.sheets.run_lock import RunLock, RunLockLostError
 
 logger = setup_logger()
 JST = timezone(timedelta(hours=9))
@@ -407,6 +407,8 @@ class ProcessingManager:
                         duplicate_of=source.key,
                     )
                 )
+            except RunLockLostError:
+                raise
             except Exception as e:
                 failed += 1
                 logger.error(
@@ -428,6 +430,8 @@ class ProcessingManager:
         self._ensure_lock_valid()
         try:
             self._drive.append_description_lines(file, lines)
+        except RunLockLostError:
+            raise
         except Exception as e:
             logger.error(
                 f"説明欄の更新失敗: {file.file_name}: {e}",
@@ -487,7 +491,7 @@ class ProcessingManager:
             lock.acquire()
             # 以後の出納帳・処理管理・AI ログへの書き込みの入口で名乗りを確かめる
             # （仕様 4.6 の 1）。
-            cb.set_write_guard(lock.ensure_valid)
+            cb.set_write_guard(lock.guard)
             self._current_lock = lock
 
         try:
@@ -506,6 +510,9 @@ class ProcessingManager:
                 logger.info(
                     f"レシートなし: {cust.customer_name}", extra={"step": "customer_no_files"}
                 )
+                # 名乗りを失っていたら、マスターにも `done` にも書かない（仕様 4.7 の 2）。
+                if lock is not None and lock.lost:
+                    raise RunLockLostError()
                 if not self._config.runtime.is_validate:
                     self._master.update_customer_status(
                         cust.row_number, "完了（対象なし）", now_str
@@ -552,6 +559,9 @@ class ProcessingManager:
             # 集計結果からF列の状態文字列を生成
             status_str = total.to_status_string()
             now_final = datetime.now(JST).isoformat()
+            # 名乗りを失っていたら、マスターに完了を書かない（仕様 4.7 の 2）。
+            if lock is not None and lock.lost:
+                raise RunLockLostError()
             if not self._config.runtime.is_validate:
                 self._master.update_customer_status(cust.row_number, status_str, now_final)
 
@@ -584,7 +594,7 @@ class ProcessingManager:
         """
         lock = self._current_lock
         if lock is not None:
-            lock.ensure_valid()
+            lock.guard()
 
     def _log_customer_timing(
         self,
@@ -786,6 +796,8 @@ class ProcessingManager:
         # ダウンロード
         try:
             file = self._drive.download_file(file)
+        except RunLockLostError:
+            raise
         except Exception as e:
             self._manual_entry(file, cb, f"DL失敗: {e}", today, now)
             result.manual_entry = 1
@@ -1021,6 +1033,8 @@ class ProcessingManager:
                     )
                     result.manual_entry += 1
                     booked_indices.append(idx)
+                except RunLockLostError:
+                    raise
                 except Exception as e:
                     logger.error(
                         f"金額検証NG行作成失敗: {file.file_name}[{idx}]: {e}",
@@ -1055,6 +1069,8 @@ class ProcessingManager:
                 else:
                     result.success += 1
                 booked_indices.append(idx)
+            except RunLockLostError:
+                raise
             except Exception as e:
                 logger.error(
                     f"明細失敗: {file.file_name}[{idx}]: {e}", extra={"step": "item_error"}
@@ -1072,6 +1088,8 @@ class ProcessingManager:
                     cb.update_reservation_status(rid, ProcessStatus.MANUAL_ENTRY.value)
                     result.manual_entry += 1
                     booked_indices.append(idx)
+                except RunLockLostError:
+                    raise
                 except Exception:
                     cb.update_reservation_status(rid, ProcessStatus.ERROR.value)
                     result.errors += 1
@@ -1094,6 +1112,8 @@ class ProcessingManager:
             self._ensure_lock_valid()
             try:
                 self._drive.rename_file_as_done(file)
+            except RunLockLostError:
+                raise
             except Exception as e:
                 logger.error(
                     f"【済】付与失敗: {file.file_name}: {e}",
@@ -1108,6 +1128,8 @@ class ProcessingManager:
         self._ensure_lock_valid()
         try:
             self._drive.rename_file_as_duplicate(file)
+        except RunLockLostError:
+            raise
         except Exception as e:
             logger.error(
                 f"【重複】付与失敗: {file.file_name}: {e}",
@@ -1447,6 +1469,8 @@ class ProcessingManager:
                     else:
                         result.success += 1
                     booked_indices.append(idx)
+                except RunLockLostError:
+                    raise
                 except Exception as e:
                     logger.error(
                         f"明細失敗: {file.file_name}[{idx}]: {e}",
@@ -1465,6 +1489,8 @@ class ProcessingManager:
                         cb.update_reservation_status(rid, ProcessStatus.MANUAL_ENTRY.value)
                         result.manual_entry += 1
                         booked_indices.append(idx)
+                    except RunLockLostError:
+                        raise
                     except Exception:
                         cb.update_reservation_status(rid, ProcessStatus.ERROR.value)
                         result.errors += 1
@@ -1503,6 +1529,8 @@ class ProcessingManager:
                 )
                 result.manual_entry += 1
                 booked_indices.append(idx)
+            except RunLockLostError:
+                raise
             except Exception as e:
                 logger.error(
                     f"両読み要確認行作成失敗: {file.file_name}[{idx}]: {e}",
@@ -1529,6 +1557,8 @@ class ProcessingManager:
             self._ensure_lock_valid()
             try:
                 self._drive.rename_file_as_done(file)
+            except RunLockLostError:
+                raise
             except Exception as e:
                 logger.error(
                     f"【済】付与失敗: {file.file_name}: {e}",
@@ -1847,6 +1877,8 @@ class ProcessingManager:
         ai_logs = [row.ai_log for plan in plans for row in plan.rows if row.ai_log is not None]
         try:
             cb.append_ai_logs(ai_logs)
+        except RunLockLostError:
+            raise
         except Exception as e:
             logger.error(
                 f"AI詳細ログの追記に失敗（まとめ）: 明細={len(ai_logs)} {type(e).__name__}",
@@ -1857,6 +1889,8 @@ class ProcessingManager:
         statuses = [(reservations[i][1], rows[i].final_status) for i in range(len(rows))]
         try:
             cb.update_reservation_statuses(statuses)
+        except RunLockLostError:
+            raise
         except Exception as e:
             logger.error(
                 f"完了の状態にできない（まとめ）: 明細={len(statuses)} {type(e).__name__}",
@@ -1889,6 +1923,8 @@ class ProcessingManager:
                 self._ensure_lock_valid()
                 try:
                     self._drive.rename_file_as_done(plan.file)
+                except RunLockLostError:
+                    raise
                 except Exception as e:
                     logger.error(
                         f"【済】付与失敗: {plan.file.file_name}: {e}",
@@ -2075,6 +2111,8 @@ class ProcessingManager:
                 )
             )
             cb.update_reservation_status(rid, ProcessStatus.MANUAL_ENTRY.value)
+        except RunLockLostError:
+            raise
         except Exception as e:
             logger.error(
                 f"両読み要確認の行の後の処理に失敗: {file.file_name}[{idx}]: {type(e).__name__}",
@@ -2082,6 +2120,8 @@ class ProcessingManager:
             )
             try:
                 cb.update_reservation_status(rid, ProcessStatus.MANUAL_ENTRY.value)
+            except RunLockLostError:
+                raise
             except Exception as e2:
                 logger.error(
                     f"両読み要確認の行の状態を manual_entry にできない: "
@@ -2333,6 +2373,8 @@ class ProcessingManager:
             )
             cb.update_reservation_status(rid, ProcessStatus.WRITTEN.value)
             cb.update_reservation_status(rid, ProcessStatus.MANUAL_ENTRY.value)
+        except RunLockLostError:
+            raise
         except Exception as e:
             logger.error(f"要手入力行作成失敗: {e}", extra={"step": "manual_entry_error"})
             try:
@@ -2349,5 +2391,7 @@ class ProcessingManager:
                         source_folder_id=file.folder_id,
                     )
                 )
+            except RunLockLostError:
+                raise
             except Exception:
                 logger.error("管理レコード記録すら失敗", exc_info=True)

@@ -346,6 +346,13 @@ class _NoLock:
     def heartbeat(self) -> None:
         pass
 
+    def guard(self) -> None:
+        pass
+
+    @property
+    def lost(self) -> bool:
+        return False
+
     def ensure_valid(self) -> None:
         pass
 

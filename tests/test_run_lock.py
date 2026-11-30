@@ -4,8 +4,11 @@ Sheets・Drive・OCR・AI はすべて偽物。値は架空のものだけを使
 時計は差し替え、実際には待たない。
 """
 
+import ast
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,9 +24,9 @@ from src.config import (
     SheetsConfig,
     TemplateConfig,
 )
-from src.models import AiLogRecord, CorrectedItem, CustomerRow, ProcessRecord
+from src.models import CustomerRow, ReceiptDetails
 from src.processing.manager import ProcessingManager
-from src.sheets.client import CashbookClient, RowRequest, RowWrite
+from src.sheets.client import CashbookClient
 from src.sheets.run_lock import (
     RUN_LOCK_HEADERS,
     CashbookBusyError,
@@ -31,7 +34,7 @@ from src.sheets.run_lock import (
     RunLockHeaderError,
     RunLockLostError,
 )
-from tests.test_manager_group import LOCK_TITLE, FakeSheets, _client, _split_range
+from tests.test_manager_group import LOCK_TITLE, FakeSheets, _client, _log_row, _split_range
 from tests.test_manager_parallel import (
     Scenario,
     ScenarioAi,
@@ -715,72 +718,108 @@ def test_rl20_ids_keys_and_receipt_content_are_not_written_or_logged():
 
 
 # ── rl21〜rl30: 監査の直し（仕様 4.6） ─────────────────────
-def test_rl21_every_write_entry_checks_the_guard_first():
-    """書く入口はすべて、最初に確かめを呼ぶ（仕様 4.6 の 1）。"""
-    fake = FakeSheets(seeded_lock=[])
-    cb = _client(fake)
-    called: list[str] = []
+_CLIENT_PATH = Path(__file__).resolve().parents[1] / "src" / "sheets" / "client.py"
 
-    def guard() -> None:
-        called.append("checked")
-        raise RunLockLostError()
+# `CashbookClient` の中で書く要求を出してよい関数（仕様 4.7 の 3）。
+# 名乗りのタブ・ensure_* とその下請けだけ。
+_WRITE_REQUEST_ALLOWED = {
+    "_ensure_lock_sheet",
+    "append_lock_row",
+    "update_lock_row",
+    "_ensure_process_log_sheet",
+    "_ensure_sheet",
+}
 
-    cb.set_write_guard(guard)
-    item = CorrectedItem(
-        original=_item("2031-01-02", 1200),
-        date="2031-01-02",
-        amount=1200,
-        vendor="見本商店",
-        description="見本の摘要",
+# 確かめつきの公開メソッドと、その下請け（すべて最初に self._guard_write()）。
+_WRITE_REQUEST_GUARDED = {
+    "reserve_rows_group",
+    "update_reservation_status",
+    "update_reservation_statuses",
+    "cleanup_stale_reservations",
+    "recover_stale_written",
+    "copy_formulas_to_row",
+    "copy_formulas_to_rows",
+    "write_cashbook_row",
+    "write_manual_entry_row",
+    "write_rows_and_mark_written",
+    "append_process_record",
+    "append_process_records",
+    "append_ai_log",
+    "append_ai_logs",
+}
+
+
+def _is_sheets_call(node: ast.AST) -> bool:
+    """`self._sheets...` を根にした呼び出しか。"""
+    while True:
+        if isinstance(node, ast.Call):
+            node = node.func
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "_sheets":
+                return True
+            node = node.value
+        else:
+            return False
+
+
+def _write_request_functions() -> dict[str, ast.FunctionDef]:
+    """`CashbookClient` の中で、書く要求を出す関数を AST で全部拾う。"""
+    tree = ast.parse(_CLIENT_PATH.read_text(encoding="utf-8"))
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "CashbookClient"
     )
-    record = ProcessRecord(file_id="f1", file_name="f1.jpg", receipt_index=0)
-    ai_log = AiLogRecord()
-    writers = [
-        lambda: cb.reserve_rows(1, "f1", "f1.jpg", [0]),
-        lambda: cb.reserve_rows_group(
-            [RowRequest(file_id="f1", file_name="f1.jpg", receipt_index=0)]
-        ),
-        lambda: cb.update_reservation_status("rid-1", "success"),
-        lambda: cb.update_reservation_statuses([("rid-1", "success")]),
-        lambda: cb.cleanup_stale_reservations(),
-        lambda: cb.recover_stale_written(),
-        lambda: cb.copy_formulas_to_row(5),
-        lambda: cb.copy_formulas_to_rows([5]),
-        lambda: cb.write_cashbook_row(5, item, "https://drive.google.com/file/d/f1/view"),
-        lambda: cb.write_manual_entry_row(5, "link", "2031-01-02", "見本"),
-        lambda: cb.write_rows_and_mark_written(
-            [
-                (
-                    5,
-                    "rid-1",
-                    RowWrite(
-                        kind="manual",
-                        file_link="link",
-                        date_hint="2031-01-02",
-                        error_hint="見本",
-                    ),
-                )
-            ]
-        ),
-        lambda: cb.append_process_record(record),
-        lambda: cb.append_process_records([record]),
-        lambda: cb.append_ai_log(ai_log),
-        lambda: cb.append_ai_logs([ai_log]),
-    ]
+    found: dict[str, ast.FunctionDef] = {}
+    for node in cls.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for inner in ast.walk(node):
+            if not isinstance(inner, ast.Call):
+                continue
+            func = inner.func
+            if not isinstance(func, ast.Attribute):
+                continue
+            if func.attr not in ("update", "append", "batchUpdate"):
+                continue
+            if _is_sheets_call(func.value):
+                found[node.name] = node
+                break
+    return found
 
-    for write in writers:
-        before = len(fake.requests)
-        with pytest.raises(RunLockLostError):
-            write()
-        # 確かめで止まるので、Sheets の API は 1 つも呼ばない。
-        assert len(fake.requests) == before
-    assert len(called) == len(writers)
 
-    # 名乗りタブの読み書きと、見出しの用意は確かめの対象外（仕様 4.6 の 1）。
-    cb.read_lock_rows()
-    cb.append_lock_row(["claim-x", "exec-x", "", "", "", "running", "", ""])
-    cb.update_lock_row(2, heartbeat_at="2031-01-02T10:00:00+09:00")
-    cb.ensure_log_sheets_exist()
+def _first_statement(node: ast.FunctionDef) -> ast.stmt:
+    """docstring を飛ばした最初の文。"""
+    body = node.body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    return body[0]
+
+
+def test_rl21_every_write_entry_checks_the_guard_first():
+    """書く入口はすべて、最初に確かめを呼ぶ（仕様 4.6 の 1・4.7 の 3）。"""
+    found = _write_request_functions()
+    assert set(found) == _WRITE_REQUEST_ALLOWED | _WRITE_REQUEST_GUARDED
+
+    for name in sorted(_WRITE_REQUEST_GUARDED):
+        first = _first_statement(found[name])
+        assert isinstance(first, ast.Expr)
+        call = first.value
+        assert isinstance(call, ast.Call), name
+        assert isinstance(call.func, ast.Attribute), name
+        assert isinstance(call.func.value, ast.Name), name
+        assert call.func.value.id == "self", name
+        assert call.func.attr == "_guard_write", name
+        assert call.args == [] and call.keywords == [], name
+
+    # 名乗りのタブと ensure_* は確かめの対象外（仕様 4.6 の 1）。
+    for name in _WRITE_REQUEST_ALLOWED:
+        assert name in found
 
 
 def test_rl22_a_late_heartbeat_never_revives_the_claim():
@@ -903,10 +942,24 @@ def _two_files() -> tuple[list, dict]:
 
 
 def _clocked_two_files(clock: Clock) -> tuple[list, dict]:
-    """読み（ダウンロード）でも時計を 61 秒進める。合図が毎回書かれるようにする。"""
+    """2 つの読みを先に終わらせてから時計を 61 秒ずつ進める。
+
+    合図が毎回書かれ、書き込みの途中で時計が動かない（順の記録を決まったものにする）。
+    """
     files, scripts = _two_files()
-    for script in scripts.values():
-        script.download_hook = lambda: clock.advance(61)
+    both_ready = threading.Event()
+
+    def first_download() -> None:
+        if not both_ready.wait(timeout=5):
+            raise TimeoutError("2 本目の読みが始まらなかった")
+        clock.advance(61)
+
+    def second_download() -> None:
+        clock.advance(61)
+        both_ready.set()
+
+    scripts["f1"].download_hook = first_download
+    scripts["f2"].download_hook = second_download
     return files, scripts
 
 
@@ -930,9 +983,10 @@ def test_rl26_parallel_heartbeats_and_writes_are_in_one_order(monkeypatch):
     assert result.success == 2
     assert fake.event_groups() == [
         "lock",  # 名乗り（追記）
-        "lock",  # 1 本目の合図
+        "lock",  # 1 本目の合図（ファイルの直前）
+        "lock",  # 1 本目の書きの入口の合図（仕様 4.7 の 1）
         "cashbook",
-        "lock",  # 2 本目の合図
+        "lock",  # 2 本目の書きの入口の合図（同じ 60 秒の中ならファイルの直前は省く）
         "cashbook",
         "lock",  # 終わり
     ]
@@ -1020,3 +1074,280 @@ def test_rl30_an_upper_claim_appearing_later_stops_the_heartbeat():
         lock.heartbeat()
 
     assert len(cb.updates) == before
+
+
+# ── rl31〜rl40: 再監査の直し（仕様 4.7） ─────────────────────
+def test_rl31_a_clock_crossing_ten_minutes_inside_a_row_write_leaves_no_reserved_row(
+    monkeypatch,
+):
+    """時計が `write_cashbook_row` の中で 10 分をまたいでも、予約は `reserved` のまま残らない。
+
+    直列の道。合図が書ける限り止まらない（仕様 4.7 の 1・3）。
+    """
+    clock = Clock()
+    files, scripts = _one_file()
+    scenario = Scenario(files, scripts)
+    fake = FakeSheets(seeded_lock=[])
+    manager, cb = _run_with_lock(monkeypatch, _config(), scenario, fake, clock)
+    original = cb.write_cashbook_row
+
+    def write_across_ten_minutes(*args, **kwargs):
+        # 合図の直前に、前の合図から 10 分の境目をまたぐ。書きの後にも進める。
+        clock.advance(590)
+        value = original(*args, **kwargs)
+        clock.advance(20)
+        return value
+
+    monkeypatch.setattr(cb, "write_cashbook_row", write_across_ten_minutes)
+
+    result = manager._process_customer(_customer())
+
+    assert result.success == 1
+    statuses = [row[5] for row in fake.tabs["処理管理"][1:] if len(row) > 5]
+    assert statuses
+    assert "reserved" not in statuses
+    assert fake.tabs["実行状況"][1][5] == "done"
+
+
+def _advance_before(cb, monkeypatch, clock, name: str, seconds: float) -> None:
+    """呼ぶたびに時計を進める（合図が書ける元気な実行を作る）。"""
+    original = getattr(cb, name)
+
+    def wrapper(*args, **kwargs):
+        clock.advance(seconds)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cb, name, wrapper)
+
+
+def test_rl32_a_healthy_file_longer_than_ten_minutes_finishes(monkeypatch):
+    """1 ファイルの処理が 10 分を超えても、合図が書ける限り最後まで書く（仕様 4.7 の 3）。"""
+    clock = Clock()
+    files, scripts = _one_file()
+    scenario = Scenario(files, scripts)
+    fake = FakeSheets(seeded_lock=[])
+    manager, cb = _run_with_lock(monkeypatch, _config(), scenario, fake, clock)
+    _advance_before(cb, monkeypatch, clock, "copy_formulas_to_row", 350)
+    _advance_before(cb, monkeypatch, clock, "write_cashbook_row", 350)
+    _advance_before(cb, monkeypatch, clock, "append_ai_log", 350)
+
+    result = manager._process_customer(_customer())
+
+    assert result.success == 1
+    assert clock.value - 1000 > 600  # 1 ファイルで 10 分を超えた
+    row = fake.tabs["実行状況"][1]
+    assert row[5] == "done"
+    assert row[6] != "RunLockLostError"
+
+
+def test_rl33_a_lock_lost_on_the_last_file_is_not_done_and_master_is_not_completed(
+    monkeypatch,
+):
+    """最後のファイルで名乗りが切れたら `done` にせず、マスターにも完了を書かない。"""
+    clock = Clock()
+    files, scripts = _one_file()
+    scenario = Scenario(files, scripts)
+    fake = FakeSheets(seeded_lock=[])
+    manager, cb = _run_with_lock(monkeypatch, _config(), scenario, fake, clock)
+    master = manager._master
+    original = cb.update_reservation_status
+
+    def lose_after_success(rid, new_status):
+        value = original(rid, new_status)
+        if new_status == "success":
+            # 行を書き終えた直後に、名乗りが閉じられた（取られた）状態を作る。
+            clock.advance(61)
+            fake.tabs["実行状況"][1][5] = "done"
+        return value
+
+    monkeypatch.setattr(cb, "update_reservation_status", lose_after_success)
+
+    with pytest.raises(RunLockLostError):
+        manager._process_customer(_customer())
+
+    row = fake.tabs["実行状況"][1]
+    assert row[5] == "error"
+    assert row[6] == "RunLockLostError"
+    assert [call[2] for call in master.calls] == ["処理中"]
+
+
+def test_rl34_finish_on_a_lost_lock_writes_error_not_done():
+    """名乗りを失った後に `finish("done")` を呼んでも、`error` を書く（仕様 4.7 の 2）。"""
+    clock = Clock()
+    cb = FakeLockCashbook()
+    lock = _lock(cb, clock=clock)
+    lock.acquire()
+    assert lock.lost is False
+
+    clock.advance(601)
+    with pytest.raises(RunLockLostError):
+        lock.ensure_valid()
+    assert lock.lost is True
+
+    lock.finish("done", "成功1")
+
+    row = cb.rows[1]
+    assert row[5] == "error"
+    assert row[6] == "RunLockLostError"
+
+
+def test_rl35_a_failed_heartbeat_after_ten_minutes_loses_the_lock():
+    """合図の書き込みが失敗し、その間に 10 分を過ぎたら止まる（仕様 4.6 の 2）。"""
+    clock = Clock()
+    cb = FakeLockCashbook()
+    lock = _lock(cb, clock=clock)
+    lock.acquire()
+
+    def slow_failure(*_args, **_kwargs):
+        clock.advance(601)
+        raise RuntimeError("書けない")
+
+    cb.update_lock_row = slow_failure
+    clock.advance(61)
+
+    with pytest.raises(RunLockLostError):
+        lock.heartbeat()
+
+    assert lock.lost is True
+    assert cb.updates == []
+
+
+def test_rl36_a_heartbeat_that_succeeds_after_ten_minutes_does_not_revive():
+    """遅れて届いた合図は、書けても名乗りを生き返らせない（仕様 4.6 の 2）。"""
+    clock = Clock()
+    cb = FakeLockCashbook()
+    lock = _lock(cb, clock=clock)
+    lock.acquire()
+    original = cb.update_lock_row
+
+    def slow_success(row_number, **kwargs):
+        clock.advance(601)
+        return original(row_number, **kwargs)
+
+    cb.update_lock_row = slow_success
+    clock.advance(61)
+
+    with pytest.raises(RunLockLostError):
+        lock.heartbeat()
+
+    assert lock.lost is True
+    assert len(cb.updates) == 1  # 書けたが、合図としては確定しない
+    with pytest.raises(RunLockLostError):
+        lock.ensure_valid()
+
+
+def test_rl37_a_supersede_that_cannot_be_written_still_appends_a_new_claim():
+    """古い同じ実行の行を閉じられなくても、ふつうの追記の道へ進む（仕様 4.6 の 3）。"""
+    old = _row(
+        "claim-old",
+        "exec-a",
+        started=(NOW - timedelta(minutes=20)).isoformat(),
+        heartbeat=(NOW - timedelta(minutes=15)).isoformat(),
+    )
+    cb = FakeLockCashbook([old])
+    cb.fail_update = RuntimeError("書けない")
+    lock = _lock(cb, execution="exec-a")
+
+    lock.acquire()
+
+    assert cb.appends == 1
+    assert len(cb.rows) == 3
+    assert cb.rows[1][5] == "running"  # 閉じられなかった
+    assert cb.rows[2][5] == "running"  # 新しい名乗り
+    assert lock.lost is False
+
+
+def test_rl38_a_parallel_skip_heartbeats_before_its_entry(monkeypatch):
+    """並行: skip の直前にも合図を書く（仕様 4.5 の 5・4.7 の 3）。"""
+    clock = Clock()
+    files = [_file("f1", "f1.jpg")]
+    scenario = Scenario(files, {})
+    fake = EventSheets(seeded_lock=[], seeded_log=[_log_row("f1", -1, "success")])
+    manager, cb = _run_with_lock(monkeypatch, _config(workers=2, group=1), scenario, fake, clock)
+    original = cb.get_processed_keys
+
+    def keys():
+        clock.advance(61)
+        return original()
+
+    monkeypatch.setattr(cb, "get_processed_keys", keys)
+
+    result = manager._process_customer(_customer())
+
+    assert result.skipped == 1
+    # 名乗り（追記）・skip の直前の合図・終わり。合図を外すと 2 つになる。
+    assert fake.events == ["lock", "lock", "lock"]
+
+
+def test_rl39_a_parallel_text_first_heartbeats_before_its_entry(monkeypatch):
+    """並行: text_first の直前にも合図を書く（仕様 4.5 の 5・4.7 の 3）。"""
+    clock = Clock()
+    files = [_file("f1", "f1.txt", mime_type="text/plain")]
+    item = _item("2031-01-02", 1000)
+    scripts = {"f1": Script(text_items=[item])}
+    scenario = Scenario(files, scripts)
+    fake = EventSheets(seeded_lock=[])
+    manager, cb = _run_with_lock(monkeypatch, _config(workers=2, group=1), scenario, fake, clock)
+    original = cb.get_processed_keys
+
+    def keys():
+        clock.advance(61)
+        return original()
+
+    monkeypatch.setattr(cb, "get_processed_keys", keys)
+
+    result = manager._process_customer(_customer())
+
+    assert result.success == 1
+    assert fake.event_groups()[:3] == ["lock", "lock", "cashbook"]
+
+
+def test_rl40_a_lock_lost_while_recording_duplicates_is_raised(monkeypatch):
+    """重複の記録を包む広い except は、名乗りを失った例外を飲み込まない。"""
+    fake = FakeSheets(seeded_lock=[])
+    manager, cb = _manager(_config(), Scenario([], {}), fake)
+    monkeypatch.setattr(manager_module, "CashbookClient", lambda **kwargs: cb)
+
+    def guard() -> None:
+        raise RunLockLostError()
+
+    cb.set_write_guard(guard)
+    source = type("_Source", (), {"key": "dup-1"})()
+    with pytest.raises(RunLockLostError):
+        manager._append_duplicate_records(
+            _file("f1", "f1.jpg"),
+            cb,
+            {0: ReceiptDetails()},
+            {0: source},
+            NOW.isoformat(),
+        )
+    assert fake.write_requests() == []
+
+
+def test_rl41_a_lost_lock_does_not_complete_the_no_receipts_early_return(monkeypatch):
+    """レシートなしの早い return でも、名乗りを失っていたら完了にしない（仕様 4.7 の 2）。"""
+    clock = Clock()
+    scenario = Scenario([], {})
+    fake = FakeSheets(seeded_lock=[])
+    manager, _cb = _run_with_lock(monkeypatch, _config(), scenario, fake, clock)
+
+    def factory(cashbook, execution, request_id):
+        lock = RunLock(cashbook, execution, request_id, now=lambda: NOW, monotonic=clock)
+        original = lock.acquire
+
+        def acquire() -> None:
+            original()
+            lock._lost = True
+
+        lock.acquire = acquire
+        return lock
+
+    monkeypatch.setattr(manager_module, "RunLock", factory)
+
+    with pytest.raises(RunLockLostError):
+        manager._process_customer(_customer())
+
+    assert [call[2] for call in manager._master.calls] == ["処理中"]
+    row = fake.tabs["実行状況"][1]
+    assert row[5] == "error"
+    assert row[6] == "RunLockLostError"
