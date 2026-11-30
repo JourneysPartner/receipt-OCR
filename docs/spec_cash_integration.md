@@ -440,4 +440,5 @@ cashStatus_(customerId)               -> 状態（§6.4）
 
 ### 13.2 本番への反映と試し
 
-（push・CI・Deploy・§9 の 2 の試しの結果をここに足す）
+- 2026-11-30 19:59 main `d8ce04e` を push。CI・Deploy to Cloud Run とも成功＝本番ジョブに入った。main でも pytest 1516 passed・1 xfailed、ruff 2 つ通過。
+- §9 の 2 の試し: （結果をここに足す）
