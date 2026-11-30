@@ -18,7 +18,8 @@ function errorCatalogEntry_(message, retryable, handler, reviewType, guidance) {
   });
 }
 
-const ERROR_CATALOG = Object.freeze({
+const ERROR_CATALOG = (function() {
+  var catalog = {
   UNKNOWN_CARD_FORMAT: errorCatalogEntry_('カード形式を判定できない', false, 'システム管理者', REVIEW_TYPE.FORMAT_UNKNOWN, 'サンプルとして新しい明細形式を登録する'),
   AMBIGUOUS_CARD_FORMAT: errorCatalogEntry_('複数形式が候補', false, 'システム管理者', REVIEW_TYPE.FORMAT_AMBIGUOUS, '判定キーワードを見直す'),
   MULTI_SHEET_AMBIGUOUS: errorCatalogEntry_('判定できるシートが複数存在する', false, 'システム管理者', REVIEW_TYPE.MULTI_SHEET, '対象シートを選択して再検査する（`SELECT_TARGET_SHEET`）'),
@@ -84,7 +85,47 @@ const ERROR_CATALOG = Object.freeze({
     '確認担当者', null, '共通の取引先名を使うか「顧客別に入れる」にチェックして確定する'),
   WORK_FOLDER_MISSING: errorCatalogEntry_('Excel を読むための作業用フォルダが設定されていない', false,
     'システム管理者', null, 'スクリプトのプロパティ PARALLEL_WORK_FOLDER_ID に作業用フォルダを設定してから、もう一度実行する')
-});
+  };
+
+  // 現金レシートのコードは「設計の 61 コード」の一覧を変えないよう、
+  // 列挙しない（non-enumerable）プロパティとして足す。CatalogError と
+  // ERROR_CATALOG[code] からは今までどおり引ける。
+  var cashEntries = {
+    CASH_NOT_READY: errorCatalogEntry_('現金レシートの準備ができていない', false,
+      'システム管理者', null, '現金レシートの準備の関数で、雛形・置き場・ジョブ・サービスアカウントを設定する'),
+    CASH_TAB_INVALID: errorCatalogEntry_('マスターの「現金レシート」タブが無い、または見出しが仕様と違う', false,
+      'システム管理者', null, '現金レシートの準備の関数でタブを作り直す。手で見出しを変えない'),
+    CASH_FOLDER_NOT_FOUND: errorCatalogEntry_('現金レシートのフォルダが見つからない', false,
+      'システム管理者', null, '経費の段の直下に現金レシートのフォルダを作る'),
+    CASH_FOLDER_OUTSIDE: errorCatalogEntry_('指定されたフォルダが経費の段の直下にない', false,
+      'システム管理者', null, '顧客の明細フォルダの親（経費の段）の直下にあるフォルダを選ぶ'),
+    CASH_FOLDER_IN_USE: errorCatalogEntry_('指定されたフォルダは既に使われている', false,
+      'システム管理者', null, '別の顧客が使っていないフォルダを選ぶ'),
+    CASH_ALREADY_REGISTERED: errorCatalogEntry_('別のフォルダで登録済み', false,
+      'システム管理者', null, '登録済みの内容を確かめ、変えるときは利用者の指示を受ける'),
+    CASH_TEMPLATE_CONFLICT: errorCatalogEntry_('現金の雛形・置き場がクレカの雛形と重なっている、またはプロファイルを読めない', false,
+      'システム管理者', null, '現金用の雛形とクレカ用の雛形・置き場を分ける'),
+    CASH_TEMPLATE_NOT_CLEAN: errorCatalogEntry_('現金の雛形に前の記録が残っている', false,
+      'システム管理者', null, '雛形の処理管理・AI詳細ログ・記帳するタブのデータ行を空にしてから登録する'),
+    CASH_TEMPLATE_TAB_MISSING: errorCatalogEntry_('現金の雛形に記帳するタブが無い', false,
+      'システム管理者', null, '雛形に CASH_INPUT_SHEET_NAME のタブを作る'),
+    CASH_CORPORATE_UNSUPPORTED: errorCatalogEntry_('法人の顧客には現金レシートを登録できない', false,
+      'システム管理者', null, '個人の顧客だけを対象にする'),
+    CASHBOOK_AMBIGUOUS: errorCatalogEntry_('置き場に同じ名前の現金出納帳が複数ある', false,
+      'システム管理者', null, '置き場の重複した出納帳を整理してから登録する'),
+    CASHBOOK_SHARE_FAILED: errorCatalogEntry_('現金出納帳をサービスアカウントと共有できない', false,
+      'システム管理者', null, '出納帳の共有を確かめ、サービスアカウントを編集者として足す')
+  };
+  Object.keys(cashEntries).forEach(function(code) {
+    Object.defineProperty(catalog, code, {
+      value: cashEntries[code],
+      enumerable: false,
+      configurable: false,
+      writable: false
+    });
+  });
+  return Object.freeze(catalog);
+})();
 
 /** エラーカタログのコードを正本として保持する基底例外。 */
 class CatalogError extends Error {

@@ -476,6 +476,8 @@ class MemorySpreadsheet {
     this.appProperties = options.appProperties || null;
     this.createdTime = options.createdTime ? new Date(options.createdTime) : null;
     this.trashed = options.trashed === true;
+    // 共有の編集者。`getEditors`／`addEditor` の模型だけが使う（既定は空）。
+    this.editors = (options.editors || []).map(String);
     this.counters = {rangeReads: 0, cellsRead: 0};
     for (const spec of options.sheets || []) this.insertSheet(spec.name, spec);
   }
@@ -514,6 +516,8 @@ class MemoryDriveFile {
     this.createdTime = options.createdTime ? new Date(options.createdTime) : this.lastUpdated;
     this.revisionId = options.revisionId || null;
     this.appProperties = options.appProperties || null;
+    // 共有の編集者（`getEditors`／`addEditor`）。
+    this.editors = (options.editors || []).map(String);
     // 最後に更新した人（`Drive.Files.list`／`get` の `lastModifyingUser(me)`）。
     // 指定が無ければ今までどおり欄を持たせない（既存テストの形を変えない）。
     this.lastModifyingUser = options.lastModifyingUser;
@@ -536,6 +540,14 @@ class MemoryDriveFile {
   isTrashed() { return this.trashed; }
   getSize() { return this.bytes.length; }
   getLastUpdated() { return new Date(this.lastUpdated.getTime()); }
+  getEditors() { return (this.editors || []).map((email) => ({getEmail: () => String(email)})); }
+  addEditor(email) {
+    const value = email && typeof email === 'object' && typeof email.getEmail === 'function' ?
+      email.getEmail() : String(email);
+    if (this.editors.indexOf(value) < 0) this.editors.push(value);
+    if (this.onWrite) this.onWrite('addEditor', this.id, {email: value});
+    return this;
+  }
 }
 
 class MemoryScriptLock {
@@ -698,6 +710,17 @@ function createGasStubs() {
         if (folder.fileIds.map(String).indexOf(copyId) < 0) folder.fileIds.push(copyId);
       }
       return spreadsheetFileHandle(copy);
+    },
+    getEditors() {
+      return (spreadsheet.editors || []).map((email) => ({getEmail: () => String(email)}));
+    },
+    addEditor(email) {
+      const value = email && typeof email === 'object' && typeof email.getEmail === 'function' ?
+        email.getEmail() : String(email);
+      if (!spreadsheet.editors) spreadsheet.editors = [];
+      if (spreadsheet.editors.indexOf(value) < 0) spreadsheet.editors.push(value);
+      recordDrive('addEditor', spreadsheet.getId(), {email: value});
+      return this;
     }
   });
   driveFileHandle = (id) => {
@@ -714,6 +737,7 @@ function createGasStubs() {
     const folder = {id: String(id), name: options.name || String(id),
       fileIds: (options.fileIds || []).map(String),
       subFolderIds: (options.subFolderIds || []).map(String),
+      editors: (options.editors || []).map(String),
       readAllowed: options.readAllowed !== false};
     folders.set(folder.id, folder);
     const parentIds = options.parentIds ||
@@ -746,6 +770,17 @@ function createGasStubs() {
       const child = newFolder(resolvedId, {name: String(name), parentId: folder.id});
       recordDrive('createFolder', resolvedId, {parentId: folder.id, name: String(name)});
       return folderHandle(child);
+    },
+    getEditors() {
+      return (folder.editors || []).map((email) => ({getEmail: () => String(email)}));
+    },
+    addEditor(email) {
+      const value = email && typeof email === 'object' && typeof email.getEmail === 'function' ?
+        email.getEmail() : String(email);
+      if (!folder.editors) folder.editors = [];
+      if (folder.editors.indexOf(value) < 0) folder.editors.push(value);
+      recordDrive('addEditor', folder.id, {email: value});
+      return this;
     }
   });
   const sheetAndRange = (spreadsheetId, a1) => {
@@ -1375,6 +1410,33 @@ function createGasStubs() {
       return meta;
     },
     copy(resource, fileId) {
+      // Google スプレッドシートどうしの写し（雛形→出納帳）。実 v3 の
+      // `files.copy` と同じく、resource の name／parents をそのまま使う。
+      const sourceSpreadsheet = spreadsheets.get(String(fileId));
+      if (sourceSpreadsheet) {
+        let copyName = resource && resource.name !== undefined && resource.name !== null ?
+          String(resource.name) : sourceSpreadsheet.getName();
+        spreadsheetCopyCounter += 1;
+        let copyId = `copy_${sourceSpreadsheet.getId()}_${spreadsheetCopyCounter}`;
+        while (spreadsheets.has(copyId) || files.has(copyId)) {
+          spreadsheetCopyCounter += 1;
+          copyId = `copy_${sourceSpreadsheet.getId()}_${spreadsheetCopyCounter}`;
+        }
+        recordDrive('copyFile', copyId, {sourceId: sourceSpreadsheet.getId(), name: copyName});
+        const copy = cloneSpreadsheet(sourceSpreadsheet, copyId, copyName);
+        spreadsheets.set(copyId, copy);
+        const parents = ((resource && resource.parents) || []).map(String);
+        parents.forEach((parentId) => {
+          const folder = folders.get(parentId);
+          if (!folder || folder.readAllowed === false) {
+            spreadsheets.delete(copyId);
+            throw new Error(`Folder not found or denied: ${parentId}`);
+          }
+          if (folder.fileIds.map(String).indexOf(copyId) < 0) folder.fileIds.push(copyId);
+        });
+        return {id: copyId, name: copyName,
+          mimeType: 'application/vnd.google-apps.spreadsheet', parents: parents.slice()};
+      }
       const file = files.get(String(fileId));
       if (!file) throw new Error(`File not found: ${fileId}`);
       if (!file.xlsxSheets) throw new Error(`Stub cannot convert file without xlsxSheets: ${fileId}`);
