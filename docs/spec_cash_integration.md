@@ -1,6 +1,6 @@
 # 現金レシートの記帳をクレカの画面に統合する 第 1 段 仕様・設計
 
-版 1.1（2026-11-30。**利用者が了解した**＝11-30。1.0 の問い 5 つの答えを §12 に入れ、§5.4・§6.1 を直した。§6.1 の「まだ確かめていないもの」は第 3 歩の前に確かめて書き足す）。
+版 1.2（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。決定は変えていない。§6.1 の「まだ確かめていないもの」は第 3 歩の前に確かめて書き足す）。
 
 対象は 2 つ: 直下 `src/`（Python の Cloud Run Job＝レシート OCR）と `クレカ明細自動仕訳/src/`（GAS の Web アプリ）。
 
@@ -168,6 +168,20 @@ class RunLock:
 - `di 9〜13`（入口）: `direct` で `MasterSheetClient` を作らない／`MASTER_SPREADSHEET_ID` が空でも動く／渡した 2 つの ID 以外の Drive・Sheets の呼び出しが 0／`all`・`selected` の呼び出しの列は、名乗りを除いて今と同じ（C5）。
 - `rl 1〜14`（止め）: 先の実行が生きていれば後は `yielded` で 0 書き込み・0 rename（C1）／20 分を過ぎた名乗りは無効（C2）／同じ `execution` は引き継ぐ／追記のあいまいな失敗は読み直しで拾う・二重に追記しない／同時に追記した 2 つは上の行が勝つ／`finish` は例外を出さない／見出しが違えば止まる／`validate` は名乗らない／合図は 60 秒に 1 回まで／顧客の処理が例外でも `error` が書かれる。
 - 変異（入れて回し、赤になるテストを記録して戻す）: TTL の比較を逆に／「上の行」を「下の行」に／`yielded` の後も処理を続ける／`direct` で `MasterSheetClient` を作る／`dry_run` でも名乗る／追記を送り直す。
+
+### 4.5 細部（1.2 で足した。今のコードに合わせた Claude の判断）
+
+1. **置き場**: `execution_name` は `RuntimeConfig.execution_name`（`_build_runtime_config()` が `CLOUD_RUN_EXECUTION` を読む。空なら `local-<uuid4>`）。タブの名前は `SheetsConfig.run_lock_sheet_name`（既定 `実行状況`、環境変数 `RUN_LOCK_SHEET_NAME`。ほかのタブ名と同じ流儀）。見出しは `src/sheets/run_lock.py` の `RUN_LOCK_HEADERS`（§4.3 の表の 8 つ、この順）。
+2. **見出しの確かめ**: 今の `_ensure_sheet` は見出しの違いを見ない。「実行状況」は `ensure_log_sheets_exist` の中で専用に確かめる: タブが無い → `write` のときだけ作って見出しを書く／1 行目が空 → `write` のときだけ見出しを書く／1 行目の A〜H が `RUN_LOCK_HEADERS` と違う → 何も書かずに `RunLockHeaderError`（`write=False` でも上げる）。処理管理の確かめより**後**、マスターの「処理中」より前。
+3. **書き方**: 全部 `valueInputOption="RAW"`。追記は `values.append`（`insertDataOption="INSERT_ROWS"`・範囲 `A:H`・`idempotent=False`）。自分の行の書き換えは E〜H だけ（A〜D は書き換えない）。
+4. **時刻の読み**: `heartbeatAt` が読めない・空なら `startedAt` で見る。どちらも読めない `running` の行は「生きている」と数える（fail-closed。止まり続けたら、利用者がその行を消す）。
+5. **合図は書く単位の直前**（§4.3 の「終わりごと」をこう直す）: 直列の道は `_process_file` を呼ぶ直前、並行の道は 1 ファイルの判定・書きの直前、まとめの道は `_commit_group` の直前。`heartbeat()` は (a) 前に書けた合図から 60 秒たっていなければ何もしない (b) 書く前に自分の行を読み、A が自分の `claimId`・F が `running` でなければ `RunLockLostError` (c) 合図の書き込みが失敗したらログに型の名前だけ出して続ける (d) **最後に書けた合図（名乗りを含む）から 10 分（TTL の半分）を過ぎていたら、書かずに `RunLockLostError`**。止まっていた実行が、名乗りの切れた後に書き続けないため。
+6. **`RunLockLostError`** は `CashbookBusyError` と同じく顧客の処理を止める（`run()` の「顧客処理失敗」）。`finish` は `error`・`RunLockLostError` を書こうとするが、自分の行でなくなっていたら書かない。
+7. **例外の文**: `CashbookBusyError`・`RunLockLostError`・`RunLockHeaderError` の文に ID・顧客名を入れない（マスター F 列とログに出るため）。`CashbookBusyError` の文は「他の実行が記帳中」。
+8. **`finish` の範囲**: `acquire()` が成功した後は、`_process_customer` のどの出口（レシートなしの早い return・例外）でも `finish` を 1 回だけ呼ぶ。`acquire()` が `CashbookBusyError` を上げたときは `finish` を呼ばない（行は `acquire` の中で `yielded` にしてある）。
+9. **終了コード**: `direct` で顧客の処理が失敗しても、今までと同じく終了コードは 0（`run()` が受ける）。結果は「実行状況」タブで伝える（1 にすると `--max-retries=1` の再試行が走るため）。起動時の設定の誤りだけ 1。
+10. **Cloud Run の再試行**（`--max-retries=1`）は `CLOUD_RUN_EXECUTION` が同じなので §4.3 の手順 2 で自分の行を引き継ぐ。
+11. テストに足す（`rl 15〜20`）: 見出しが違うと `write=False` でも止まる／合図が 10 分書けていなければ `RunLockLostError` で次の書き込みをしない／自分の行の F が `running` でなければ止まる／合図の失敗 1 回では止まらない／読めない時刻の `running` は生きている／レシートなしの早い return でも `done` が書かれる。変異に足す: 10 分の比較を外す／自分の行の確かめを外す。
 
 ## 5. 第 2 歩: GAS のマスターと登録（`クレカ明細自動仕訳/src/65_CashReceipts.gs`・新しいファイル）
 
