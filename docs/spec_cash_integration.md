@@ -1,6 +1,6 @@
 # 現金レシートの記帳をクレカの画面に統合する 第 1 段 仕様・設計
 
-版 1.2（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。決定は変えていない。§6.1 の「まだ確かめていないもの」は第 3 歩の前に確かめて書き足す）。
+版 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
 
 対象は 2 つ: 直下 `src/`（Python の Cloud Run Job＝レシート OCR）と `クレカ明細自動仕訳/src/`（GAS の Web アプリ）。
 
@@ -264,7 +264,8 @@ registerCashReceipts_(request)        -> 登録（§5.4）
 - 反映の後、オーナーは Web アプリを開いたときに**もう一度許可**が要る。`clasp run-function` の runner も**ログインし直し**。
 - オーナーのアカウントに、ジョブを環境変数つきで実行する権限（`run.jobs.runWithOverrides`）が要る。GAS に結び付いた GCP プロジェクトで Cloud Run Admin API が有効であること。
 - **起動の形は、今のメニューの Apps Script（リポジトリの外。11-30 に Claude が読んだ）と同じにする**: `POST https://run.googleapis.com/v2/projects/<P>/locations/<R>/jobs/<名前>:run`、本文 `{overrides: {containerOverrides: [{env: [{name, value}, …]}]}}`、`Authorization: Bearer` に `ScriptApp.getOAuthToken()`、`UrlFetchApp.fetch`（`muteHttpExceptions: true`）。今のメニューはこの形で本番の起動ができている（渡しているのは `RUN_MODE`・`TARGET_SCOPE`・`TARGET_ROW`）。
-- **まだ確かめていないもの（実装の前に公式の文書で確かめて書き足す）**: 返事のどこに execution の名前があるか・`executions.get` の終わりの見分け方（`completionTime`・`succeededCount`・`failedCount`・`cancelledCount`）・今のメニューのプロジェクトが持つ権限の一覧（マニフェストは読めなかった）。
+- **公式の文書で確かめたもの（2026-11-30。Web 版 ChatGPT の調べを、Claude が Google の公式ページを開いて照らした。細部は §6.7）**: `jobs.run` の返事は `Operation`／`overrides` を付けるには `run.jobs.runWithOverrides` が要る／スコープは `cloud-platform` だけ／`env` は今ある環境変数に混ぜられる／終わりの見分けは `conditions` の `Completed` と `completionTime`。
+- **公式の文書では決まらないもの（第 3 歩の本番の試しで確かめる。§6.7 の 5）**: 返事の `metadata.name` に execution の名前が最初から入っているか／Web アプリの GAS に結び付いた GCP プロジェクトのままで呼べるか（今のメニューは別の Apps Script で、そちらは呼べている）／コンテナ名を省いたときの相手。
 
 ### 6.2 関数
 
@@ -308,6 +309,25 @@ cashStatus_(customerId)               -> 状態（§6.4）
 ### 6.6 第 3 歩のテスト（`cashrun N`）
 
 `cashrun 1〜22`: 記帳中は拒む・状態が聞けないときも拒む（C6）／`STARTING` の 10 分／監査が書けなければ `jobs.run` を呼ばない（C8）／送る環境変数は 6 つちょうどで、値は行から（画面の値を使わない＝C7）／200 以外は `START_FAILED`・本文を返さない（C13）／`RUNNING` の間 Sheets API の呼び出し 0（C11）／締めは 1 回・`requestId` の違う行を拾わない／`yielded`・行なし・`FAILED` の文／オーナー以外は起動できない／タブが無いときの bootstrap は今と同じ形に `cash` が足されるだけ（C12）／数え方（頭の印・型・上限・ショートカット）。変異 `S1〜S10`。
+
+### 6.7 Cloud Run Admin API の形（1.3 で足した。公式の文書で確かめたもの）
+
+出どころ（どれも `docs.cloud.google.com/run/docs/reference/…`、2026-11-30 に読んだ）: `rest/v2/projects.locations.jobs/run`（最終更新 2025-07-09）・`rest/v2/projects.locations.jobs.executions`（2026-02-10）・`rest/v2/Condition`（2026-08-25）・`rpc/google.cloud.run.v2`・`iam/roles`。
+
+1. **`jobs.run` の返事**: 「If successful, the response body contains an instance of Operation.」。一番上の `name` は Operation の名前で、execution の名前ではない。`metadata` の型と、最初の返事に `metadata.name` が入るかは**文書に書かれていない**。
+   - `cashRunApi_` の返事から execution の名前を取る順: `metadata.name` → `response.name`。どちらも `^projects/[^/]+/locations/[^/]+/jobs/[^/]+/executions/[^/]+$` に当たり、かつ `CASH_JOB_RESOURCE + '/executions/'` で始まるものだけを使う。
+   - 取れなかったが 200 番台で Operation の `name` があるとき: I 列に Operation の名前を入れ、K=`RUNNING`（ジョブは動き出している）。`cashExecutionState_` は I が `/operations/` を含むとき、先に `GET v2/<operation>` を 1 回呼んで同じ順で名前を探し、取れたら I を書き換える。取れない間は `UNKNOWN`（＝§6.3 で起動を拒む）。
+   - 通信の例外・返事が読めないときに `jobs.run` を**送り直さない**（届いていれば 2 つ目の実行になる）。K=`START_FAILED` にはせず `STARTING` のまま残し、10 分の止め（§6.3 の 3）とジョブの側の止め（C1）に任せる。L に「起動の返事が受け取れませんでした」。
+2. **終わりの見分け `cashExecutionState_`**（`executions.get` の返事）:
+   - `conditions` のうち `type === 'Completed'` のものを見る。`state === 'CONDITION_SUCCEEDED'` → `SUCCEEDED`。`state === 'CONDITION_FAILED'` → `FAILED`（`executionReason` が `CANCELLED` でも `FAILED` に入れる。画面からは取り消さない）。
+   - `Completed` が無い・終わりの状態でないとき: `completionTime` があれば、`succeededCount === taskCount`（1 以上）なら `SUCCEEDED`、そうでなければ `FAILED`。`completionTime` が無ければ `RUNNING`。
+   - `runningCount === 0` や `reconciling === false` だけでは終わりにしない（始まる前・再試行の待ちでも 0 になる）。
+   - 200 番台以外・返事が読めない → `UNKNOWN`。
+   - `retriedCount`・`failedCount` は「試した回数」でなく「その状態になったタスクの数」。再試行で成功した実行は `succeededCount` 1・`failedCount` 0 になるはず（文書の定義からの推し量り。実測ではない）。
+3. **権限**: 環境変数つきの起動は `run.jobs.runWithOverrides`（「Authorization requires the following IAM permission on the specified resource overrides」）。状態は `run.executions.get`、Operation を聞くなら `run.operations.get`。`roles/run.jobsExecutorWithOverrides` は `run.executions.cancel`・`run.jobs.run`・`run.jobs.runWithOverrides` だけで、**状態を読む権限が入っていない**。オーナーのアカウントがプロジェクトのオーナーや編集者なら足りる。足りないときは 403 で分かる（`opsPrepareCashReceipts` の見るだけの報告に、`GET v2/<ジョブ>` が 200 かを足す）。
+4. **スコープ**: `jobs.run`・`executions.get` とも `https://www.googleapis.com/auth/cloud-platform` だけが載っている。`UrlFetchApp` は `script.external_request`。`appsscript.json` に `oauthScopes` を書いているプロジェクトでは、書いたものだけが使われるので、今ある並びに 2 つを**足す**（置き換えない）。
+5. **本番の試しで確かめるもの**（第 3 歩の `clasp push` の後、画面を作る前に `clasp run-function` で）: (a) 最初の返事の `metadata.name` (b) Web アプリの GAS のプロジェクトのままで 200 が返るか。API が有効でないという 403 なら、その文に出るプロジェクトで Cloud Run Admin API を有効にする（利用者の操作） (c) 今のメニューと同じくコンテナ名を省いて通るか。通らなければ、準備の関数がジョブの `template.template.containers[0].name` を読んでプロパティに持つ。
+6. **`env` の混ぜ方**: 「Will be merged with existing env for override.」＝送った 6 つだけが変わり、ほか（`READ_WORKERS` など）はジョブの設定のまま。ジョブそのものの設定は変わらない。
 
 ## 7. 第 4 歩: 画面（`81_WebAppUi.html`）
 
