@@ -55,6 +55,7 @@ from src.processing.reconcile import (
 from src.rules.amount_validation import AmountValidation, build_review_label, validate_amount
 from src.rules.corrections import RuleCorrector
 from src.sheets.client import CashbookClient, MasterSheetClient, RowRequest, RowWrite
+from src.sheets.run_lock import RunLock
 
 logger = setup_logger()
 JST = timezone(timedelta(hours=9))
@@ -468,73 +469,102 @@ class ProcessingManager:
         # 顧客ごとに 1 回だけ、マスターを書く前に呼ぶ（§11.5）。dry_run では書かない。
         cb.ensure_log_sheets_exist(write=not self._config.dry_run)
 
-        # validate モードではマスターのF/I列を実書き換えしない（運用混乱防止）
-        if not self._config.runtime.is_validate:
-            self._master.update_customer_status(cust.row_number, "処理中", now_str)
-
-        ttl = self._config.reservation_ttl_minutes
+        # 同じ出納帳を 2 つの実行が同時に記帳しないための名乗り（仕様 4.3）。
+        # validate（dry_run）は名乗らない。マスターの「処理中」より前に立てる。
+        lock: RunLock | None = None
         if not self._config.dry_run:
-            cb.cleanup_stale_reservations(ttl_minutes=ttl)
-            cb.recover_stale_written(ttl_minutes=ttl)
-
-        # レシートファイル取得
-        files = self._drive.list_files(folder_id)
-        if not files:
-            logger.info(f"レシートなし: {cust.customer_name}", extra={"step": "customer_no_files"})
-            if not self._config.runtime.is_validate:
-                self._master.update_customer_status(cust.row_number, "完了（対象なし）", now_str)
-            return CustomerResult()
-
-        processed_keys = cb.get_processed_keys()
-        # 別のファイルの重複を照らす相手（§6.1）。同じ実行で先に処理した分も足していく。
-        known_sources = self._load_duplicate_sources(cb)
-
-        # 全ファイルを処理し、結果を集計（条件が揃ったときだけ読みを並行に、§5.3）
-        workers = self._config.read_workers
-        parallel = (
-            workers > 1
-            and self._read_resources_factory is not None
-            and getattr(self._config.ai, "flow", "text_first") == "dual"
-        )
-        if parallel:
-            total = self._process_files_parallel(
-                files, cb, processed_keys, today, now_str, known_sources, workers
+            rt = self._config.runtime
+            lock = RunLock(
+                cb,
+                execution=rt.execution_name,
+                request_id=rt.run_request_id,
             )
-        else:
-            total = CustomerResult()
-            for file in files:
-                file_result = self._process_file(
-                    file,
-                    cb,
-                    processed_keys,
-                    today,
-                    now_str,
-                    known_receipts=known_sources,
+            lock.acquire()
+
+        try:
+            # validate モードではマスターのF/I列を実書き換えしない（運用混乱防止）
+            if not self._config.runtime.is_validate:
+                self._master.update_customer_status(cust.row_number, "処理中", now_str)
+
+            ttl = self._config.reservation_ttl_minutes
+            if not self._config.dry_run:
+                cb.cleanup_stale_reservations(ttl_minutes=ttl)
+                cb.recover_stale_written(ttl_minutes=ttl)
+
+            # レシートファイル取得
+            files = self._drive.list_files(folder_id)
+            if not files:
+                logger.info(
+                    f"レシートなし: {cust.customer_name}", extra={"step": "customer_no_files"}
                 )
-                total.success += file_result.success
-                total.low_confidence += file_result.low_confidence
-                total.manual_entry += file_result.manual_entry
-                total.skipped += file_result.skipped
-                total.errors += file_result.errors
+                if not self._config.runtime.is_validate:
+                    self._master.update_customer_status(
+                        cust.row_number, "完了（対象なし）", now_str
+                    )
+                if lock is not None:
+                    lock.finish("done", CustomerResult().to_status_string())
+                return CustomerResult()
 
-        # 集計結果からF列の状態文字列を生成
-        status_str = total.to_status_string()
-        now_final = datetime.now(JST).isoformat()
-        if not self._config.runtime.is_validate:
-            self._master.update_customer_status(cust.row_number, status_str, now_final)
+            processed_keys = cb.get_processed_keys()
+            # 別のファイルの重複を照らす相手（§6.1）。同じ実行で先に処理した分も足していく。
+            known_sources = self._load_duplicate_sources(cb)
 
-        logger.info(
-            f"顧客処理完了: {cust.customer_name} → {status_str}",
-            extra={"step": "customer_complete"},
-        )
-        grouped = parallel and not self._config.dry_run and self._config.write_group_files > 1
-        self._log_customer_timing(
-            customer_started,
-            len(files),
-            workers if parallel else 1,
-            self._config.write_group_files if grouped else 1,
-        )
-        return total
+            # 全ファイルを処理し、結果を集計（条件が揃ったときだけ読みを並行に、§5.3）
+            workers = self._config.read_workers
+            parallel = (
+                workers > 1
+                and self._read_resources_factory is not None
+                and getattr(self._config.ai, "flow", "text_first") == "dual"
+            )
+            if parallel:
+                total = self._process_files_parallel(
+                    files, cb, processed_keys, today, now_str, known_sources, workers, lock=lock
+                )
+            else:
+                total = CustomerResult()
+                for file in files:
+                    # 書きの単位の直前に合図する（仕様 4.5 の 5）
+                    if lock is not None:
+                        lock.heartbeat()
+                    file_result = self._process_file(
+                        file,
+                        cb,
+                        processed_keys,
+                        today,
+                        now_str,
+                        known_receipts=known_sources,
+                    )
+                    total.success += file_result.success
+                    total.low_confidence += file_result.low_confidence
+                    total.manual_entry += file_result.manual_entry
+                    total.skipped += file_result.skipped
+                    total.errors += file_result.errors
+
+            # 集計結果からF列の状態文字列を生成
+            status_str = total.to_status_string()
+            now_final = datetime.now(JST).isoformat()
+            if not self._config.runtime.is_validate:
+                self._master.update_customer_status(cust.row_number, status_str, now_final)
+
+            logger.info(
+                f"顧客処理完了: {cust.customer_name} → {status_str}",
+                extra={"step": "customer_complete"},
+            )
+            grouped = parallel and not self._config.dry_run and self._config.write_group_files > 1
+            self._log_customer_timing(
+                customer_started,
+                len(files),
+                workers if parallel else 1,
+                self._config.write_group_files if grouped else 1,
+            )
+            if lock is not None:
+                lock.finish("done", status_str)
+            return total
+        except Exception as e:
+            # 名乗りを立てた後は、どの出口でも 1 回だけ終わりを書く（仕様 4.5 の 8）
+            if lock is not None:
+                lock.finish("error", type(e).__name__)
+            raise
 
     def _log_customer_timing(
         self,
@@ -568,6 +598,8 @@ class ProcessingManager:
         now: str,
         known: list[ReceiptSource],
         workers: int,
+        *,
+        lock: RunLock | None = None,
     ) -> CustomerResult:
         """読みだけを `workers` 本で先に進め、判定から先は `files` の順に主スレッドで行う。
 
@@ -594,6 +626,9 @@ class ProcessingManager:
                 return
             batch = list(plans)
             plans.clear()
+            # 組の書きの直前に合図する（仕様 4.5 の 5）
+            if lock is not None:
+                lock.heartbeat()
             add(self._commit_group(batch, cb))
 
         def resources() -> ReadResources:
@@ -634,6 +669,9 @@ class ProcessingManager:
                     reading, finished = future.result()  # 読みの係の例外はここで上がる
                     wait_ms = int((time.monotonic() - finished) * 1000)
                     if grouped:
+                        # 判定の直前に合図する（仕様 4.5 の 5）
+                        if lock is not None:
+                            lock.heartbeat()
                         plan = self._plan_file_dual(
                             file,
                             reading,
@@ -657,6 +695,8 @@ class ProcessingManager:
                         if len(plans) >= group:
                             flush()
                     else:
+                        if lock is not None:
+                            lock.heartbeat()
                         file_result = self._book_file_dual(
                             file,
                             reading,
@@ -673,6 +713,8 @@ class ProcessingManager:
                     # skip も text_first も、先にたまっている組を書き終えてから
                     # 今の入口をそのまま呼ぶ（主スレッド・主の実体。W8）。
                     flush()
+                    if lock is not None:
+                        lock.heartbeat()
                     file_result = self._process_file(
                         file, cb, processed_keys, today, now, known_receipts=known
                     )

@@ -35,6 +35,7 @@ from src.models import (
 )
 from src.processing.duplicates import SAME_FILE_DUPLICATE_NOTE, ReceiptSource
 from src.processing.manager import ProcessingManager
+from src.sheets.run_lock import RUN_LOCK_HEADERS
 
 OCR_TEXT = "合計 ¥1,200"
 SECOND_MODEL = "gemini-3.8-flash"
@@ -130,6 +131,39 @@ def _cb_mock() -> MagicMock:
     cb.reserve_rows.side_effect = lambda **kwargs: [
         (100 + i, f"rid-{i}") for i in range(kwargs["count"])
     ]
+    # 実行状況（名乗り）タブ。`_process_customer` が名乗りを立てて終われるように、
+    # メモリ上の 1 枚の表を返す（`_process_file` だけのテストでは使われない）。
+    rows = [list(RUN_LOCK_HEADERS)]
+
+    def read_rows() -> list[list]:
+        return [list(row) for row in rows]
+
+    def append_row(values) -> int:
+        rows.append(list(values))
+        return len(rows)
+
+    def update_row(
+        row_number,
+        *,
+        heartbeat_at,
+        state=None,
+        summary=None,
+        finished_at=None,
+    ) -> None:
+        row = rows[row_number - 1]
+        while len(row) < 8:
+            row.append("")
+        row[4] = heartbeat_at
+        if state is not None:
+            row[5] = state
+        if summary is not None:
+            row[6] = summary
+        if finished_at is not None:
+            row[7] = finished_at
+
+    cb.read_lock_rows.side_effect = read_rows
+    cb.append_lock_row.side_effect = append_row
+    cb.update_lock_row.side_effect = update_row
     return cb
 
 
@@ -624,7 +658,7 @@ class TestSecondReaderLogs:
         assert "もう1人=2025-04-02/1200, 2025-04-03/900" in message
 
     def test_run_summary_is_emitted_only_with_a_second_reader(self, monkeypatch):
-        monkeypatch.setattr(manager_module, "CashbookClient", MagicMock())
+        monkeypatch.setattr(manager_module, "CashbookClient", lambda **kwargs: _cb_mock())
 
         for with_second, expected in ((True, True), (False, False)):
             fake_logger = MagicMock()

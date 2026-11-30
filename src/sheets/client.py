@@ -7,6 +7,7 @@ Google Sheets API クライアント
 """
 
 import random
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from src.models import (
     ProcessStatus,
     ReceiptDetails,
 )
+from src.sheets.run_lock import RUN_LOCK_HEADERS, RunLockHeaderError
 
 logger = setup_logger()
 JST = timezone(timedelta(hours=9))
@@ -1529,6 +1531,122 @@ class CashbookClient:
         existing = {s["properties"]["title"] for s in meta.get("sheets", [])}
         self._ensure_process_log_sheet(existing, write=write)
         self._ensure_sheet(self._config.ai_log_sheet_name, AI_LOG_HEADERS, existing, write=write)
+        # 実行状況（名乗り）タブ。処理管理の確かめより後、マスターの「処理中」より前。
+        self._ensure_lock_sheet(existing, write=write)
+
+    def _ensure_lock_sheet(self, existing: set[str], *, write: bool = True) -> None:
+        """実行状況タブを用意し、A〜H の見出しを確かめる（仕様 4.5 の 2）。
+
+        タブが無ければ `write` のときだけ作る。1 行目が空なら `write` のときだけ
+        見出しを書く。A〜H が決まった並びと違えば、何も書かずに例外（`write=False`
+        でも上げる）。
+        """
+        name = self._config.run_lock_sheet_name
+        if name not in existing:
+            if not write:
+                return
+            _execute(
+                self._sheets.batchUpdate(
+                    spreadsheetId=self._spreadsheet_id,
+                    body={"requests": [{"addSheet": {"properties": {"title": name}}}]},
+                ),
+                idempotent=False,
+                sleep=self._sleep,
+            )
+            self._sheet_id_cache.clear()
+
+        rng = f"'{name}'!A1:{_col_letter(len(RUN_LOCK_HEADERS) - 1)}1"
+        r = _execute(
+            self._sheets.values().get(
+                spreadsheetId=self._spreadsheet_id,
+                range=rng,
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
+        values = r.get("values") or []
+        actual = [
+            str(value).strip() if value is not None else ""
+            for value in (values[0] if values else [])
+        ]
+        if not any(actual):
+            if not write:
+                return
+            _execute(
+                self._sheets.values().update(
+                    spreadsheetId=self._spreadsheet_id,
+                    range=rng,
+                    valueInputOption="RAW",
+                    body={"values": [RUN_LOCK_HEADERS]},
+                ),
+                idempotent=True,
+                sleep=self._sleep,
+            )
+            return
+
+        padded = actual[: len(RUN_LOCK_HEADERS)]
+        padded += [""] * (len(RUN_LOCK_HEADERS) - len(padded))
+        if padded != RUN_LOCK_HEADERS:
+            raise RunLockHeaderError(RUN_LOCK_HEADERS, padded)
+
+    # ── 実行状況（名乗り）タブ ─────────────────────────
+    def read_lock_rows(self) -> list[list[str]]:
+        """実行状況の A:H を読む（1 行目は見出し）。"""
+        sheet = self._config.run_lock_sheet_name
+        r = _execute(
+            self._sheets.values().get(
+                spreadsheetId=self._spreadsheet_id,
+                range=f"'{sheet}'!A:H",
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
+        return r.get("values", [])
+
+    def append_lock_row(self, values: list[str]) -> int | None:
+        """名乗りの行を 1 行だけ追記する（送り直さない）。追記した行番号を返す。"""
+        sheet = self._config.run_lock_sheet_name
+        result = _execute(
+            self._sheets.values().append(
+                spreadsheetId=self._spreadsheet_id,
+                range=f"'{sheet}'!A:H",
+                valueInputOption="RAW",
+                insertDataOption="INSERT_ROWS",
+                body={"values": [list(values)]},
+            ),
+            idempotent=False,
+            sleep=self._sleep,
+        )
+        return _row_number_from_updated_range(result)
+
+    def update_lock_row(
+        self,
+        row_number: int,
+        *,
+        heartbeat_at: str,
+        state: str | None = None,
+        summary: str | None = None,
+        finished_at: str | None = None,
+    ) -> None:
+        """自分の行の E〜H だけを書く（A〜D は書き換えない。RAW）。"""
+        sheet = self._config.run_lock_sheet_name
+        data = [
+            {"range": f"'{sheet}'!E{row_number}", "values": [[heartbeat_at]]},
+        ]
+        if state is not None:
+            data.append({"range": f"'{sheet}'!F{row_number}", "values": [[state]]})
+        if summary is not None:
+            data.append({"range": f"'{sheet}'!G{row_number}", "values": [[summary]]})
+        if finished_at is not None:
+            data.append({"range": f"'{sheet}'!H{row_number}", "values": [[finished_at]]})
+        _execute(
+            self._sheets.values().batchUpdate(
+                spreadsheetId=self._spreadsheet_id,
+                body={"valueInputOption": "RAW", "data": data},
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
 
     def _ensure_process_log_sheet(self, existing: set[str], *, write: bool = True) -> None:
         """処理管理タブを用意し、L..Q の見出しを確かめる（仕様 §6.4・D6）。
@@ -1643,6 +1761,22 @@ class CashbookClient:
             idempotent=True,
             sleep=self._sleep,
         )
+
+
+def _row_number_from_updated_range(result) -> int | None:
+    """`values.append` の返事から、追記した最初の行番号を取る（取れなければ None）。"""
+    if not isinstance(result, dict):
+        return None
+    updates = result.get("updates")
+    if not isinstance(updates, dict):
+        return None
+    updated_range = updates.get("updatedRange")
+    if not isinstance(updated_range, str):
+        return None
+    match = re.search(r"![A-Za-z]+(\d+)", updated_range)
+    if match is None:
+        return None
+    return int(match.group(1))
 
 
 def _col_letter(index: int) -> str:

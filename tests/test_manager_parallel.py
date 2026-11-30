@@ -31,6 +31,7 @@ from src.config import (
 from src.models import CorrectedItem, CustomerRow, DriveFile, OcrResult, ReceiptItem
 from src.processing.manager import ProcessingManager
 from src.processing.reading import ReadResources
+from src.sheets.run_lock import RUN_LOCK_HEADERS
 
 # monkeypatch で包む前の `read_file_dual`（T5・T6 の読み終わりの記録用）。
 _ORIGINAL_READ_FILE_DUAL = manager_module.read_file_dual
@@ -372,6 +373,10 @@ class RecordingCashbook:
     def __init__(self, processed_keys: set[str] | None = None):
         self.processed_keys = set(processed_keys or set())
         self.calls: list[tuple] = []
+        # 名乗り（実行状況）の呼び出しは、出納帳の書き込みの比較（T5）を汚さないよう
+        # 別に記録する。
+        self.lock_calls: list[tuple] = []
+        self.lock_rows: list[list] = [list(RUN_LOCK_HEADERS)]
         self._next_row = 100
         self._next_rid = 0
         self.reserve_calls = 0
@@ -494,6 +499,37 @@ class RecordingCashbook:
             record.duplicate_of,
             _details_of({0: record.details}),
         )
+
+    # ── 実行状況（名乗り）。T5 の比較のため calls には入れない ─────
+    def read_lock_rows(self) -> list[list]:
+        self.lock_calls.append(("read_lock_rows",))
+        return [list(row) for row in self.lock_rows]
+
+    def append_lock_row(self, values) -> int:
+        self.lock_calls.append(("append_lock_row",))
+        self.lock_rows.append(list(values))
+        return len(self.lock_rows)
+
+    def update_lock_row(
+        self,
+        row_number: int,
+        *,
+        heartbeat_at: str,
+        state=None,
+        summary=None,
+        finished_at=None,
+    ) -> None:
+        self.lock_calls.append(("update_lock_row", row_number, state))
+        row = self.lock_rows[row_number - 1]
+        while len(row) < 8:
+            row.append("")
+        row[4] = heartbeat_at
+        if state is not None:
+            row[5] = state
+        if summary is not None:
+            row[6] = summary
+        if finished_at is not None:
+            row[7] = finished_at
 
     def write_calls(self) -> list[tuple]:
         return [call for call in self.calls if call[0] in self.WRITE_METHODS]

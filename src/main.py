@@ -14,6 +14,7 @@ from src.processing.manager import ProcessingManager
 from src.processing.reading import ReadResources
 from src.rules.corrections import RuleCorrector
 from src.sheets.client import MasterSheetClient
+from src.sheets.direct import DirectMasterClient
 
 
 def _compare_env_names_with_values() -> list[str]:
@@ -62,11 +63,15 @@ def main() -> int:
             )
             return 1
 
-    logger.info(
+    job_start = (
         f"=== レシート OCR ジョブ開始 (run_mode={rt.run_mode}, "
-        f"target_scope={rt.target_scope}, target_row={rt.target_row}) ===",
-        extra={"step": "job_start"},
+        f"target_scope={rt.target_scope}, target_row={rt.target_row}"
     )
+    if rt.is_direct:
+        # フォルダ ID・出納帳 ID は出さない（仕様 4.2）。顧客 ID だけ。
+        job_start += f", target_label={rt.target_label}, run_request_id={rt.run_request_id}"
+    job_start += ") ==="
+    logger.info(job_start, extra={"step": "job_start"})
 
     if not rt.is_compare:
         # 設定の 1 行（§14.2・§15.1）。鍵・ID・表の値は出さない。
@@ -90,7 +95,8 @@ def main() -> int:
         # 比較ではマスター・出納帳を作らない（S1）。MASTER_SPREADSHEET_ID は不要。
         return run_compare(config)
 
-    if not config.master.spreadsheet_id:
+    # direct はマスターを読まない・書かない（C3）。マスター ID の確かめも飛ばす。
+    if not rt.is_direct and not config.master.spreadsheet_id:
         logger.error("MASTER_SPREADSHEET_ID 未設定", extra={"step": "validation"})
         return 1
     # 出納帳は手動作成運用に切り替えたため、
@@ -101,7 +107,11 @@ def main() -> int:
         cp = config.google_credentials_path
         # 作る順は今までどおり（Drive・マスター・OCR・主の読み手・もう 1 人）。
         drive = DriveClient(config.drive, cp)
-        master = MasterSheetClient(config.master, cp)
+        master = (
+            DirectMasterClient(rt, config.master.target_entry_type)
+            if rt.is_direct
+            else MasterSheetClient(config.master, cp)
+        )
         ocr = create_ocr_engine(config.ocr)
         ai = create_ai_extractor(config.ai, api_key=config.gemini_api_key)
         second_ai = None

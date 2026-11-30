@@ -29,6 +29,7 @@ from src.models import ProcessStatus
 from src.processing.duplicates import SAME_FILE_DUPLICATE_NOTE
 from src.processing.manager import ProcessingManager
 from src.sheets.client import AI_LOG_HEADERS, PROCESS_LOG_HEADERS, CashbookClient
+from src.sheets.run_lock import RUN_LOCK_HEADERS
 from tests.test_manager_parallel import (
     OCR_TEXT,
     FixedDatetime,
@@ -64,6 +65,10 @@ _CUSTOMER_TIMING_RE = re.compile(
 )
 
 WRITE_KINDS = {"append", "update", "values.batchUpdate", "copy", "addSheet"}
+
+# 実行状況（名乗り）タブ。このタブへの読み書きは lock_requests に分けて記録する
+# （既存のテストは出納帳への呼び出しの列だけを見るため）。
+LOCK_TITLE = "実行状況"
 
 
 def _col_index(letters: str) -> int:
@@ -112,7 +117,9 @@ def _log_row(file_id: str, receipt_index: int, status: str, row: int = 0) -> lis
 class FakeSheets:
     """CashbookClient が使う範囲を、マスの中身を持って真似る表。"""
 
-    def __init__(self, *, seeded_log: list[list] | None = None):
+    def __init__(
+        self, *, seeded_log: list[list] | None = None, seeded_lock: list[list] | None = None
+    ):
         tabs: dict[str, list[list]] = {
             "入力用": [_blank_row() for _ in range(5)],
             "処理管理": [list(PROCESS_LOG_HEADERS)],
@@ -120,6 +127,8 @@ class FakeSheets:
         }
         for row in seeded_log or []:
             tabs["処理管理"].append(list(row))
+        if seeded_lock is not None:
+            tabs[LOCK_TITLE] = [list(RUN_LOCK_HEADERS)] + [list(row) for row in seeded_lock]
         self.tabs = tabs
         # 勘定科目コードの参照表（Q1=コード, R1=名前）。
         self.tabs["入力用"][0][16] = "703"
@@ -129,6 +138,7 @@ class FakeSheets:
         self.tabs["入力用"][4][13] = "=SAMPLE_N(5)"
 
         self.requests: list[dict] = []
+        self.lock_requests: list[dict] = []
         self.append_requests: list[_Request] = []
         self.append_failures: dict[str, list] = {}
         self.update_failures: dict[str, list] = {}
@@ -148,7 +158,10 @@ class FakeSheets:
     def get(self, **kwargs):
         if "range" in kwargs:
             rng = kwargs["range"]
-            self.requests.append({"kind": "read", "range": rng})
+            if _split_range(rng)[0] == LOCK_TITLE:
+                self.lock_requests.append({"kind": "read", "range": rng})
+            else:
+                self.requests.append({"kind": "read", "range": rng})
             return _Request(lambda: {"values": self._read(rng)})
         self.requests.append({"kind": "meta"})
         return _Request(
@@ -174,9 +187,11 @@ class FakeSheets:
         title, _ = _split_range(kwargs["range"])
         values = [list(row) for row in kwargs["body"]["values"]]
         # 記録は写しにする（表の行は後から状態の書き換えで変わるため）。
-        self.requests.append(
-            {"kind": "append", "sheet": title, "values": [list(row) for row in values]}
-        )
+        entry = {"kind": "append", "sheet": title, "values": [list(row) for row in values]}
+        if title == LOCK_TITLE:
+            self.lock_requests.append(entry)
+        else:
+            self.requests.append(entry)
         failures = self.append_failures.get(title, [])
         request = _Request(lambda: self._apply_append(title, values), failures)
         self.append_requests.append(request)
@@ -185,9 +200,16 @@ class FakeSheets:
     def update(self, **kwargs):
         title, cells = _split_range(kwargs["range"])
         values = kwargs["body"]["values"]
-        self.requests.append(
-            {"kind": "update", "sheet": title, "range": kwargs["range"], "values": values}
-        )
+        entry = {
+            "kind": "update",
+            "sheet": title,
+            "range": kwargs["range"],
+            "values": values,
+        }
+        if title == LOCK_TITLE:
+            self.lock_requests.append(entry)
+        else:
+            self.requests.append(entry)
         failures = self.update_failures.get(title, [])
         return _Request(lambda: self._write(title, cells, values), failures)
 
@@ -195,8 +217,13 @@ class FakeSheets:
         body = kwargs["body"]
         if "data" in body:
             data = body["data"]
-            self.requests.append({"kind": "values.batchUpdate", "data": data})
             ranges = [item["range"] for item in data]
+            lock_only = all(_split_range(rng)[0] == LOCK_TITLE for rng in ranges)
+            entry = {"kind": "values.batchUpdate", "data": data}
+            if lock_only:
+                self.lock_requests.append(entry)
+            else:
+                self.requests.append(entry)
             if self.final_status_failures and all(_F_STATUS_RE.match(r) for r in ranges):
                 failures = self.final_status_failures
             else:
@@ -204,7 +231,15 @@ class FakeSheets:
             return _Request(lambda: self._apply_values_batch_update(data), failures)
         requests = body["requests"]
         kind = "copy" if any("copyPaste" in item for item in requests) else "addSheet"
-        self.requests.append({"kind": kind, "requests": requests})
+        entry = {"kind": kind, "requests": requests}
+        is_lock = any(
+            item.get("addSheet", {}).get("properties", {}).get("title") == LOCK_TITLE
+            for item in requests
+        )
+        if is_lock:
+            self.lock_requests.append(entry)
+        else:
+            self.requests.append(entry)
         failures = self.copy_failures if kind == "copy" else []
         return _Request(lambda: self._apply_batch_update(requests), failures)
 

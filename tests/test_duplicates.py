@@ -48,6 +48,7 @@ from src.sheets.client import (
     CashbookClient,
     ProcessLogHeaderError,
 )
+from src.sheets.run_lock import RUN_LOCK_HEADERS
 
 OCR_TEXT = "合計 ¥1,200"
 
@@ -825,13 +826,27 @@ class TestProcessLogColumns:
         cb._spreadsheet_id = "dummy"
         cb._sheet_id_cache = {}
         cb._account_code_cache = {}
+        lock_name = cb._config.run_lock_sheet_name
         sheets = MagicMock()
         sheets.get.return_value.execute.return_value = {
-            "sheets": [{"properties": {"title": "処理管理"}}]
+            "sheets": [
+                {"properties": {"title": "処理管理"}},
+                {"properties": {"title": "AI詳細ログ"}},
+                {"properties": {"title": lock_name}},
+            ]
         }
-        sheets.values.return_value.get.return_value.execute.return_value = (
-            {"values": [header]} if header else {}
-        )
+
+        def values_get(**kwargs):
+            request = MagicMock()
+            if str(kwargs.get("range", "")).startswith(f"'{lock_name}'!"):
+                request.execute.return_value = {"values": [list(RUN_LOCK_HEADERS)]}
+            elif header:
+                request.execute.return_value = {"values": [header]}
+            else:
+                request.execute.return_value = {}
+            return request
+
+        sheets.values.return_value.get.side_effect = values_get
         cb._sheets = sheets
         return cb, sheets
 
@@ -1515,6 +1530,47 @@ class TestDualReread:
 
 
 # ── 顧客単位・通しの動き（§11.4・§11.5・§11.11） ───────────
+def _lock_cashbook() -> MagicMock:
+    """MagicMock の出納帳に、実行状況（名乗り）タブの読み書きだけを持たせる。
+
+    名乗りは本物の CashbookClient が受け持つ。ここでは `_process_customer` が
+    名乗りを立てて終われるように、メモリ上の 1 枚の表を返す。
+    """
+    cb = MagicMock()
+    rows = [list(RUN_LOCK_HEADERS)]
+
+    def read_rows() -> list[list]:
+        return [list(row) for row in rows]
+
+    def append_row(values) -> int:
+        rows.append(list(values))
+        return len(rows)
+
+    def update_row(
+        row_number,
+        *,
+        heartbeat_at,
+        state=None,
+        summary=None,
+        finished_at=None,
+    ) -> None:
+        row = rows[row_number - 1]
+        while len(row) < 8:
+            row.append("")
+        row[4] = heartbeat_at
+        if state is not None:
+            row[5] = state
+        if summary is not None:
+            row[6] = summary
+        if finished_at is not None:
+            row[7] = finished_at
+
+    cb.read_lock_rows.side_effect = read_rows
+    cb.append_lock_row.side_effect = append_row
+    cb.update_lock_row.side_effect = update_row
+    return cb
+
+
 def _customer() -> CustomerRow:
     return CustomerRow(
         row_number=2,
@@ -1529,7 +1585,7 @@ class TestCustomerLevel:
     def test_later_file_in_the_same_run_is_duplicate(self, monkeypatch):
         """同じ実行で先に記帳した明細も照らす相手にする（§6.1）。"""
         manager, mocks = _make_manager(flow="text_first")
-        fake_cb = MagicMock()
+        fake_cb = _lock_cashbook()
         fake_cb.get_processed_keys.return_value = set()
         fake_cb.get_duplicate_candidates.return_value = []
         fake_cb.reserve_rows.side_effect = lambda **kwargs: [
@@ -1554,7 +1610,7 @@ class TestCustomerLevel:
     def test_process_log_history_is_used_at_customer_start(self, monkeypatch):
         """前の回の処理管理（照らす相手）を、顧客の始めに読む（§6.1）。"""
         manager, mocks = _make_manager(flow="text_first")
-        fake_cb = MagicMock()
+        fake_cb = _lock_cashbook()
         fake_cb.get_processed_keys.return_value = set()
         fake_cb.get_duplicate_candidates.return_value = [
             ProcessRecord(
@@ -1581,7 +1637,7 @@ class TestCustomerLevel:
     def test_429_on_processed_keys_stops_the_customer(self, monkeypatch):
         """§11.5: 処理管理が読めないときは顧客を止め、何も記帳しない。"""
         manager, mocks = _make_manager(flow="text_first")
-        fake_cb = MagicMock()
+        fake_cb = _lock_cashbook()
         fake_cb.get_processed_keys.side_effect = _http_error(429)
         monkeypatch.setattr("src.processing.manager.CashbookClient", lambda **kwargs: fake_cb)
         mocks["drive"].list_files.return_value = [_file()]

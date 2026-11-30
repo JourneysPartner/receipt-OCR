@@ -32,6 +32,34 @@
 - 該当行が見つからない場合 / 顧客名が空欄の場合はエラー終了
 - ヘッダー行（既定では行 1）は処理対象に含まれない
 
+### `TARGET_SCOPE=direct`（画面からの現金レシート記帳）
+
+マスターを読まず、渡された 1 つのフォルダと 1 つの出納帳だけを記帳します（仕様 [docs/spec_cash_integration.md](docs/spec_cash_integration.md) 4.1・4.2）。
+
+| 変数 | 必須 | 説明 |
+|------|------|------|
+| `TARGET_SCOPE=direct` | Yes | `direct` を指定 |
+| `TARGET_FOLDER_ID` | Yes | 現金レシートのフォルダ ID（`^[A-Za-z0-9_-]{10,100}$`） |
+| `TARGET_CASHBOOK_ID` | Yes | 現金出納帳のスプレッドシート ID（同じ形） |
+| `RUN_REQUEST_ID` | Yes | 画面が作る UUID（`^[0-9a-f-]{36}$`） |
+| `TARGET_LABEL` | | ログ用の顧客 ID（`^[A-Za-z0-9_-]{0,40}$`。名前は入れない） |
+
+- `MASTER_SPREADSHEET_ID` は不要。マスターの読み書きはしません。
+- `TARGET_ROW` とは同時に指定できません。`direct` でないときに `TARGET_FOLDER_ID` / `TARGET_CASHBOOK_ID` を渡すと起動時に終了コード 1 になります（渡し間違いで全顧客が動くのを防ぐため）。
+- フォルダ ID・出納帳 ID・要求 ID の形が違うときも、何も読まず・書かずに終了コード 1 になります。例外の文に値は出しません。
+- 実行の名前は Cloud Run の `CLOUD_RUN_EXECUTION`、無ければ `local-<uuid4>` です（`RuntimeConfig.execution_name`）。
+- `RUN_MODE=compare` はこれらの変数を見ません。
+
+### 同時の記帳の止め（「実行状況」タブ）
+
+同じ出納帳を 2 つの実行（画面とメニュー、画面と画面、メニューとメニュー）が同時に記帳しないよう、出納帳の「実行状況」タブに 1 実行 = 1 行の名乗りを書きます（仕様 4.3・4.5）。
+
+- あとから来た実行は、自分より上に生きている名乗りがあれば 1 マスも書かず、自分の行を `yielded` にして譲ります（`CashbookBusyError`）。
+- 最後の合図から 20 分を過ぎた名乗りは無効です。
+- 書き込みの直前に合図を書きます（60 秒に 1 回まで）。最後に書けた合図から 10 分を過ぎていたら、次の書き込みをせずに止まります（`RunLockLostError`）。
+- `validate`（dry_run）は名乗りません。
+- タブ名は `RUN_LOCK_SHEET_NAME`（既定 `実行状況`）。見出しが違えば何も書かずに止まります。
+
 ### Apps Script からの呼び出し例
 
 | メニュー | env override |
@@ -528,8 +556,14 @@ gcloud run jobs execute receipt-ocr-job --region=asia-northeast1
 |------|------|------|------|
 | `MASTER_SPREADSHEET_ID` | Yes | | マスターシートID |
 | `RUN_MODE` | | prod | `prod` / `validate`（Apps Script から override） |
-| `TARGET_SCOPE` | | all | `all` / `selected`（Apps Script から override） |
+| `TARGET_SCOPE` | | all | `all` / `selected` / `direct`（Apps Script・画面から override） |
 | `TARGET_ROW` | selected時 | | マスター行番号（1-indexed） |
+| `TARGET_FOLDER_ID` | direct時 | | 現金レシートのフォルダ ID |
+| `TARGET_CASHBOOK_ID` | direct時 | | 現金出納帳のスプレッドシート ID |
+| `TARGET_LABEL` | | | direct のログ用の顧客 ID（名前は入れない） |
+| `RUN_REQUEST_ID` | direct時 | | 画面が作る UUID |
+| `CLOUD_RUN_EXECUTION` | | | Cloud Run が入れる実行の名前（無ければ `local-<uuid4>`） |
+| `RUN_LOCK_SHEET_NAME` | | 実行状況 | 同時の記帳の止めに使うタブ名 |
 | `GEMINI_API_KEY` | Yes | | Gemini API キー |
 | `INDIVIDUAL_TEMPLATE_SPREADSHEET_ID` | — | | （将来用、現在は未使用） |
 | `CORPORATE_TEMPLATE_SPREADSHEET_ID` | — | | （将来用、現在は未使用） |

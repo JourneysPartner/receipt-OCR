@@ -5,6 +5,7 @@
 
 import os
 import re
+import uuid
 from dataclasses import dataclass, field
 
 
@@ -63,6 +64,8 @@ class SheetsConfig:
     cashbook_sheet_name: str = "入力用"
     process_log_sheet_name: str = "処理管理"
     ai_log_sheet_name: str = "AI詳細ログ"
+    # 同じ出納帳を 2 つの実行が同時に記帳しないための名乗りタブ（仕様 4.3）
+    run_lock_sheet_name: str = "実行状況"
 
     # 実シートの列構成に合わせたマッピング (0-indexed)
     #   A(0) = ファイルリンク
@@ -189,13 +192,24 @@ class RuntimeConfig:
     target_scope:
       - "all": 全顧客（マスター全行）
       - "selected": マスター指定行の1顧客のみ
+      - "direct": マスターを読まず、渡された 1 フォルダと 1 出納帳だけを記帳する
     target_row:
       - target_scope = "selected" のとき必須。マスターシート上の行番号 (1-indexed)
+    target_folder_id / target_cashbook_id / run_request_id:
+      - target_scope = "direct" のとき必須
+    target_label:
+      - direct のとき任意。ログ用（顧客 ID。名前は入れない）
     """
 
     run_mode: str = "prod"  # "prod" | "validate" | "compare"
-    target_scope: str = "all"  # "all" | "selected"
+    target_scope: str = "all"  # "all" | "selected" | "direct"
     target_row: int | None = None
+    target_folder_id: str = ""
+    target_cashbook_id: str = ""
+    target_label: str = ""
+    run_request_id: str = ""
+    # Cloud Run が入れる実行の名前。無ければ起動時に作った `local-<uuid4>`。
+    execution_name: str = ""
 
     @property
     def is_validate(self) -> bool:
@@ -208,6 +222,10 @@ class RuntimeConfig:
     @property
     def is_selected(self) -> bool:
         return self.target_scope == "selected"
+
+    @property
+    def is_direct(self) -> bool:
+        return self.target_scope == "direct"
 
 
 @dataclass(frozen=True)
@@ -243,21 +261,85 @@ def _parse_str_tuple(env_value: str | None, default: tuple[str, ...]) -> tuple[s
     return tuple(s.strip() for s in env_value.split(",") if s.strip())
 
 
+def _execution_name() -> str:
+    """実行の名前。Cloud Run の `CLOUD_RUN_EXECUTION`、無ければ `local-<uuid4>`。"""
+    raw = os.environ.get("CLOUD_RUN_EXECUTION", "").strip()
+    if raw:
+        return raw
+    return f"local-{uuid.uuid4()}"
+
+
+# direct の ID・要求 ID・ラベルの形（仕様 4.1 の 2）
+_DIRECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{10,100}$")
+_DIRECT_REQUEST_ID_PATTERN = re.compile(r"^[0-9a-f-]{36}$")
+_DIRECT_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9_-]{0,40}$")
+
+
 def _build_runtime_config() -> RuntimeConfig:
-    """Apps Script から override される実行モード env を読み込む。
-    値の妥当性は load_config 末尾でバリデーションする。
+    """Apps Script / Cloud Run から override される実行モード env を読み込む。
+    値の妥当性はここで確かめる。誤った値は ValueError（main が終了コード 1 にする）。
+    新しい変数の値そのものは例外の文に入れない（名前だけ）。
     """
     raw_mode = os.environ.get("RUN_MODE", "prod").strip().lower() or "prod"
     raw_scope = os.environ.get("TARGET_SCOPE", "all").strip().lower() or "all"
     raw_row = os.environ.get("TARGET_ROW", "").strip()
+    execution_name = _execution_name()
 
     if raw_mode not in ("prod", "validate", "compare"):
         raise ValueError("RUN_MODE は 'prod' / 'validate' / 'compare' のいずれか")
     if raw_mode == "compare":
-        # TARGET_SCOPE / TARGET_ROW は比較では使わない（値があっても無視する）
-        return RuntimeConfig(run_mode="compare", target_scope="all", target_row=None)
-    if raw_scope not in ("all", "selected"):
-        raise ValueError(f"TARGET_SCOPE は 'all' か 'selected' のいずれか (received={raw_scope!r})")
+        # TARGET_SCOPE / TARGET_ROW / direct の変数は比較では見ない（値があっても無視する）
+        return RuntimeConfig(
+            run_mode="compare",
+            target_scope="all",
+            target_row=None,
+            execution_name=execution_name,
+        )
+    if raw_scope not in ("all", "selected", "direct"):
+        raise ValueError("TARGET_SCOPE は 'all' / 'selected' / 'direct' のいずれか")
+
+    raw_folder = os.environ.get("TARGET_FOLDER_ID", "").strip()
+    raw_cashbook = os.environ.get("TARGET_CASHBOOK_ID", "").strip()
+    raw_label = os.environ.get("TARGET_LABEL", "").strip()
+    raw_request = os.environ.get("RUN_REQUEST_ID", "").strip()
+
+    if raw_scope == "direct":
+        # ルール 2: 必須 3 つと形
+        if not raw_folder:
+            raise ValueError("TARGET_SCOPE=direct のとき TARGET_FOLDER_ID は必須です")
+        if not raw_cashbook:
+            raise ValueError("TARGET_SCOPE=direct のとき TARGET_CASHBOOK_ID は必須です")
+        if not raw_request:
+            raise ValueError("TARGET_SCOPE=direct のとき RUN_REQUEST_ID は必須です")
+        if not _DIRECT_ID_PATTERN.fullmatch(raw_folder):
+            raise ValueError("TARGET_FOLDER_ID の形が正しくありません")
+        if not _DIRECT_ID_PATTERN.fullmatch(raw_cashbook):
+            raise ValueError("TARGET_CASHBOOK_ID の形が正しくありません")
+        if not _DIRECT_REQUEST_ID_PATTERN.fullmatch(raw_request):
+            raise ValueError("RUN_REQUEST_ID の形が正しくありません")
+        if not _DIRECT_LABEL_PATTERN.fullmatch(raw_label):
+            raise ValueError("TARGET_LABEL の形が正しくありません")
+        # ルール 3: 行番号と混ぜない
+        if raw_row:
+            raise ValueError("TARGET_SCOPE=direct のとき TARGET_ROW は指定できません")
+
+        return RuntimeConfig(
+            run_mode=raw_mode,
+            target_scope=raw_scope,
+            target_row=None,
+            target_folder_id=raw_folder,
+            target_cashbook_id=raw_cashbook,
+            target_label=raw_label,
+            run_request_id=raw_request,
+            execution_name=execution_name,
+        )
+
+    # ルール 4: direct でないのに ID があると、渡し間違いで全顧客が動く
+    if raw_folder or raw_cashbook:
+        raise ValueError(
+            "TARGET_SCOPE が direct でないとき "
+            "TARGET_FOLDER_ID / TARGET_CASHBOOK_ID は指定できません"
+        )
 
     target_row: int | None = None
     if raw_row:
@@ -278,6 +360,7 @@ def _build_runtime_config() -> RuntimeConfig:
         run_mode=raw_mode,
         target_scope=raw_scope,
         target_row=target_row,
+        execution_name=execution_name,
     )
 
 
@@ -482,6 +565,7 @@ def load_config() -> AppConfig:
             cashbook_sheet_name=os.environ.get("CASHBOOK_SHEET_NAME", "入力用"),
             process_log_sheet_name=os.environ.get("PROCESS_LOG_SHEET_NAME", "処理管理"),
             ai_log_sheet_name=os.environ.get("AI_LOG_SHEET_NAME", "AI詳細ログ"),
+            run_lock_sheet_name=os.environ.get("RUN_LOCK_SHEET_NAME", "実行状況"),
             cashbook_column_map=column_map_default,
             account_code_column=int(
                 os.environ.get(
