@@ -1,0 +1,366 @@
+# 現金レシートの記帳をクレカの画面に統合する 第 1 段 仕様・設計
+
+版 1.1（2026-11-30。**利用者が了解した**＝11-30。1.0 の問い 5 つの答えを §12 に入れ、§5.4・§6.1 を直した。§6.1 の「まだ確かめていないもの」は第 3 歩の前に確かめて書き足す）。
+
+対象は 2 つ: 直下 `src/`（Python の Cloud Run Job＝レシート OCR）と `クレカ明細自動仕訳/src/`（GAS の Web アプリ）。
+
+リスク: **高**（二重記帳の防止・ジョブの起動＝外への実行・顧客の Drive にファイルを作る・GAS の権限を足す・画面の入口）。監査は Opus 5.5 xhigh。
+
+行番号でなく関数名で指す。実物の ID・顧客名・サービスアカウントの名前はこの文書にもテストにも書かない。
+
+---
+
+## 1. 目的と、変えないもの
+
+### 1.1 利用者の依頼と決定（2026-11-30）
+
+- 現金レシートの記帳（レシート OCR）を、クレカ明細の画面（Web アプリ）に統合する。**クレカ明細を記帳している間にも、現金レシートを同時に記帳できる**ようにする。
+- レシートのフォルダは、クレカ明細と同じ仕組みでシステムが見つける。場所は「経費」→「現金(ポイント等)支払分」または「現金使用分レシート」→ 月ごとのフォルダ。
+- 現金出納帳は、**登録のときに雛形から自動で作る**。現金用の雛形は、クレカ用の雛形と「取込用」タブの形が違う（同じ雛形を使い回さない）。
+- 顧客の一覧は 1 つ（クレカと現金で同じ一覧）。
+- 今の「現金自動記帳マスター」のメニューからの実行は**残す**。
+- 画面は「先に顧客を選び、次にクレカ明細か現金レシートかを選ぶ」（Claude の案。利用者は 2 案を挙げて「ベストを考えて」）。
+
+### 1.2 第 1 段がすること
+
+1. ジョブに「マスターを読まず、渡されたフォルダと出納帳だけを記帳する」入口を足す（`TARGET_SCOPE=direct`）。
+2. ジョブに「同じ出納帳を 2 つの実行が同時に記帳しない」止めを足す（出納帳の「実行状況」タブ）。メニューからの実行にも効く。
+3. GAS のマスターに「現金レシート」タブを足し、顧客ごとのレシートのフォルダと出納帳を持つ。
+4. 画面の「設定」から、登録済みの顧客に現金レシートを足す（フォルダを探す・出納帳を雛形から作る）。
+5. 画面からジョブを起動し、進み具合と結果を見る。起動したら画面はすぐ返り、クレカの作業を続けられる。
+6. 画面の上のメニューを「取込・記帳」に変え、顧客を選んだ後に［クレカ明細｜現金レシート］を切り替える。
+
+### 1.3 変えないもの・しないこと
+
+- 読み・判定・補正・書くマスと値・`【済】`／`【重複】`（レシート OCR の中身）。
+- メニューからの実行の動き（`TARGET_SCOPE=all`／`selected`）。足すのは §4.3 の止めだけ。
+- クレカの顧客マスターの 45 列・`validateCustomerValues_`・`registerCustomer_`・取込・要確認。**1 文字も変えない。**
+- 第 1 段でしないこと（後の段）: 現金の要確認を画面で直す／画面からの検証（`validate`）／画面から全顧客をまとめて流す／現金だけの顧客（クレカの明細フォルダが無い顧客。利用者の決定で、後に別の仕様）／法人／年度の付け替え／freee への取込。今ある出納帳を引き継ぐ入口は作らない（利用者の決定）。
+
+## 2. 全体の形
+
+```
+画面（GAS・開いている本人）                 Cloud Run Job（サービスアカウント）
+  顧客を選ぶ → ［現金レシート］
+  ［記帳を実行］ ──(Cloud Run Admin API: jobs.run＋環境変数)──▶ TARGET_SCOPE=direct
+     すぐ返る                                                     出納帳の「実行状況」に名乗りを足す
+  （この間クレカ明細の記帳を続けられる）                            読む → 書く →【済】
+  15 秒ごとに状態を聞く ──(executions.get)──▶                      「実行状況」に結果を書く
+  終わったら「実行状況」を 1 回読む
+```
+
+同時にできる理由: 動く場所（GAS／Cloud Run）・実行する者（本人／サービスアカウント）・書き込み先（転記シート／現金出納帳）・読むフォルダが別で、Sheets の回数の上限（利用者ごと）も別。
+
+## 3. 安全の条件（すべてテストで確かめる）
+
+| 番号 | 条件 |
+|---|---|
+| C1 | 同じ出納帳を、2 つの実行（画面とメニュー、画面と画面、メニューとメニュー）が同時に記帳しない。後から来た実行は、その顧客に 1 マスも書かず・1 本も rename せずに譲る |
+| C2 | 止まったままの名乗り（落ちた実行）は、最後の合図から 20 分で無効になり、次の実行が記帳できる |
+| C3 | `TARGET_SCOPE=direct` は `MASTER_SPREADSHEET_ID` を読まない・マスターに書かない。渡された 1 つのフォルダと 1 つの出納帳以外に触れない |
+| C4 | `direct` の ID（フォルダ・出納帳）は形を確かめ、欠け・形の違いは起動時に終了コード 1（何も読まない・書かない） |
+| C5 | `TARGET_SCOPE=all`／`selected` と `validate`／`compare` の外への呼び出しは、§4.3 の名乗りを除いて今と同じ |
+| C6 | 画面の起動は、同じ顧客の現金が「起動中・記帳中」の間は拒む。状態が確かめられないときも拒む（fail-closed） |
+| C7 | 起動・登録・出納帳の作成はオーナーだけ（`authorizeOwner`）。要求の中身（顧客 ID・フォルダ ID）はサーバーで全部確かめ直す。画面から来たフォルダ ID・出納帳 ID・ジョブ名をそのまま使わない |
+| C8 | 監査を先に書く。書けなければ、起動もファイルの作成もマスターの書き込みもしない |
+| C9 | 現金出納帳は現金用の雛形からだけ作る。現金用の雛形の ID が、クレカのプロファイルの雛形・顧客マスター F 列のどれかと同じなら止める。出納帳の置き場は、クレカの転記シートの置き場（クレカの雛形の親）と別のフォルダでなければ止める |
+| C15 | 雛形の `処理管理`・`AI詳細ログ` にデータ行がある、または `入力用` のデータ行に記帳済みの行があるときは、出納帳を作らない（前の記録を新しい顧客の出納帳へ持ち込まない） |
+| C10 | 1 人の顧客に出納帳は 1 冊。登録の押し直し・通信の切れた再送で 2 冊目を作らない |
+| C11 | 状態を聞く処理（15 秒ごと）は Sheets API を呼ばない（クレカの取込の読取の上限 60 回/分を食わない） |
+| C12 | クレカの取込・要確認・登録の関数の外への呼び出しは今と同じ（既存テストの期待値を変えない） |
+| C13 | ログ・監査・例外の文に、鍵・トークン・レシートの中身を出さない。API の返事の本文は画面へ返さない（コードだけ） |
+| C14 | 現金レシートのフォルダは「顧客の明細フォルダ（D 列）の親＝経費の段」の直下の子だけから選ぶ。それ以外の ID は拒む |
+
+## 4. 第 1 歩: ジョブ（Python）
+
+### 4.1 設定（`src/config.py`）
+
+`RuntimeConfig` に足す:
+
+```python
+target_scope: str = "all"          # "all" | "selected" | "direct"
+target_folder_id: str = ""         # direct のとき必須
+target_cashbook_id: str = ""       # direct のとき必須
+target_label: str = ""             # direct のとき任意。ログ用（顧客 ID。名前は入れない）
+run_request_id: str = ""           # direct のとき必須。画面が作る UUID
+
+@property
+def is_direct(self) -> bool
+```
+
+`_load_runtime_config()`（今 `TARGET_SCOPE` を読んでいる関数）:
+
+1. `TARGET_SCOPE` は `all`／`selected`／`direct`。ほかは今までどおり `ValueError`。
+2. `direct` のとき `TARGET_FOLDER_ID`・`TARGET_CASHBOOK_ID`・`RUN_REQUEST_ID` は必須。ID は `^[A-Za-z0-9_-]{10,100}$`、`RUN_REQUEST_ID` は `^[0-9a-f-]{36}$`、`TARGET_LABEL` は `^[A-Za-z0-9_-]{0,40}$`。外れは `ValueError`（値そのものは文に入れない。名前だけ）。
+3. `direct` のとき `TARGET_ROW` に値があれば `ValueError`（行番号と混ぜない）。
+4. `direct` でないとき `TARGET_FOLDER_ID`／`TARGET_CASHBOOK_ID` に値があれば `ValueError`（渡し間違いで全顧客が動くのを防ぐ）。
+5. `RUN_MODE=compare` は今までどおりこれらを見ない。
+
+実行の名前: `CLOUD_RUN_EXECUTION`（Cloud Run が入れる）を `Config.execution_name` に。無ければ（手元の実行）起動時に作った UUID。
+
+### 4.2 `direct` の入口（`src/sheets/direct.py`・新しいファイル、`src/main.py`）
+
+```python
+class DirectMasterClient:
+    """マスターの代わり。direct のとき MasterSheetClient の場所に入る。API を呼ばない。"""
+    def __init__(self, runtime: RuntimeConfig, target_entry_type: str): ...
+    def read_customer_rows(self) -> list[CustomerRow]:
+        # 1 行だけ返す: row_number=0, customer_name=target_label or "direct",
+        # entry_type=target_entry_type,
+        # folder_url="https://drive.google.com/drive/folders/<id>",
+        # sheet_url="https://docs.google.com/spreadsheets/d/<id>"
+    def update_customer_status(self, row_number: int, status: str, last_processed: str) -> None:
+        # 何もしない（ログ 1 行: step="direct_status"、status の文だけ）
+```
+
+`main()`: `rt.is_direct` のとき `MASTER_SPREADSHEET_ID` の確かめを飛ばし、`MasterSheetClient` を作らず `DirectMasterClient` を渡す。`ProcessingManager.run()` は `is_selected` の絞り込みを通らない（1 行だけなのでそのまま回る）。開始のログに `target_scope=direct`・`target_label`・`run_request_id` を出す（フォルダと出納帳の ID は出さない）。
+
+### 4.3 同時の記帳の止め（`src/sheets/run_lock.py`・新しいファイル）
+
+出納帳に「実行状況」タブを持つ（無ければ作る。見出しが違えば何も書かずに止める＝処理管理と同じ考え方）。
+
+| 列 | 中身 |
+|---|---|
+| A | `claimId`（UUID） |
+| B | `execution`（`Config.execution_name`） |
+| C | `requestId`（`run_request_id`。メニューからは空） |
+| D | `startedAt`（ISO 8601・JST） |
+| E | `heartbeatAt` |
+| F | `state`（`running`／`done`／`error`／`yielded`） |
+| G | `summary`（`CustomerResult.to_status_string()` か、エラーの型の名前） |
+| H | `finishedAt` |
+
+```python
+RUN_LOCK_TTL_MINUTES = 20
+RUN_LOCK_HEARTBEAT_SECONDS = 60
+
+class CashbookBusyError(RuntimeError): ...
+
+class RunLock:
+    def __init__(self, cashbook: CashbookClient, execution: str, request_id: str, now=...): ...
+    def acquire(self) -> None
+    def heartbeat(self) -> None          # 前の合図から 60 秒たっていなければ何もしない
+    def finish(self, state: str, summary: str) -> None
+```
+
+`acquire()` の順:
+
+1. タブを読む（1 回）。`state=running` かつ `heartbeatAt` が 20 分以内の行を「生きている名乗り」とする。
+2. 生きている名乗りに `execution` が自分と同じ行があれば（Cloud Run の再試行）、その行を自分の行として使い、合図を書いて終わり。
+3. 自分の行を**追記**する（`values.append`。5xx・通信の例外で送り直さない。あいまいな失敗は読み直して `claimId` を探し、あればそれを使う・無ければ例外）。
+4. 読み直す（1 回）。自分より**上**に、ほかの実行の生きている名乗りがあれば負け: 自分の行を `yielded` にして `CashbookBusyError`。無ければ勝ち。
+5. 自分の行の行番号を覚える。以後の書き換えは `A 列が自分の claimId` と確かめた行だけ（ずれていたら読み直して探す）。
+
+`finish()` は例外を外へ出さない（ログに型の名前だけ）。
+
+`ProcessingManager._process_customer()` への組み込み（`dry_run` のときは全部しない＝`validate` は名乗らない）:
+
+1. `cb.ensure_log_sheets_exist(...)` の直後、マスターの「処理中」・`cleanup_stale_reservations` より**前**に `acquire()`。
+2. `CashbookBusyError` はそのまま上げる（`run()` の「顧客処理失敗」に入り、マスターの F 列は「エラー: 他の実行が記帳中」。`direct` は何も書かない）。
+3. 合図: 並行の道は `_commit_group` の終わりごと、直列の道は 1 ファイルごとに `heartbeat()`。
+4. `try/finally` で `finish("done", status_str)`、例外のときは `finish("error", type(e).__name__)`。
+
+タブの追加で `ensure_log_sheets_exist` の読みを増やさない（今のタブ一覧の 1 回に「実行状況」を足す）。増える Sheets の呼び出しは、1 顧客につき 読み 2・追記 1・書き換え 2＋合図（1 分に 1 回まで）。
+
+### 4.4 第 1 歩のテスト（pytest。ネットワークなし・API は偽物・実際の値を使わない）
+
+- `di 1〜8`（設定）: `direct` の必須 3 つ・形の外れ・`TARGET_ROW` との混ぜ・`direct` でないのに ID がある・`compare` は見ない・文に値が出ない。
+- `di 9〜13`（入口）: `direct` で `MasterSheetClient` を作らない／`MASTER_SPREADSHEET_ID` が空でも動く／渡した 2 つの ID 以外の Drive・Sheets の呼び出しが 0／`all`・`selected` の呼び出しの列は、名乗りを除いて今と同じ（C5）。
+- `rl 1〜14`（止め）: 先の実行が生きていれば後は `yielded` で 0 書き込み・0 rename（C1）／20 分を過ぎた名乗りは無効（C2）／同じ `execution` は引き継ぐ／追記のあいまいな失敗は読み直しで拾う・二重に追記しない／同時に追記した 2 つは上の行が勝つ／`finish` は例外を出さない／見出しが違えば止まる／`validate` は名乗らない／合図は 60 秒に 1 回まで／顧客の処理が例外でも `error` が書かれる。
+- 変異（入れて回し、赤になるテストを記録して戻す）: TTL の比較を逆に／「上の行」を「下の行」に／`yielded` の後も処理を続ける／`direct` で `MasterSheetClient` を作る／`dry_run` でも名乗る／追記を送り直す。
+
+## 5. 第 2 歩: GAS のマスターと登録（`クレカ明細自動仕訳/src/65_CashReceipts.gs`・新しいファイル）
+
+### 5.1 マスターの「現金レシート」タブ（顧客マスターの列は足さない）
+
+| 列 | 中身 |
+|---|---|
+| A | 顧客 ID（顧客マスター A 列と同じ） |
+| B | 有効（true／false） |
+| C | 現金レシートのフォルダ ID |
+| D | 現金出納帳の ID |
+| E | 年度（顧客マスター AK と同じ） |
+| F | 登録者 |
+| G | 登録日時 |
+| H | 最後の起動の `requestId` |
+| I | 最後の実行の名前（Cloud Run の execution） |
+| J | 最後の起動の日時 |
+| K | 状態（空／`STARTING`／`RUNNING`／`DONE`／`FAILED`／`START_FAILED`） |
+| L | 結果の文（「要確認 / 成功54 / 手入力11」など） |
+| M | 終わった日時 |
+
+タブは準備の関数（§5.5）が作る。見出しが違えば、登録も起動も `CASH_TAB_INVALID` で止める。
+
+### 5.2 スクリプトプロパティ（値はリポジトリに書かない）
+
+| 名前 | 中身 |
+|---|---|
+| `CASH_TEMPLATE_INDIVIDUAL_ID` | 現金出納帳の雛形（個人） |
+| `CASH_CASHBOOK_FOLDER_ID` | 作った出納帳の置き場 |
+| `CASH_JOB_RESOURCE` | `projects/<P>/locations/<R>/jobs/<名前>` |
+| `CASH_SERVICE_ACCOUNT_EMAIL` | ジョブを動かすサービスアカウント（準備の確かめ用） |
+| `CASH_INPUT_SHEET_NAME` | 記帳するタブの名前（既定 `入力用`） |
+
+### 5.3 関数
+
+```
+cashReadiness_()                      -> {ready, missing[]}
+cashRows_()                           -> [{rowNumber, values}]（SpreadsheetApp で読む）
+cashRowFor_(customerId)               -> 行 or null（2 行以上は CASH_TAB_INVALID）
+cashAccountingFolder_(customer)       -> 顧客マスター D の親（親がちょうど 1 つでなければ FOLDER_STRUCTURE）
+cashResolveFolder_(customer, pick)    -> READY {cashFolderId, name, monthFolders[]} / NEED_CHOICE / STOPPED
+cashVerifyRequest_(request)           -> {ok, ...} 画面の要求を確かめ直す
+registerCashReceipts_(request)        -> 登録（§5.4）
+```
+
+`cashResolveFolder_`: 経費の段の直下の子のうち、NFKC の名前が `/現金/` に当たるもの。1 つならそれ、0 なら `STOPPED CASH_FOLDER_NOT_FOUND`（子の名前の一覧を返す）、2 つ以上なら `NEED_CHOICE`。`pick` があるときは、直下の子に限り、型に当たらない名前でも受ける（利用者が選んだ）。顧客の D と同じフォルダ・ほかの顧客の C 列にあるフォルダは `CASH_FOLDER_IN_USE`。
+
+### 5.4 登録の順 `registerCashReceipts_({customerId, cashFolderId})`
+
+1. `authorizeOwner('WEBAPP:現金レシートの登録')`・`loadSettingsFromProperties()`・`cashReadiness_()`。
+2. `getCustomerById`（有効な顧客だけ。個人だけ）→ `cashVerifyRequest_`（C14）。
+3. 雛形の確かめ（C9）: 現金の雛形 ≠ クレカのプロファイルの雛形・顧客マスター F 列のどれとも違う／置き場 ≠ クレカの雛形の親／雛形に `CASH_INPUT_SHEET_NAME` のタブがある。
+4. `withScriptLock_` の中で:
+   1. タブを読み直す。その顧客の行があり、C が同じ・D が入っていて・B が true なら `{ok:true, alreadyRegistered:true}`。C が違えば `CASH_ALREADY_REGISTERED`。
+   2. **監査を先に**（`CASH_REGISTER`。書けなければ何もしない＝C8）。
+   3. 行が無ければ、B=false・D 空で 1 行書いて読み返す（RAW）。
+   4. 出納帳の名前は `<顧客名>_現金出納帳_<年度>`。置き場に同じ名前のファイルが 0 なら雛形を写す（`Drive.Files.copy`、親＝置き場）、1 つならそれを使う（押し直し・再送）、2 つ以上は `CASHBOOK_AMBIGUOUS` で止める（C10）。
+   5. 写しを開き、記帳するタブがあることを確かめる。
+   6. D を書いて読み返し、最後に B だけ true にして読み返す。
+5. 失敗は `{ok:false, code}`（例外にしない）。失敗の監査を 1 行足す。
+
+**出納帳の共有**: 置き場（利用者が 11-30 に指定）の今ある出納帳は 1 冊ずつ共有されている（フォルダの共有を受け継いでいるとは限らない）。そこで手順 5 の後に、作った出納帳の編集者にサービスアカウント（`CASH_SERVICE_ACCOUNT_EMAIL`）が居るかを見て、居なければ足す（`file.addEditor`）。足したことは監査に残す。足せなければ `CASHBOOK_SHARE_FAILED` で止め、B は false のまま（押し直しで続きから）。**共有を足すのはこの 1 冊だけ**で、置き場のフォルダ・レシートのフォルダ・ほかのファイルの共有には触らない。
+
+レシートのフォルダの共有は変えない。サービスアカウントが編集できるかは下調べが見て知らせるだけ（§12 の問い 2）。
+
+### 5.5 準備の関数 `opsPrepareCashReceipts(options, apply)`
+
+既定は見るだけ。`apply === true` で書く。引数で ID を受け、プロパティへ入れる（`opsPrepareCustomerRegistration` と同じ流儀）。報告するもの: タブの有無／雛形の名前・タブの一覧・「取込用」の見出しの列数（中身は読まない）／置き場の中の本数／置き場と雛形にサービスアカウントの共有があるか／クレカの雛形・置き場とぶつからないか（C9）／`CASH_JOB_RESOURCE` の形。
+
+### 5.6 第 2 歩のテスト（`test/cash-receipts.test.js`、`cash N`）
+
+`cash 1〜24`: 準備の不足／オーナー以外は拒む／経費の段の外の ID を拒む（C14）／型に当たる子が 0・1・2／ほかの顧客が使うフォルダ／雛形がクレカと同じなら止める・置き場が同じなら止める（C9）／監査が書けなければ写さない・書かない（C8）／押し直しで 2 冊目を作らない・同じ名前が 2 つなら止める（C10）／B は読み返しの後にだけ true／RAW／顧客マスターの行に 1 マスも書かない（C12）／見出しの違うタブで止まる。変異 `K1〜K10`（確かめの条件を 1 つずつ外す）。
+
+## 6. 第 3 歩: 起動と状態（GAS、`65_CashReceipts.gs`・`80_WebApp.gs`・`appsscript.json`）
+
+### 6.1 権限
+
+`appsscript.json` の `oauthScopes` に 2 つ足す: `https://www.googleapis.com/auth/script.external_request`・`https://www.googleapis.com/auth/cloud-platform`。
+
+- 反映の後、オーナーは Web アプリを開いたときに**もう一度許可**が要る。`clasp run-function` の runner も**ログインし直し**。
+- オーナーのアカウントに、ジョブを環境変数つきで実行する権限（`run.jobs.runWithOverrides`）が要る。GAS に結び付いた GCP プロジェクトで Cloud Run Admin API が有効であること。
+- **起動の形は、今のメニューの Apps Script（リポジトリの外。11-30 に Claude が読んだ）と同じにする**: `POST https://run.googleapis.com/v2/projects/<P>/locations/<R>/jobs/<名前>:run`、本文 `{overrides: {containerOverrides: [{env: [{name, value}, …]}]}}`、`Authorization: Bearer` に `ScriptApp.getOAuthToken()`、`UrlFetchApp.fetch`（`muteHttpExceptions: true`）。今のメニューはこの形で本番の起動ができている（渡しているのは `RUN_MODE`・`TARGET_SCOPE`・`TARGET_ROW`）。
+- **まだ確かめていないもの（実装の前に公式の文書で確かめて書き足す）**: 返事のどこに execution の名前があるか・`executions.get` の終わりの見分け方（`completionTime`・`succeededCount`・`failedCount`・`cancelledCount`）・今のメニューのプロジェクトが持つ権限の一覧（マニフェストは読めなかった）。
+
+### 6.2 関数
+
+```
+cashRunApi_(method, path, body)       -> {status, json}（UrlFetchApp・muteHttpExceptions。本文はログにも画面にも出さない）
+cashExecutionState_(executionName)    -> 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN'
+cashOverview_(customer, row)          -> {未記帳の本数, 対象外の本数, 月フォルダごとの本数, 出納帳の URL, 最後の結果}
+startCashRun_(customerId)             -> 起動（§6.3）
+cashStatus_(customerId)               -> 状態（§6.4）
+```
+
+`cashOverview_`: 現金レシートのフォルダを下へたどる（フォルダ 100・ファイル 3000 まで。超えたら「多すぎて数えられません」）。数えるのは画像（JPG・PNG）と PDF で、名前の頭が `[済]`・`【済】`・`【重複】` でないもの。ショートカットはたどらない（ジョブと同じ）。HEIC などは「対象外」に数える。ファイルは開かない・書かない。
+
+### 6.3 起動の順 `startCashRun_(customerId)`
+
+1. `authorizeOwner('WEBAPP:現金レシートの記帳')`・設定の読み込み・`cashReadiness_()`。
+2. `withScriptLock_` の中で:
+   1. 行を読み直す（B が true・C・D あり）。
+   2. K が `RUNNING`: I の実行を `cashExecutionState_` で聞く。`RUNNING`・`UNKNOWN` なら `CASH_ALREADY_RUNNING` で拒む（C6）。終わっていれば §6.4 の締めをしてから進む。
+   3. K が `STARTING`: J から 10 分以内なら拒む。過ぎていれば `START_FAILED` 扱いで進む（ジョブの側の止め C1 が最後の守り）。
+   4. `requestId`＝`Utilities.getUuid()`。**監査を先に**（`CASH_RUN_START`。顧客 ID・`requestId` だけ）。
+   5. H・J・K=`STARTING` を書いて読み返す。
+   6. `jobs.run` を呼ぶ。環境変数は `RUN_MODE=prod`・`TARGET_SCOPE=direct`・`TARGET_FOLDER_ID`（C 列）・`TARGET_CASHBOOK_ID`（D 列）・`TARGET_LABEL`（顧客 ID）・`RUN_REQUEST_ID`。ジョブ名はプロパティから（C7）。
+   7. 200 番台で execution の名前が取れたら I・K=`RUNNING`。そうでなければ K=`START_FAILED`・L にコード（HTTP の番号だけ）。
+3. `CacheService` に `{customerId → execution, requestId}` を 1 時間（状態を聞くとき Sheets を読まないため）。
+
+### 6.4 状態 `cashStatus_(customerId)`
+
+1. `authorize`（今の一覧と同じ権限）。`CacheService` から execution を引く。無ければ行を 1 回読む（SpreadsheetApp）。
+2. `cashExecutionState_`。`RUNNING` なら `{state:'RUNNING', startedAt}` を返すだけ（**Sheets API を呼ばない**＝C11）。
+3. 終わっていたら締め（`withScriptLock_`）: 出納帳の「実行状況」タブを 1 回読み、C 列が自分の `requestId` の行を探す。
+   - `done` → K=`DONE`・L=`summary`
+   - `yielded` → K=`FAILED`・L=「他の実行が記帳中でした」
+   - `error`・行が無い・実行が `FAILED` → K=`FAILED`・L=「記帳できませんでした」
+4. 締めは 1 回だけ（K が `RUNNING` の行にだけ書く）。キャッシュを消す。
+
+### 6.5 Web アプリの入口（`80_WebApp.gs`）
+
+`webAppCashRegistrationInspect(customerId, pick)`・`webAppRegisterCashReceipts(request)`・`webAppCashOverview(customerId)`・`webAppStartCashRun(customerId)`・`webAppCashStatus(customerId)`。どれも `webAppInvoke_` の中。`webAppBootstrap` の顧客に `cash: {registered, state}` を足す（「現金レシート」タブを 1 回読む。タブが無ければ全員 `registered:false`＝今の画面のまま動く）。
+
+### 6.6 第 3 歩のテスト（`cashrun N`）
+
+`cashrun 1〜22`: 記帳中は拒む・状態が聞けないときも拒む（C6）／`STARTING` の 10 分／監査が書けなければ `jobs.run` を呼ばない（C8）／送る環境変数は 6 つちょうどで、値は行から（画面の値を使わない＝C7）／200 以外は `START_FAILED`・本文を返さない（C13）／`RUNNING` の間 Sheets API の呼び出し 0（C11）／締めは 1 回・`requestId` の違う行を拾わない／`yielded`・行なし・`FAILED` の文／オーナー以外は起動できない／タブが無いときの bootstrap は今と同じ形に `cash` が足されるだけ（C12）／数え方（頭の印・型・上限・ショートカット）。変異 `S1〜S10`。
+
+## 7. 第 4 歩: 画面（`81_WebAppUi.html`）
+
+1. 上のメニューの「クレカ取込・記帳」を「取込・記帳」に。
+2. 左の「顧客一覧」はそのまま。現金を登録した顧客に小さな印「現金」、記帳中は「現金 記帳中」。
+3. 顧客を選ぶと、真ん中の欄の上に切り替え **［クレカ明細｜現金レシート］**（既定はクレカ明細＝今の動き）。現金を登録していない顧客では「現金レシート」は押せず、「設定で登録できます」と出す。
+4. 「現金レシート」を選ぶと、進み具合の帯（1〜5）と「ファイル一覧」「要確認」の欄を隠し、真ん中に: フォルダの名前・未記帳の本数（月ごと）・対象外の本数・出納帳へのリンク・最後の結果・**［記帳を実行］**。押すと確認の窓（本数と「途中で止められません」）→ 起動。
+5. 起動の後は画面を塞がない。画面の上に帯「現金レシート：<顧客名> 記帳中（開始 hh:mm）」を出し、15 秒ごとに `webAppCashStatus`。クレカ明細に切り替えても、ほかの顧客を選んでも帯は残る。終わったら帯が結果の文と出納帳へのリンクに変わる（× で消す）。
+6. 「設定」に「現金レシートの登録」の欄: 登録済みの顧客を選ぶ → 下調べ（見つかったフォルダ・月フォルダの数・作る出納帳の名前）→ ［登録する］。「調べています…」の表示・古い返事を捨てる世代・全部 `textContent` は顧客登録の欄と同じ。
+7. F5 で開き直しても、bootstrap の `cash.state` が `RUNNING`／`STARTING` の顧客は帯と問い合わせを再開する。
+
+テスト（`cashui N`、1 件ずつ子プロセス）: 切り替えの既定／未登録は押せない／現金の間は帯と 2 欄が隠れる（`hidden` の値でなく表示で見る）／起動の後に画面が塞がらない・クレカの操作ができる／帯が顧客の切り替えで消えない／問い合わせの間隔と停止／古い返事を捨てる／F5 の再開／文言は全部 `textContent`。既存の画面テストの期待値は「取込・記帳」の 1 語だけ変わる。変異 `U1〜U8`。
+
+## 8. 変えてよいファイル
+
+- 第 1 歩: `src/config.py`・`src/main.py`・`src/processing/manager.py`・`src/sheets/client.py`（タブの確かめだけ）・新しい `src/sheets/direct.py`・`src/sheets/run_lock.py`・`tests/`・`README.md`・`.env.example`
+- 第 2〜4 歩: 新しい `65_CashReceipts.gs`・`80_WebApp.gs`（入口と bootstrap）・`81_WebAppUi.html`・`appsscript.json`・`06_ErrorCatalog.gs`（コード）・`test/`
+- 触らない: `02_CustomerMaster.gs`・`59_CustomerRegistration.gs`・`70`・`71`・`10`〜`58`
+
+## 9. 実装の順と、入れるまでの手順
+
+1. 利用者の了解 → この仕様をコミット。§6.1 の公式文書の確かめ（Web 版 ChatGPT の調べ＋Claude が一次の文書で確かめる）→ 仕様 1.1。
+2. 第 1 歩（worktree・go-job）→ Claude が差分を全部読む・pytest・ruff → Opus xhigh 監査 → 了解で main へ ff・push（＝本番ジョブ。メニューの実行に名乗りが足される）→ テスト顧客で試し: メニューから 1 回（今までどおり・「実行状況」に 1 行）／Cloud Console から `direct` で 1 回／2 つを続けて起動して後が `yielded`。
+3. 第 2 歩（go-job）→ 監査 → 了解で `clasp push` → `opsPrepareCashReceipts()` 見るだけ → 了解 → `true` → テスト顧客で登録。
+4. 第 3 歩 → 監査 → 了解で `clasp push`（**権限の許可し直し**）→ `clasp run-function` から起動して確かめ。
+5. 第 4 歩 → 監査 → 了解で `clasp push` → 受入。
+
+## 10. 受入（利用者）
+
+1. 上のメニューが「取込・記帳」。顧客を選ぶと［クレカ明細｜現金レシート］。
+2. 「設定」でテスト顧客に現金レシートを登録 → 置き場に出納帳ができる・「取込用」タブが現金の形。
+3. ［記帳を実行］→ すぐ画面が返る → そのままクレカ明細を 1 本記帳できる → 帯が結果に変わる → 出納帳に行・レシートに【済】。
+4. 記帳中にもう一度押せない。記帳中にメニューから同じ顧客を流すと、後のほうは何も書かない。
+5. メニューからの実行は今までどおり。
+
+## 11. Claude の判断（利用者の決定ではないもの）
+
+1. 読み取りは Cloud Run に残す（GAS に作り直さない）。
+2. 現金の情報は顧客マスターの列でなく別のタブ（クレカの核に触らないため）。
+3. ジョブには「何行目」でなく ID を渡す。サービスアカウントにクレカのマスターを読ませない。
+4. 同時の止めは出納帳の中に置く（画面とメニューの両方に効く）。メニューの実行にも足す。
+5. 進み具合は「記帳中・開始時刻」だけで、何枚目かは出さない（C11。出すなら後で）。
+6. 登録は「顧客登録」と別の操作（`registerCustomer_` を変えない）。新しい顧客は、顧客登録の後に続けて現金を登録する。
+7. 画面からは本番の記帳だけ（検証はメニューに残る）。
+8. 出納帳の名前は `<顧客名>_現金出納帳_<年度>`。
+
+## 12. 利用者に確かめること
+
+### 12.1 答えをもらったもの（2026-11-30）
+
+- 現金だけの顧客: これから出てくるかもしれない。**第 1 段の後に別の仕様で足す。**
+- 今メニューで記帳している顧客の出納帳: 記帳しているものは無いと考えてよい。**新しい出納帳ができてよい**（今ある出納帳を引き継ぐ入口は作らない）。
+- 作った出納帳の置き場: 利用者がフォルダを指定した（ID はリポジトリに書かない。プロパティ `CASH_CASHBOOK_FOLDER_ID`）。クレカの転記シートの置き場とは別のフォルダ＝C9 を満たす。中には今ある出納帳と「現金自動記帳マスター」がある。
+- 今のメニューの Apps Script: Claude が読んだ（§6.1）。
+- 年度の付け替え: 第 1 段に入れない。**よい。**
+
+### 12.2 まだ確かめること
+
+（残りなし。雛形は下のとおり決まった）
+
+答えをもらったもの（11-30 続き）:
+
+- **現金出納帳の雛形（個人）**: 利用者がスプレッドシートを指定した（ID はリポジトリに書かない。プロパティ `CASH_TEMPLATE_INDIVIDUAL_ID`）。Claude が開いて確かめた: 名前は「【原本】…」で始まり、タブは `入力用`・`取込用`・`処理管理`・`AI詳細ログ` の 4 つ。今のメニューの Apps Script にもジョブにも雛形の ID は無かった（手で写す運用だった）。
+- **雛形に `処理管理`・`AI詳細ログ` のタブがある** → 写しに前の記録が付いてくると、処理済みの印や重複の元として効いてしまう。準備の関数（§5.5）は、雛形のこの 2 つのタブのデータ行の数と、`入力用` のデータ行（`CASHBOOK_DATA_START_ROW` から下）の A〜C 列に値のある行の数を報告し、**どれかが 0 でなければ登録を `CASH_TEMPLATE_NOT_CLEAN` で止める**（登録のたびにも同じ確かめをする。雛形は直さない＝利用者が空にする）。
+- レシートのフォルダをサービスアカウントが編集できない顧客: **共有は利用者が手で足す**（システムは下調べで知らせるだけ）。
+- 作った出納帳にサービスアカウントを編集者として足す（§5.4）: **よい。**
+
+## 13. 記録
+
+（実装・監査・反映の記録をここに足す）
