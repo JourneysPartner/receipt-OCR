@@ -10,6 +10,7 @@ import random
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -363,6 +364,18 @@ class CashbookClient:
         self._reservation_rows: dict[str, int] = {}
         # 勘定科目名 → コード の参照表（シート Q:R から構築）。None 未取得、{} 取得済み空
         self._account_code_cache: dict[str, str] | None = None
+        # 書き込みの直前に呼ぶ確かめ（仕様 4.6 の 1）。既定は何もしない。
+        self._write_guard: Callable[[], None] = lambda: None
+
+    def set_write_guard(self, fn: Callable[[], None] | None = None) -> None:
+        """書き込みの入口で最初に呼ぶ関数を決める（None なら何もしない）。"""
+        self._write_guard = fn if fn is not None else (lambda: None)
+
+    def _guard_write(self) -> None:
+        """書き込みの入口の最初の確かめ。名乗りが失われていれば例外を上げる。"""
+        guard = getattr(self, "_write_guard", None)
+        if guard is not None:
+            guard()
 
     @property
     def cashbook_sheet_name(self) -> str:
@@ -625,6 +638,7 @@ class CashbookClient:
         `details` は明細の番号（`receipt_indices` の値）→ 処理管理に書く値。
         渡さなければ L〜P は空（今までの呼び方）。
         """
+        self._guard_write()
         now = datetime.now(JST).isoformat()
         details = details or {}
         for attempt in range(3):
@@ -694,6 +708,7 @@ class CashbookClient:
         戻り値は `RowRequest` の順の (出納帳の行, 予約 ID)。
         重複の記録は最初の追記にだけ入れる（W4）。
         """
+        self._guard_write()
         requests = [e for e in entries if isinstance(e, RowRequest)]
         if not requests:
             self.append_process_records([e for e in entries if isinstance(e, ProcessRecord)])
@@ -828,6 +843,7 @@ class CashbookClient:
                 remembered[rid] = rows[0]
 
     def update_reservation_status(self, reservation_id: str, new_status: str) -> bool:
+        self._guard_write()
         sheet = self._config.process_log_sheet_name
         remembered = getattr(self, "_reservation_rows", {})
         row_number = remembered.get(reservation_id)
@@ -865,6 +881,7 @@ class CashbookClient:
 
         覚えの無い予約 ID は、今の「読み直して探す」へ 1 件ずつ回す（W9）。
         """
+        self._guard_write()
         if not updates:
             return
         sheet = self._config.process_log_sheet_name
@@ -891,6 +908,7 @@ class CashbookClient:
 
     # ── stale reserved 回収 ────────────────────────────
     def cleanup_stale_reservations(self, ttl_minutes: int = 30) -> int:
+        self._guard_write()
         values = self._read_process_log_all()
         sheet = self._config.process_log_sheet_name
         cutoff = datetime.now(JST) - timedelta(minutes=ttl_minutes)
@@ -923,6 +941,7 @@ class CashbookClient:
 
     # ── stale written 復旧 ─────────────────────────────
     def recover_stale_written(self, ttl_minutes: int = 30) -> int:
+        self._guard_write()
         values = self._read_process_log_all()
         sheet = self._config.process_log_sheet_name
         cutoff = datetime.now(JST) - timedelta(minutes=ttl_minutes)
@@ -962,6 +981,7 @@ class CashbookClient:
 
     # ── 数式コピー ─────────────────────────────────
     def copy_formulas_to_row(self, target_row: int) -> None:
+        self._guard_write()
         cols = self._config.formula_copy_columns
         if not cols:
             return
@@ -1008,6 +1028,7 @@ class CashbookClient:
         行番号の小さい順に並べ、各行の要求は `copy_formulas_to_row` と同じ
         （開始行そのものは飛ばす。W10）。
         """
+        self._guard_write()
         cols = self._config.formula_copy_columns
         if not cols or not rows:
             return
@@ -1069,6 +1090,7 @@ class CashbookClient:
         vals に含まれないフィールドは一切書き込まない（既存値/数式を保護する）。
         `error_detail` は O 列（同じファイルの中の重複の注記。仕様 §5・§11.4）。
         """
+        self._guard_write()
         data = self._cashbook_row_data(row, item, file_link, error_detail=error_detail)
         if data:
             _execute(
@@ -1166,6 +1188,7 @@ class CashbookClient:
         ときだけ M列にも書く。`amount` が None・1 未満・bool・整数でない・
         `支出金額` の列が無い・守る列のときは M列を触らない（仕様 §5）。
         """
+        self._guard_write()
         data = self._manual_entry_row_data(
             row,
             file_link,
@@ -1258,6 +1281,7 @@ class CashbookClient:
         覚えの無い予約 ID は、行の値より前に `update_reservation_status` で
         1 件ずつ（W9）。そこでの例外はそのまま上げ、行の値は書かない。
         """
+        self._guard_write()
         if not writes:
             return
         # 知らない kind は、どの要求（読みも）より先に落とす。
@@ -1410,6 +1434,7 @@ class CashbookClient:
         return row + new_cells, any(new_cells)
 
     def append_process_record(self, record: ProcessRecord) -> None:
+        self._guard_write()
         sheet = self._config.process_log_sheet_name
         row, has_details = self._process_record_row(record)
         if has_details:
@@ -1443,6 +1468,7 @@ class CashbookClient:
 
         空なら何も送らない。L..Q が空の record は `""` を 6 個にして 17 個で送る。
         """
+        self._guard_write()
         if not records:
             return
         sheet = self._config.process_log_sheet_name
@@ -1483,6 +1509,7 @@ class CashbookClient:
         ]
 
     def append_ai_log(self, record: AiLogRecord) -> None:
+        self._guard_write()
         sheet = self._config.ai_log_sheet_name
         _execute(
             self._sheets.values().append(
@@ -1498,6 +1525,7 @@ class CashbookClient:
 
     def append_ai_logs(self, records: list[AiLogRecord]) -> None:
         """AI 詳細ログの行を 1 回の追記にまとめる（仕様 §5.7）。空なら送らない。"""
+        self._guard_write()
         if not records:
             return
         sheet = self._config.ai_log_sheet_name

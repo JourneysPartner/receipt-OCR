@@ -20,6 +20,7 @@ from src.config import (
     SheetsConfig,
     TemplateConfig,
     _build_runtime_config,
+    load_config,
 )
 from src.models import CustomerRow
 from src.processing.manager import ProcessingManager
@@ -50,6 +51,7 @@ _NEW_ENV = (
     "TARGET_LABEL",
     "RUN_REQUEST_ID",
     "CLOUD_RUN_EXECUTION",
+    "CLOUD_RUN_TASK_INDEX",
 )
 
 
@@ -234,7 +236,7 @@ def test_di10_direct_runs_without_master_spreadsheet_id(monkeypatch):
 
 
 def test_di11_direct_touches_exactly_one_folder_and_one_cashbook(monkeypatch):
-    """C3: 渡された 1 フォルダ・1 出納帳以外に触れない。"""
+    """C3: 渡された 1 フォルダ・1 出納帳以外に触れない（prod で実際に書く道）。"""
     runtime = RuntimeConfig(
         target_scope="direct",
         target_folder_id=FOLDER,
@@ -252,35 +254,63 @@ def test_di11_direct_touches_exactly_one_folder_and_one_cashbook(monkeypatch):
     assert rows[0].folder_id == FOLDER
     assert rows[0].spreadsheet_id == CASHBOOK
 
+    files = [_file("f1", "r1.jpg")]
+    item = _item("2031-01-02", 1200)
+    scenario = Scenario(files, {"f1": Script(image_items=[item], text_items=[item])})
+    fake = FakeSheets(seeded_lock=[])
     config = AppConfig(
         master=MasterConfig(),
         template=TemplateConfig(),
         drive=DriveConfig(),
         sheets=SheetsConfig(),
         ocr=OcrConfig(),
-        ai=AiConfig(),
-        dry_run=True,
+        ai=AiConfig(flow="dual", second_reader_model="gemini-3.8-flash"),
+        dry_run=False,
         runtime=runtime,
     )
-    drive = MagicMock()
-    drive.list_files.return_value = []
-    cashbook_cls = MagicMock()
-    monkeypatch.setattr(manager_module, "CashbookClient", cashbook_cls)
+    drive = ScenarioDrive(scenario, main=True, files=files)
     manager = ProcessingManager(
         config=config,
         drive=drive,
         master=direct,
-        ocr=MagicMock(),
-        ai=MagicMock(),
-        corrector=MagicMock(),
+        ocr=ScenarioOcr(scenario, main=True),
+        ai=ScenarioAi(scenario, main=True),
+        corrector=_corrector(),
+        second_ai=ScenarioSecond(scenario, main=True),
+        read_resources_factory=_make_factory(scenario),
     )
+    cb = _client(fake)
+    made: list[dict] = []
+    listed: list[str] = []
+    list_files = drive.list_files
+
+    def record_list_files(folder_id):
+        listed.append(folder_id)
+        return list_files(folder_id)
+
+    drive.list_files = record_list_files
+
+    def make_cashbook(**kwargs):
+        made.append(kwargs)
+        return cb
+
+    monkeypatch.setattr(manager_module, "CashbookClient", make_cashbook)
 
     manager.run()
 
-    assert drive.list_files.call_count == 1
-    assert drive.list_files.call_args.args[0] == FOLDER
-    assert cashbook_cls.call_count == 1
-    assert cashbook_cls.call_args.kwargs["spreadsheet_id"] == CASHBOOK
+    # 渡した 2 つの ID 以外は使わない（フォルダ・出納帳のどちらも 1 つずつ）。
+    assert listed == [FOLDER]
+    assert [entry[0] for entry in scenario.downloads] == ["f1"]
+    assert [entry[0] for entry in drive.writes()] == ["rename_file_as_done"]
+    assert len(made) == 1
+    assert made[0]["spreadsheet_id"] == CASHBOOK
+    # prod なので実際に書けている（dry_run では通らない道）。
+    assert fake.data_rows()
+    # 「実行状況」のマスにフォルダ ID・出納帳 ID を入れない。
+    for row in fake.tabs["実行状況"]:
+        for cell in row:
+            assert FOLDER not in str(cell)
+            assert CASHBOOK not in str(cell)
 
 
 # ── C5: all / selected / validate の呼び出しの列 ─────────────
@@ -314,6 +344,9 @@ class _NoLock:
         pass
 
     def heartbeat(self) -> None:
+        pass
+
+    def ensure_valid(self) -> None:
         pass
 
     def finish(self, *_args) -> None:
@@ -375,19 +408,25 @@ def _run_scope(monkeypatch, scope: str, *, validate: bool, lock_class):
     monkeypatch.setattr(manager_module, "CashbookClient", lambda **kwargs: cb)
     monkeypatch.setattr(manager_module, "RunLock", lock_class)
     manager.run()
-    return fake, drive
+    return fake, drive, master
 
 
 @pytest.mark.parametrize(
     ("scope", "validate"), [("all", False), ("selected", False), ("all", True)]
 )
 def test_di12_calls_are_the_same_except_for_the_lock(monkeypatch, scope, validate):
-    """C5: 名乗り以外の Sheets・Drive の呼び出しの列が変わらない。"""
+    """C5: 名乗り以外の Sheets・Drive・マスターの呼び出しの列が変わらない。"""
     base = _run_scope(monkeypatch, scope, validate=validate, lock_class=_NoLock)
     real = _run_scope(monkeypatch, scope, validate=validate, lock_class=RunLock)
     assert _signature(real[0], real[1]) == _signature(base[0], base[1])
+    assert _master_calls(real[2]) == _master_calls(base[2])
     if validate:
         assert real[0].lock_requests == []
+
+
+def _master_calls(master: _Master) -> list[tuple]:
+    """マスターの呼び出しの列（時刻は実行ごとに違うので比べない）。"""
+    return [(call[0], call[1], call[2]) for call in master.calls]
 
 
 def test_di13_the_start_log_shows_the_label_and_request_id_but_not_the_ids(monkeypatch):
@@ -411,3 +450,39 @@ def test_di13_the_start_log_shows_the_label_and_request_id_but_not_the_ids(monke
     assert all(
         FOLDER not in str(call) and CASHBOOK not in str(call) for call in logger.info.call_args_list
     )
+
+
+# ── di14〜di16: 実行の名前と、固定したタブ名（仕様 4.6 の 5・6） ─────────
+def test_di14_the_task_index_is_appended_to_the_execution_name(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("CLOUD_RUN_EXECUTION", "job-exec-9")
+    monkeypatch.setenv("CLOUD_RUN_TASK_INDEX", "3")
+
+    assert _build_runtime_config().execution_name == "job-exec-9:3"
+
+    # 番号が無ければ今までどおり。空文字も「無い」と同じ。
+    monkeypatch.delenv("CLOUD_RUN_TASK_INDEX")
+    assert _build_runtime_config().execution_name == "job-exec-9"
+    monkeypatch.setenv("CLOUD_RUN_TASK_INDEX", "")
+    assert _build_runtime_config().execution_name == "job-exec-9"
+
+    # 手元の実行（local-<uuid4>）にも番号を付ける。0 も付ける。
+    monkeypatch.delenv("CLOUD_RUN_EXECUTION")
+    monkeypatch.setenv("CLOUD_RUN_TASK_INDEX", "0")
+    local = _build_runtime_config().execution_name
+    assert local.startswith("local-")
+    assert local.endswith(":0")
+
+
+def test_di15_the_run_lock_rejects_an_empty_execution():
+    with pytest.raises(ValueError):
+        RunLock(MagicMock(), "", REQUEST)
+    with pytest.raises(ValueError):
+        RunLock(MagicMock(), "   ", REQUEST)
+
+
+def test_di16_the_run_lock_sheet_name_is_fixed(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("RUN_LOCK_SHEET_NAME", "別の名前")
+
+    assert load_config().sheets.run_lock_sheet_name == "実行状況"

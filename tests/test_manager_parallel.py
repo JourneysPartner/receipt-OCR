@@ -383,6 +383,10 @@ class RecordingCashbook:
         self.fail_reserve_on: int | None = None
         self.fail_boom: Exception | None = None
         self.fail_event: threading.Event | None = None
+        self.write_guard = None
+
+    def set_write_guard(self, fn=None) -> None:
+        self.write_guard = fn
 
     def _record(self, name: str, *values) -> None:
         self.calls.append((name, *values))

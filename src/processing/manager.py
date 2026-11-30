@@ -136,6 +136,9 @@ class ProcessingManager:
         self._customer_file_timings: list[tuple[int, int]] = []
         # まとめの組の書きの合計 ms（§8）。`customer_timing` の書き合計に足す。
         self._customer_group_write_ms = 0
+        # いま処理している顧客の名乗り（Drive の書き換えの直前の確かめに使う。
+        # dry_run では None）。_process_customer の finally で戻す。
+        self._current_lock: RunLock | None = None
 
     # ── 全顧客処理 ─────────────────────────────────
     def run(self) -> dict:
@@ -422,6 +425,7 @@ class ProcessingManager:
         if not cross_file:
             return
         lines = [description_line(index, source) for index, source in sorted(cross_file.items())]
+        self._ensure_lock_valid()
         try:
             self._drive.append_description_lines(file, lines)
         except Exception as e:
@@ -471,6 +475,7 @@ class ProcessingManager:
 
         # 同じ出納帳を 2 つの実行が同時に記帳しないための名乗り（仕様 4.3）。
         # validate（dry_run）は名乗らない。マスターの「処理中」より前に立てる。
+        self._current_lock = None
         lock: RunLock | None = None
         if not self._config.dry_run:
             rt = self._config.runtime
@@ -480,6 +485,10 @@ class ProcessingManager:
                 request_id=rt.run_request_id,
             )
             lock.acquire()
+            # 以後の出納帳・処理管理・AI ログへの書き込みの入口で名乗りを確かめる
+            # （仕様 4.6 の 1）。
+            cb.set_write_guard(lock.ensure_valid)
+            self._current_lock = lock
 
         try:
             # validate モードではマスターのF/I列を実書き換えしない（運用混乱防止）
@@ -565,6 +574,17 @@ class ProcessingManager:
             if lock is not None:
                 lock.finish("error", type(e).__name__)
             raise
+        finally:
+            self._current_lock = None
+
+    def _ensure_lock_valid(self) -> None:
+        """Drive の書き換えの直前に、名乗りが生きているか確かめる（仕様 4.6 の 1）。
+
+        dry_run（lock が無い）では何もしない。
+        """
+        lock = self._current_lock
+        if lock is not None:
+            lock.ensure_valid()
 
     def _log_customer_timing(
         self,
@@ -1071,6 +1091,7 @@ class ProcessingManager:
         if len(cross_file) == len(items) and len(recorded) == len(cross_file) and items:
             self._rename_as_duplicate(file)
         elif fully_successful and not self._config.dry_run:
+            self._ensure_lock_valid()
             try:
                 self._drive.rename_file_as_done(file)
             except Exception as e:
@@ -1084,6 +1105,7 @@ class ProcessingManager:
     def _rename_as_duplicate(self, file: DriveFile) -> None:
         if self._config.dry_run:
             return
+        self._ensure_lock_valid()
         try:
             self._drive.rename_file_as_duplicate(file)
         except Exception as e:
@@ -1504,6 +1526,7 @@ class ProcessingManager:
         if len(cross_file) == len(items) and len(recorded) == len(cross_file) and items:
             self._rename_as_duplicate(file)
         elif fully_successful and not self._config.dry_run:
+            self._ensure_lock_valid()
             try:
                 self._drive.rename_file_as_done(file)
             except Exception as e:
@@ -1863,6 +1886,7 @@ class ProcessingManager:
             if plan.item_count > 0 and len(plan.cross_file) == plan.item_count:
                 self._rename_as_duplicate(plan.file)
             elif (success + low_confidence) > 0 and manual_entry == 0:
+                self._ensure_lock_valid()
                 try:
                     self._drive.rename_file_as_done(plan.file)
                 except Exception as e:

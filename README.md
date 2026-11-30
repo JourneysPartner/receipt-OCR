@@ -47,7 +47,7 @@
 - `MASTER_SPREADSHEET_ID` は不要。マスターの読み書きはしません。
 - `TARGET_ROW` とは同時に指定できません。`direct` でないときに `TARGET_FOLDER_ID` / `TARGET_CASHBOOK_ID` を渡すと起動時に終了コード 1 になります（渡し間違いで全顧客が動くのを防ぐため）。
 - フォルダ ID・出納帳 ID・要求 ID の形が違うときも、何も読まず・書かずに終了コード 1 になります。例外の文に値は出しません。
-- 実行の名前は Cloud Run の `CLOUD_RUN_EXECUTION`、無ければ `local-<uuid4>` です（`RuntimeConfig.execution_name`）。
+- 実行の名前は Cloud Run の `CLOUD_RUN_EXECUTION`、無ければ `local-<uuid4>` です（`RuntimeConfig.execution_name`）。`CLOUD_RUN_TASK_INDEX` があるときは `<実行>:<番号>` になります。
 - `RUN_MODE=compare` はこれらの変数を見ません。
 
 ### 同時の記帳の止め（「実行状況」タブ）
@@ -58,7 +58,7 @@
 - 最後の合図から 20 分を過ぎた名乗りは無効です。
 - 書き込みの直前に合図を書きます（60 秒に 1 回まで）。最後に書けた合図から 10 分を過ぎていたら、次の書き込みをせずに止まります（`RunLockLostError`）。
 - `validate`（dry_run）は名乗りません。
-- タブ名は `RUN_LOCK_SHEET_NAME`（既定 `実行状況`）。見出しが違えば何も書かずに止まります。
+- タブ名は固定で `実行状況`（`SheetsConfig.run_lock_sheet_name` の既定。環境変数では変えません）。見出しが違えば何も書かずに止まります。
 
 ### Apps Script からの呼び出し例
 
@@ -563,7 +563,7 @@ gcloud run jobs execute receipt-ocr-job --region=asia-northeast1
 | `TARGET_LABEL` | | | direct のログ用の顧客 ID（名前は入れない） |
 | `RUN_REQUEST_ID` | direct時 | | 画面が作る UUID |
 | `CLOUD_RUN_EXECUTION` | | | Cloud Run が入れる実行の名前（無ければ `local-<uuid4>`） |
-| `RUN_LOCK_SHEET_NAME` | | 実行状況 | 同時の記帳の止めに使うタブ名 |
+| `CLOUD_RUN_TASK_INDEX` | | | Cloud Run が入れる番号。あると実行の名前が `<実行>:<番号>` になる |
 | `GEMINI_API_KEY` | Yes | | Gemini API キー |
 | `INDIVIDUAL_TEMPLATE_SPREADSHEET_ID` | — | | （将来用、現在は未使用） |
 | `CORPORATE_TEMPLATE_SPREADSHEET_ID` | — | | （将来用、現在は未使用） |

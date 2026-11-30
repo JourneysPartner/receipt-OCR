@@ -112,6 +112,8 @@ class RunLock:
         now: Callable[[], datetime] = _now_jst,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not execution or not str(execution).strip():
+            raise ValueError("execution を空にはできません")
         self._cb = cashbook
         self._execution = execution
         self._request_id = request_id
@@ -126,12 +128,17 @@ class RunLock:
     def acquire(self) -> None:
         """名乗りを立てる。負けたら自分の行を `yielded` にして `CashbookBusyError`。"""
         self._claim_id = str(uuid.uuid4())
-        now = self._now()
         rows = self._read()
+        now = self._now()
 
-        # 2. Cloud Run の再試行: 同じ execution の生きている行は自分の行として使う
+        # 2. Cloud Run の再試行: 同じ execution の生きている行は自分の行として使う。
+        # 引き継ぐのは、最後の合図（無ければ開始）が 10 分以内のときだけ（仕様 4.6 の 3）。
         for index, row in enumerate(rows[1:], start=2):
             if _cell(row, _B_EXECUTION) == self._execution and self._is_live(row, now):
+                if not self._recent(row, now, RUN_LOCK_LOST_MINUTES):
+                    # 古い行は running のまま残さず、閉じてからふつうの追記の道へ。
+                    self._supersede(index, now)
+                    break
                 self._row = index
                 existing = _cell(row, _A_CLAIM)
                 if existing:
@@ -139,10 +146,12 @@ class RunLock:
                 # 前の試行が名乗りの確認より前に落ちていても、上に生きている
                 # ほかの実行があれば譲る（C1 を崩さない）。
                 self._check_above(rows, now)
-                self._write_initial_heartbeat(now)
+                self._write_initial_heartbeat()
                 return
 
-        # 3. 自分の行を追記する（送り直さない）
+        # 3. 自分の行を追記する（送り直さない）。`now` は追記の直前に取る（仕様 4.6 の 2）。
+        now = self._now()
+        signal = self._monotonic()
         values = [
             self._claim_id,
             self._execution,
@@ -163,7 +172,8 @@ class RunLock:
                 raise
             self._row = index
             self._check_above(rows, now)
-            self._mark_signal()
+            # 行は書けていた（claimId がある）。取った瞬間の合図をここで確定する。
+            self._last_signal = signal
             return
 
         if isinstance(appended_row, int) and not isinstance(appended_row, bool):
@@ -180,7 +190,7 @@ class RunLock:
         self._check_above(rows, now)
 
         # 5. 自分の行の行番号を覚えた（以後は A 列が自分の claimId の行だけ書く）。
-        self._mark_signal()
+        self._last_signal = signal
 
     def _check_above(self, rows: list[list], now: datetime) -> None:
         """自分より上に、ほかの実行の生きている名乗りがあれば負ける。"""
@@ -197,7 +207,32 @@ class RunLock:
                 self._mark_yielded(self._row)
                 raise CashbookBusyError()
 
+    def _check_above_live(self, rows: list[list], now: datetime) -> None:
+        """合図のたびに上を見る（仕様 4.6 の 4）。あれば書かずに `RunLockLostError`。"""
+        if self._row is None:
+            return
+        for row in rows[1 : self._row - 1]:
+            if _cell(row, _A_CLAIM) == self._claim_id:
+                continue
+            if _cell(row, _F_STATE) != RUNNING:
+                continue
+            if _cell(row, _B_EXECUTION) == self._execution:
+                continue
+            if self._is_live(row, now):
+                raise RunLockLostError()
+
     # ── 合図 ──────────────────────────────────────
+    def ensure_valid(self) -> None:
+        """書いてよい名乗りか確かめる（API は呼ばない。仕様 4.6 の 1）。
+
+        最後に書けた合図から 10 分を過ぎていたら `RunLockLostError`。名乗っていない
+        （`acquire()` が通っていない）・終わっているときも同じく止める（fail-closed）。
+        """
+        if self._finished or self._last_signal is None:
+            raise RunLockLostError()
+        if self._is_stale(self._monotonic()):
+            raise RunLockLostError()
+
     def heartbeat(self) -> None:
         """書き込みの直前に呼ぶ。(a) 60 秒たっていなければ何もしない。"""
         if self._finished:
@@ -208,33 +243,41 @@ class RunLock:
             and now_mono - self._last_signal < RUN_LOCK_HEARTBEAT_SECONDS
         ):
             return
-        # (d) 最後に書けた合図から 10 分を過ぎていたら、書かずに止まる
-        if (
-            self._last_signal is not None
-            and now_mono - self._last_signal > RUN_LOCK_LOST_MINUTES * 60
-        ):
-            raise RunLockLostError()
 
         # (b) 書く前に自分の行を読み、A が自分の claimId・F が running でなければ止まる
         rows = self._read()
+        now = self._now()
+        # 読みの後に、前の合図から 10 分を過ぎていたら書かずに止まる（仕様 4.6 の 2）。
+        if self._is_stale(self._monotonic()):
+            raise RunLockLostError()
         index = self._find_own(rows)
         if index is None:
             raise RunLockLostError()
         self._row = index
         if _cell(rows[index - 1], _F_STATE) != RUNNING:
             raise RunLockLostError()
+        # 読んだ行で、自分より上にほかの実行の生きている名乗りがあれば書かずに止まる
+        # （仕様 4.6 の 4）。
+        self._check_above_live(rows, now)
 
-        now = self._now()
+        signal = self._monotonic()
         try:
             self._cb.update_lock_row(index, heartbeat_at=now.isoformat())
         except Exception as e:
-            # (c) 合図の書き込みが失敗しても、型の名前だけ出して続ける
+            # (c) 合図の書き込みが失敗しても、型の名前だけ出して続ける。ただし
+            # それまでの間に 10 分を過ぎていたら止まる（仕様 4.6 の 2）。
             logger.error(
                 f"実行状況の合図を書けません: {type(e).__name__}",
                 extra={"step": "run_lock_heartbeat_error"},
             )
+            if self._is_stale(self._monotonic()):
+                raise RunLockLostError() from e
             return
-        self._last_signal = self._monotonic()
+        if self._is_stale(self._monotonic()):
+            # 遅れて届いた合図で、取られた名乗りを生き返らせない。書けた合図も
+            # ここでは確定しない（仕様 4.6 の 2）。
+            raise RunLockLostError()
+        self._last_signal = signal
 
     # ── 終わり ─────────────────────────────────────
     def finish(self, state: str, summary: str) -> None:
@@ -280,17 +323,39 @@ class RunLock:
         """
         if _cell(row, _F_STATE) != RUNNING:
             return False
-        last = _parse_time(_cell(row, _E_HEARTBEAT)) or _parse_time(_cell(row, _D_STARTED))
+        last = self._last_time(row)
         if last is None:
             return True
         return now - last <= timedelta(minutes=RUN_LOCK_TTL_MINUTES)
 
-    def _mark_signal(self) -> None:
-        self._last_signal = self._monotonic()
+    def _recent(self, row: list, now: datetime, minutes: int) -> bool:
+        """最後の合図（無ければ開始）が `minutes` 分以内か（仕様 4.6 の 3）。
 
-    def _write_initial_heartbeat(self, now: datetime) -> None:
+        時刻が読めない `running` は「古いとは言えない」ので引き継ぎを受ける
+        （4.5 の 4 の fail-closed と同じ扱い）。
+        """
+        last = self._last_time(row)
+        if last is None:
+            return True
+        return now - last <= timedelta(minutes=minutes)
+
+    @staticmethod
+    def _last_time(row: list) -> datetime | None:
+        return _parse_time(_cell(row, _E_HEARTBEAT)) or _parse_time(_cell(row, _D_STARTED))
+
+    def _is_stale(self, now_mono: float) -> bool:
+        """最後に確定した合図から 10 分を過ぎているか。"""
+        return (
+            self._last_signal is not None
+            and now_mono - self._last_signal > RUN_LOCK_LOST_MINUTES * 60
+        )
+
+    def _write_initial_heartbeat(self) -> None:
+        """引き継いだ行に最初の合図を書く。書けなければ続けない（仕様 4.6 の 3）。"""
         if self._row is None:
             return
+        now = self._now()
+        signal = self._monotonic()
         try:
             self._cb.update_lock_row(self._row, heartbeat_at=now.isoformat())
         except Exception as e:
@@ -298,8 +363,24 @@ class RunLock:
                 f"実行状況の合図を書けません: {type(e).__name__}",
                 extra={"step": "run_lock_heartbeat_error"},
             )
-            return
-        self._mark_signal()
+            raise RunLockLostError() from e
+        self._last_signal = signal
+
+    def _supersede(self, row: int, now: datetime) -> None:
+        """10 分を過ぎた同じ実行の行を、`error` / `superseded` にして閉じる。"""
+        try:
+            self._cb.update_lock_row(
+                row,
+                heartbeat_at=now.isoformat(),
+                state=ERROR,
+                summary="superseded",
+                finished_at=now.isoformat(),
+            )
+        except Exception as e:
+            logger.error(
+                f"実行状況の古い名乗りを閉じられません: {type(e).__name__}",
+                extra={"step": "run_lock_supersede_error"},
+            )
 
     def _mark_yielded(self, row: int) -> None:
         try:

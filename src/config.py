@@ -208,8 +208,9 @@ class RuntimeConfig:
     target_cashbook_id: str = ""
     target_label: str = ""
     run_request_id: str = ""
-    # Cloud Run が入れる実行の名前。無ければ起動時に作った `local-<uuid4>`。
-    execution_name: str = ""
+    # Cloud Run が入れる実行の名前。無ければ起動時に作った `local-<uuid4>`
+    # （名乗りは空の execution を受け付けない。仕様 4.6 の 5）。
+    execution_name: str = field(default_factory=lambda: f"local-{uuid.uuid4()}")
 
     @property
     def is_validate(self) -> bool:
@@ -262,11 +263,16 @@ def _parse_str_tuple(env_value: str | None, default: tuple[str, ...]) -> tuple[s
 
 
 def _execution_name() -> str:
-    """実行の名前。Cloud Run の `CLOUD_RUN_EXECUTION`、無ければ `local-<uuid4>`。"""
+    """実行の名前。Cloud Run の `CLOUD_RUN_EXECUTION`、無ければ `local-<uuid4>`。
+
+    `CLOUD_RUN_TASK_INDEX` があれば `<実行>:<番号>` にする（仕様 4.6 の 5）。
+    """
     raw = os.environ.get("CLOUD_RUN_EXECUTION", "").strip()
-    if raw:
-        return raw
-    return f"local-{uuid.uuid4()}"
+    name = raw if raw else f"local-{uuid.uuid4()}"
+    index = os.environ.get("CLOUD_RUN_TASK_INDEX", "").strip()
+    if index:
+        return f"{name}:{index}"
+    return name
 
 
 # direct の ID・要求 ID・ラベルの形（仕様 4.1 の 2）
@@ -565,7 +571,6 @@ def load_config() -> AppConfig:
             cashbook_sheet_name=os.environ.get("CASHBOOK_SHEET_NAME", "入力用"),
             process_log_sheet_name=os.environ.get("PROCESS_LOG_SHEET_NAME", "処理管理"),
             ai_log_sheet_name=os.environ.get("AI_LOG_SHEET_NAME", "AI詳細ログ"),
-            run_lock_sheet_name=os.environ.get("RUN_LOCK_SHEET_NAME", "実行状況"),
             cashbook_column_map=column_map_default,
             account_code_column=int(
                 os.environ.get(
