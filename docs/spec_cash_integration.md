@@ -481,7 +481,8 @@ cashStatus_(customerId)               -> 状態（§6.4）
 - 実装: go-job（OpenCode・`opencode-go/deepseek-v4.1-flash`）3 回（最初は 60 分の上限で止まり報告なし → 仕上げ 15 分 → 監査の直し）。worktree のブランチ `go/cash-gas`、最後は `cb39f83`。最初の回の後に落ちていた `cash 10` は、変異の消し忘れ（`if (false && …)`）が本体に残っていたため。
 - テスト（worktree。固定データが無いので 97 件は前から落ちる）: 始める前 2359/2456 → 2396/2493 → 最後 **2410/2507**（落ちる 97 件は 3 回とも同じ。Claude が sbx で流し直した）。足したのは `test/cash-receipts.test.js`（`cash 1〜51`）。変異 K1〜K16 は go-job の報告（Claude は流し直していない）。今あるテストで変えたのは `phase0.test.js` のコードの数（61 → 74）だけ。
 - 監査（Opus 5.5 xhigh）2 回: `b606668` C0・H1・M3・L7 → `cb39f83` C0・H0・M0・L4。High と Medium は全部直した（§5.8）。直さず記録したものは §5.8 の 7 と §5.9。
-- main への取り込み・全テスト（main で）・`clasp push`: （ここに足す）
+- 2026-11-30 夜 利用者の了解で main へ ff（`ff16f0e`）。main で全テスト **2507/2507**（固定データあり）。push の前の pull は gas-push-165 と一致（違いは `06_ErrorCatalog` だけ・`65_CashReceipts` は無し）。**23:02 `clasp push`（65 ファイル）＝gas-push-166**、push の後の pull は手元と 65/65 一致。入ったのは新しい `65_CashReceipts.gs` とエラーコード 13 個だけで、画面からはまだ呼べない。GitHub へは未 push。
+- §9 の 3 の残り（準備の関数を見るだけ → 了解 → `true` → テスト顧客で登録・押し直し 1 回）: （結果をここに足す）
 
 ### 13.2 本番への反映と試し
 
