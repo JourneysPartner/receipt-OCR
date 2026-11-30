@@ -430,4 +430,14 @@ cashStatus_(customerId)               -> 状態（§6.4）
 
 ## 13. 記録
 
-（実装・監査・反映の記録をここに足す）
+### 13.1 第 1 歩（ジョブ）の実装と監査（2026-11-30）
+
+- 実装: go-job（OpenCode・`opencode-go/deepseek-v4.1-flash`）4 回（最初の実装 28 分・直し 20 分・直し 2 回目・直し 3 回目）。worktree のブランチ `go/cash-direct`、最後は `dcdfd20`。
+- テスト: 始める前 1450 passed・1 xfailed → 最後 1516 passed・1 xfailed。`ruff check`・`ruff format --check` 通過（どれも Claude が sbx で流し直した）。足したのは `tests/test_run_lock.py`（rl01〜rl46）と `tests/test_direct_mode.py`（di01〜di16）。既存のテストは期待値を変えていない（偽物の出納帳に名乗りの読み書きを足しただけ＝監査が確かめた）。変異の確かめは go-job の報告（Claude は流し直していない）。
+- 監査（Opus 5.5 xhigh）3 回: `65c19a8` C0・H1・M4・L6 → `a56c544` C0・H0・M2・L3 → `8948d3e` C0・H0・M1・L4。High と Medium は全部直した（§4.6〜§4.8）。最後の Medium の直し（`dcdfd20`）は小さく、中身は監査が指定した形なので、Claude が差分とテストを読んで閉じた。
+- 直さず記録したもの: §4.6 の 8・§4.7 の 4・§4.8 の 5。
+- 2026-11-30 利用者の了解で main へ ff。`.env.example` は go-job の権限で触れなかったので Claude が足した。
+
+### 13.2 本番への反映と試し
+
+（push・CI・Deploy・§9 の 2 の試しの結果をここに足す）
