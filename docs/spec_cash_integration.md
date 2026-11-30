@@ -1,6 +1,6 @@
 # 現金レシートの記帳をクレカの画面に統合する 第 1 段 仕様・設計
 
-版 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
+版 1.7（1.4〜1.6 は第 1 歩の監査の直し＝§4.6〜§4.8。1.7 は第 2 歩の依頼の前に、今のコードと照らして §5 の細部を足しただけ＝§5.7）。もとは 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
 
 対象は 2 つ: 直下 `src/`（Python の Cloud Run Job＝レシート OCR）と `クレカ明細自動仕訳/src/`（GAS の Web アプリ）。
 
@@ -287,6 +287,22 @@ registerCashReceipts_(request)        -> 登録（§5.4）
 ### 5.6 第 2 歩のテスト（`test/cash-receipts.test.js`、`cash N`）
 
 `cash 1〜24`: 準備の不足／オーナー以外は拒む／経費の段の外の ID を拒む（C14）／型に当たる子が 0・1・2／ほかの顧客が使うフォルダ／雛形がクレカと同じなら止める・置き場が同じなら止める（C9）／監査が書けなければ写さない・書かない（C8）／押し直しで 2 冊目を作らない・同じ名前が 2 つなら止める（C10）／B は読み返しの後にだけ true／RAW／顧客マスターの行に 1 マスも書かない（C12）／見出しの違うタブで止まる。変異 `K1〜K10`（確かめの条件を 1 つずつ外す）。
+
+### 5.7 細部（1.7 で足した。今のコードに合わせた Claude の判断。決定は変えていない）
+
+1. **第 2 歩で変えるファイル**: 新しい `src/65_CashReceipts.gs`・`src/06_ErrorCatalog.gs`（コードを足すだけ）・新しい `test/cash-receipts.test.js`・`test/gas-stubs.js`（足すだけ。今ある偽物の動きを変えない）・テストの一覧に 1 行。`80_WebApp.gs`・`81_WebAppUi.html`・`appsscript.json`・`00_Config.gs` は第 2 歩では触らない。
+2. **定数**（`65_CashReceipts.gs` の中。`CONFIG` には足さない）: `CASH_SHEET_NAME_ = '現金レシート'`／`CASH_HEADERS_`＝§5.1 の 13 列の見出し（`顧客ID`・`有効`・`現金フォルダID`・`出納帳ID`・`年度`・`登録者`・`登録日時`・`requestId`・`execution`・`起動日時`・`状態`・`結果`・`終了日時`）／`CASH_PROPERTIES_`＝§5.2 の 5 つの名前／`CASH_DATA_START_ROW_ = 5`（ジョブの `cashbook_data_start_row` の既定と同じ）／`CASH_LOG_TABS_ = ['処理管理', 'AI詳細ログ']`／`CASH_ID_PATTERN_ = /^[A-Za-z0-9_-]{10,100}$/`。プロパティは `cashProperty_(name)`（前後の空白を落とした文字列。無ければ空）で読む。
+3. **`59_CustomerRegistration.gs` の関数は呼ぶだけ**（`registrationNfkc_`・`registrationTrim_`・`registrationChildren_`・`registrationFileParent_`・`registrationProfile_` など。中身は変えない）。クレカの雛形の ID は、プロファイル 2 つ（個人・法人。`REGISTRATION_KEY_PROPERTIES_` の `PROFILE`・`PROFILE_CORPORATE`）の `templateId` と、顧客マスター F 列の全部。プロファイルが読めないときは `CASH_TEMPLATE_CONFLICT`（fail-closed）。
+4. **読みと書き**: タブの読み（`cashRows_`）は `SpreadsheetApp`（`getDataRange().getValues()` 1 回。C11）。書きは `Sheets.Spreadsheets.Values.update`・`valueInputOption: 'RAW'`。書いた後の読み返しは Sheets API（`UNFORMATTED_VALUE`。`registerCustomer_` と同じ流儀。同じ実行の中で `SpreadsheetApp` の読みが古いことがあるため）。登録はまれなので読取の上限には効かない。
+5. **雛形が空かの確かめ（C15）** `cashTemplateClean_(spreadsheet, inputSheetName) -> {clean, logRows: {処理管理: n, AI詳細ログ: n}, inputRows: n}`: `CASH_LOG_TABS_` のタブは `getLastRow() - 1`（タブが無ければ 0）、記帳するタブは `CASH_DATA_START_ROW_` から下の A〜C に値のある行の数。どれかが 0 より大きければ `clean=false` → 登録は `CASH_TEMPLATE_NOT_CLEAN`。セルの中身は返さない（数だけ）。§5.4 の手順 3 に入る。押し直しで今ある出納帳を使う道（手順 4.4 の「1 つ」）では確かめない。
+6. **個人だけ**: 顧客の種別が個人でなければ `CASH_CORPORATE_UNSUPPORTED`。E 列と出納帳の名前の年度は、顧客マスター AK の値。
+7. **途中で止まった登録の続き**（§5.4 の 4.1 を細かく）: その顧客の行があり C が要求と同じで B が true でない → 行は書き足さず、D が空なら手順 4.4 から、D が入っていれば、そのファイルが置き場の直下にあり名前が合うことを確かめて手順 5（共有）から続ける。合わなければ `CASHBOOK_AMBIGUOUS`。
+8. **監査**: 型は `CASH_REGISTER`（`targetType: 'CUSTOMER'`・`reason: 'WEBAPP'`、失敗は `'WEBAPP_FAILED'`、共有を足す前に `reason: 'SHARE_ADD'` の 1 行）。`appendAuditRowsUnlocked_` を `withScriptLock_` の中で呼び、例外は `REQUIRED_LOG_WRITE_FAILED`（`registerCustomer_` と同じ）。監査が書けなければ、行も・写しも・共有も・プロパティも書かない（C8）。
+9. **コード**（`06_ErrorCatalog.gs` に今ある形で足す）: `CASH_NOT_READY`・`CASH_TAB_INVALID`・`CASH_FOLDER_NOT_FOUND`・`CASH_FOLDER_OUTSIDE`（C14）・`CASH_FOLDER_IN_USE`・`CASH_ALREADY_REGISTERED`・`CASH_TEMPLATE_CONFLICT`（C9）・`CASH_TEMPLATE_NOT_CLEAN`（C15）・`CASH_TEMPLATE_TAB_MISSING`・`CASH_CORPORATE_UNSUPPORTED`・`CASHBOOK_AMBIGUOUS`・`CASHBOOK_SHARE_FAILED`。今あるコード（`WRITE_VERIFY_FAILED`・`REQUIRED_LOG_WRITE_FAILED`・`FOLDER_STRUCTURE`）はそのまま使う。
+10. **`cashVerifyRequest_`**: `customerId` は文字列、`cashFolderId` は `CASH_ID_PATTERN_`。フォルダは、要求の ID を開くのでなく、経費の段の直下の子を列挙して ID が同じものを探す（無ければ `CASH_FOLDER_OUTSIDE`）。顧客の D と同じ・「現金レシート」タブのほかの顧客の C にある → `CASH_FOLDER_IN_USE`。
+11. **準備の関数の細部**（§5.5）: `options` は `{templateId, cashbookFolderId, jobResource, serviceAccountEmail, inputSheetName}`。項目ごとの `plan` は `ALREADY_SET`（同じ値が入っている）・`SET`（空なので入れる）・`CONFLICT`（別の値が入っている・形が違う・開けない）、タブは `EXISTS`・`CREATE`・`INVALID`。`jobResource` の形は `^projects/[^/]+/locations/[^/]+/jobs/[^/]+$`。`apply === true` でも、`CONFLICT`・`INVALID` が 1 つでもある・C9 に当たる・雛形が空でない（C15）なら何も書かず `stoppedBy` に理由。書く前に監査 1 行（型 `CASH_PREPARE`）。報告に ID とメールアドレスは入れない（名前・数・真偽だけ）。`report.manualChecks` に `SAME_FOLDER_IN_MENU_MASTER`（§4.6 の 9。今のメニューのマスターに同じレシートのフォルダが残っていないかは、システムは見ない＝利用者が確かめる）を必ず入れる。
+12. **`clasp run-function` からの入口**（画面は第 4 歩なので、第 2 歩の確かめ用。どちらも中で `authorizeOwner` を通る）: `opsCashResolveFolder(customerId)`（見るだけ。`cashResolveFolder_` の結果から ID を除いた報告）・`opsRegisterCashReceipts(customerId, cashFolderId)`（`cashFolderId` が空なら `cashResolveFolder_` が `READY` のときだけその 1 つを使う）。
+13. **テストに足す**（`cash 25〜34`）: 雛形に記録が残っていれば写さない（C15。処理管理・AI詳細ログ・入力用の 3 通り）／法人は拒む／途中で止まった登録の続き 2 通り（D 空・D あり）で 2 冊目を作らない／共有: サービスアカウントが居れば足さない・居なければ監査の後に足す・足せなければ `CASHBOOK_SHARE_FAILED` で B は false／準備の `apply` は `CONFLICT` があれば 0 書き込み／報告に ID・メールアドレスが出ない／`manualChecks` がある。変異に足す `K11`（C15 を外す）・`K12`（共有の前の監査を外す）。
 
 ## 6. 第 3 歩: 起動と状態（GAS、`65_CashReceipts.gs`・`80_WebApp.gs`・`appsscript.json`）
 
