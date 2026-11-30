@@ -441,4 +441,9 @@ cashStatus_(customerId)               -> 状態（§6.4）
 ### 13.2 本番への反映と試し
 
 - 2026-11-30 19:59 main `d8ce04e` を push。CI・Deploy to Cloud Run とも成功＝本番ジョブに入った。main でも pytest 1516 passed・1 xfailed、ruff 2 つ通過。
-- §9 の 2 の試し: （結果をここに足す）
+- §9 の 2 の試し（2026-11-30 夜、テスト顧客＝マスター 2 行目、どれも `RUN_MODE=prod`。Claude が Cloud Console の「オーバーライドを使用して実行」から起動し、出納帳の「実行状況」タブとマスター F 列を読んで確かめた。ジョブの YAML の最終更新は 20:01＝この版）:
+  1. メニューと同じ形（`TARGET_SCOPE=selected`・`TARGET_ROW=2`）: `receipt-ocr-job-rpqn4`。出納帳に「実行状況」タブができ（前は無かった）、見出し 8 つと 1 行: B `receipt-ocr-job-rpqn4:0`・C 空・F `done`・G `完了（対象なし）`。マスター F 列も `完了（対象なし）`＝今までどおり。**合格**。メニューそのものは押していない（メニューが送るのと同じ環境変数を Console から渡した）。
+  2. `direct`（`TARGET_FOLDER_ID`・`TARGET_CASHBOOK_ID`・`RUN_REQUEST_ID`・`TARGET_LABEL=TEST`）: `receipt-ocr-job-2vp6k`。2 行目: C に渡した UUID・F `done`・G `完了（対象なし）`。**合格**。
+  3. 続けて 2 つ（`direct` の `receipt-ocr-job-44wdb` → 約 20 秒後に `selected` の `receipt-ocr-job-vh7t9`）: 先は `done`（20:30:39〜20:31:18）、後は 20:30:58 に `yielded`（G 空）。マスター F 列は `エラー: 他の実行が記帳中`（§4.3 の 2 のとおり）。先の `direct` が後から終わっても F 列はそのまま＝`direct` はマスターに書いていない（C3）。**合格**。
+  - 間の `receipt-ocr-job-d6znc` は、2 つ目のボタンが押せておらず 1 本だけ動いた回（`selected`・`done`）。試しには数えない。
+  - **確かめていないもの**: テスト顧客に未処理のレシートが無く、4 回とも「対象なし」だった。記帳の途中の合図（`heartbeat`）と、レシートのある実行どうしの譲り（0 書き込み・0 rename）は、本番ではまだ動かしていない（pytest の `rl` で確かめたもの）。名乗りの間は約 40 秒（月のフォルダを見て回る時間）。第 3 歩の受入（§10 の 3・4）でレシートを置いて確かめる。
