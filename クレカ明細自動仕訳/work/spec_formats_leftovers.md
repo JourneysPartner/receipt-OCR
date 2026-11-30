@@ -328,3 +328,13 @@ function installKeywordRelaxation(apply)
 - main へ取り込み（2026-11-30、利用者の了解。`08427e2`）、main で全テスト 2456/2456（実サンプルの固定データの期待値は 1 つも変わらず＝S11）。
 - **L4：fl 7（S3）は幅の違う形式だけ。**同じ幅の形式（JAL・AMEX 9 列・三井住友 9 列・dカード）は、実サンプルの固定データ（S11。main で流す）と §12.1 の 5 に頼る。記録して進める。
 
+### 13.3 本番への反映（2026-11-30、利用者の了解）
+
+- push の前：`opsCountFileStates` ＝ `COMPLETED=149 DISCOVERED=2 activeLeases=0 openReviews=0`、`opsCountReviewsByType` ＝ `(none)`。前の pull：本番 64 ファイルが `gas-push-164` と一致、手元との違いは `04`・`13` の 2 本だけ。
+- `clasp push` → 後の pull で 64 ファイル一致 → タグ `gas-push-165` → GitHub へ main `4460049` とタグ。
+- コードだけの時点の診断：形式不明 7 → 5。コジマの 2 本は `aeon_x9`・`purposeColumnAbsent: true`。ほかの形式ごとの本数は前と同じ。
+- `installKeywordRelaxation()`（見るだけ）：3 つとも `WOULD_RELAX`（`ucs_family` 版 2・`aeon_x9` 版 3・`aeon_x10` 版 1）。
+- `installKeywordRelaxation(true)`（利用者の了解）：`ucs_family` 版 3・`aeon_x9` 版 4・`aeon_x10` 版 2 で `RELAXED`。もう一度の見るだけは 3 つとも `ALREADY_SET`。
+- 書込の前後の診断を 75 本ともファイルごとに比べた：変わったのは 2 本だけ ── UCS 1 本が `ucs_family`（版 3）、イオン 1 本が `aeon_x10`（版 2）。ほかの 73 本は形式も取引の数も同じ。`AMBIGUOUS` は 0。
+- 残る形式不明 3 本はリクルートカード（利用者が画面で登録）。
+- 受入（§12.2）は利用者の記帳待ち。
