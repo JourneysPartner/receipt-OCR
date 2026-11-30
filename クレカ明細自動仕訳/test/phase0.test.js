@@ -96,9 +96,14 @@ module.exports = function registerPhase0Tests({test, assert, gas}) {
       'SNAPSHOT_RESTORE_VERIFY_FAILED', 'FAULT_INJECTION_ENABLED_IN_PRODUCTION',
       'TRANSIENT_DRIVE_ERROR', 'TRANSIENT_SHEETS_ERROR',
       'REQUIRED_LOG_WRITE_FAILED', 'PARTNER_NAME_RETIRED', 'PARTNER_NAME_VARIANT',
-      'COMMON_DICTIONARY_DIFFERENT_PARTNER', 'WORK_FOLDER_MISSING'
+      'COMMON_DICTIONARY_DIFFERENT_PARTNER', 'WORK_FOLDER_MISSING',
+      'CASH_NOT_READY', 'CASH_TAB_INVALID', 'CASH_FOLDER_NOT_FOUND',
+      'CASH_FOLDER_OUTSIDE', 'CASH_FOLDER_IN_USE', 'CASH_ALREADY_REGISTERED',
+      'CASH_TEMPLATE_CONFLICT', 'CASH_TEMPLATE_NOT_CLEAN',
+      'CASH_TEMPLATE_TAB_MISSING', 'CASH_CORPORATE_UNSUPPORTED',
+      'CASHBOOK_AMBIGUOUS', 'CASHBOOK_SHARE_FAILED', 'CASHBOOK_COPY_FAILED'
     ];
-    assert.equal(errorCodes.length, 61);
+    assert.equal(errorCodes.length, 74);
     assert.deepEqual(gas.json('Object.keys(ERROR_CATALOG).sort()'), errorCodes.sort());
     assert.equal(
       gas.evaluate('Object.values(ERROR_CATALOG).every(function(e) { return typeof e.message === "string" && typeof e.retryable === "boolean" && Object.prototype.hasOwnProperty.call(e, "handler") && Object.prototype.hasOwnProperty.call(e, "reviewType") && typeof e.guidance === "string"; })'),

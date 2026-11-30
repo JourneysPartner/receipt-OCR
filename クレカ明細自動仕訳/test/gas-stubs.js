@@ -105,6 +105,14 @@ function numberToColumn(number) {
   return result;
 }
 
+// `SpreadsheetApp` の読みだけを古い控えに差し替えるための深さ。Sheets API の
+// 読みの間は 1 以上にして、今の値を読ませる（cash 38 以降）。
+let staleAppReadDepth = 0;
+function withCurrentApiRead(fn) {
+  staleAppReadDepth += 1;
+  try { return fn(); } finally { staleAppReadDepth -= 1; }
+}
+
 function unquoteSheetName(name) {
   const text = String(name);
   if (text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1).replace(/''/g, "'");
@@ -319,6 +327,8 @@ class MemorySheet {
     // セルごとの入力規則。無いセルは null。
     this.validations = {};
     this.beforeAppendHook = null;
+    // `SpreadsheetApp` の読みだけを古い控えに差し替える仕掛け（既定は無効）。
+    this.staleSpreadsheetAppSnapshot = null;
     if (options.values && options.values.length) {
       const width = Math.max(1, ...options.values.map((r) => r.length));
       this.getRange(1, 1, options.values.length, width).setValues(options.values.map((row) => row.concat(Array(width - row.length).fill(''))));
@@ -337,8 +347,13 @@ class MemorySheet {
   getProtections() { return (this.protections || []).slice(); }
   getParent() { return this.parent; }
   getSheetId() { return this.parent.sheets.indexOf(this) + 1; }
-  getMaxRows() { return this.staleSpreadsheetAppView && this.staleSpreadsheetAppView.maxRows !== undefined
-    ? this.staleSpreadsheetAppView.maxRows : this.maxRows; }
+  getMaxRows() {
+    if (this.staleSpreadsheetAppSnapshot && staleAppReadDepth === 0) {
+      return this.staleSpreadsheetAppSnapshot.maxRows;
+    }
+    return this.staleSpreadsheetAppView && this.staleSpreadsheetAppView.maxRows !== undefined
+      ? this.staleSpreadsheetAppView.maxRows : this.maxRows;
+  }
   getMaxColumns() { return this.maxColumns; }
   insertColumnsAfter(afterPosition, howMany) {
     const count = Number(howMany);
@@ -349,6 +364,9 @@ class MemorySheet {
     return this;
   }
   getLastRow() {
+    if (this.staleSpreadsheetAppSnapshot && staleAppReadDepth === 0) {
+      return this.staleSpreadsheetAppSnapshot.lastRow;
+    }
     if (this.staleSpreadsheetAppView && this.staleSpreadsheetAppView.lastRow !== undefined) {
       return this.staleSpreadsheetAppView.lastRow;
     }
@@ -361,6 +379,9 @@ class MemorySheet {
     return 0;
   }
   getLastColumn() {
+    if (this.staleSpreadsheetAppSnapshot && staleAppReadDepth === 0) {
+      return this.staleSpreadsheetAppSnapshot.lastColumn;
+    }
     let result = 0;
     for (let row = 0; row < this.maxRows; row += 1) {
       for (let column = this.maxColumns - 1; column >= 0; column -= 1) {
@@ -452,7 +473,10 @@ class MemorySheet {
       this.parent.counters.rangeReads += 1;
       this.parent.counters.cellsRead += numRows * numColumns;
     }
-    const source = formulas ? this.formulas : this.values;
+    const stale = this.staleSpreadsheetAppSnapshot && staleAppReadDepth === 0
+      ? this.staleSpreadsheetAppSnapshot : null;
+    const source = stale ? (formulas ? stale.formulas : stale.values)
+      : (formulas ? this.formulas : this.values);
     return Array.from({length: numRows}, (_, r) => Array.from({length: numColumns}, (_, c) => cloneCellValue(source[row + r - 1][column + c - 1])));
   }
   _write(row, column, matrix, formulas) {
@@ -951,7 +975,7 @@ function createGasStubs() {
     },
     Values: {
       get(spreadsheetId, a1, options = {}) {
-        return asOneRoundTrip('rangeReads', () => this._get(spreadsheetId, a1, options));
+        return asOneRoundTrip('rangeReads', () => withCurrentApiRead(() => this._get(spreadsheetId, a1, options)));
       },
       _get(spreadsheetId, a1, options) {
         apiCallCounts.batchGet += 1;
@@ -985,7 +1009,7 @@ function createGasStubs() {
           updatedRows: interpreted.length, updatedCells: cells};
       },
       batchGet(spreadsheetId, request) {
-        return asOneRoundTrip('rangeReads', () => this._batchGet(spreadsheetId, request));
+        return asOneRoundTrip('rangeReads', () => withCurrentApiRead(() => this._batchGet(spreadsheetId, request)));
       },
       _batchGet(spreadsheetId, request) {
         // INV-08（転記先を取引ごとに読まない）を検査できるようにする。
@@ -1332,13 +1356,16 @@ function createGasStubs() {
   /** 高度な Drive API が作った Google スプレッドシートの一覧用の形。 */
   const spreadsheetFileMeta = (spreadsheet) => {
     const created = spreadsheet.createdTime || stubNow();
-    return {
+    const meta = {
       id: spreadsheet.getId(), name: spreadsheet.getName(),
       mimeType: 'application/vnd.google-apps.spreadsheet',
       createdTime: created.toISOString(), modifiedTime: created.toISOString(),
       parents: parentIdsOf(spreadsheet.getId()),
       appProperties: spreadsheet.appProperties || undefined
     };
+    // ゴミ箱のものは既定の形を変えないよう、true のときだけ載せる。
+    if (spreadsheet.trashed === true) meta.trashed = true;
+    return meta;
   };
   const Drive = {Files: {
     create(resource, media, options) {
@@ -1424,6 +1451,8 @@ function createGasStubs() {
         }
         recordDrive('copyFile', copyId, {sourceId: sourceSpreadsheet.getId(), name: copyName});
         const copy = cloneSpreadsheet(sourceSpreadsheet, copyId, copyName);
+        copy.appProperties = resource && resource.appProperties ?
+          Object.assign({}, resource.appProperties) : null;
         spreadsheets.set(copyId, copy);
         const parents = ((resource && resource.parents) || []).map(String);
         parents.forEach((parentId) => {
@@ -1434,8 +1463,10 @@ function createGasStubs() {
           }
           if (folder.fileIds.map(String).indexOf(copyId) < 0) folder.fileIds.push(copyId);
         });
-        return {id: copyId, name: copyName,
+        const result = {id: copyId, name: copyName,
           mimeType: 'application/vnd.google-apps.spreadsheet', parents: parents.slice()};
+        if (copy.appProperties) result.appProperties = copy.appProperties;
+        return result;
       }
       const file = files.get(String(fileId));
       if (!file) throw new Error(`File not found: ${fileId}`);
@@ -1662,6 +1693,33 @@ function createGasStubs() {
     setStaleSpreadsheetAppView(spreadsheetId, sheetName, view) {
       openSpreadsheet(spreadsheetId).getSheetByName(sheetName).staleSpreadsheetAppView = Object.assign({}, view);
     },
+    /** `SpreadsheetApp` の読みだけを、今の値を控えた古い表に差し替える（既定は無効）。 */
+    setStaleSpreadsheetAppSnapshot(spreadsheetId, sheetName) {
+      const sheet = openSpreadsheet(spreadsheetId).getSheetByName(sheetName);
+      if (!sheet) throw new Error(`Sheet not found: ${sheetName}`);
+      let lastColumn = 0;
+      for (let row = 0; row < sheet.values.length; row += 1) {
+        for (let column = sheet.values[row].length - 1; column >= lastColumn; column -= 1) {
+          if (sheet.values[row][column] !== '' || sheet.formulas[row][column] !== '') {
+            lastColumn = Math.max(lastColumn, column + 1);
+            break;
+          }
+        }
+      }
+      sheet.staleSpreadsheetAppSnapshot = {
+        values: sheet.values.map((row) => row.map(cloneCellValue)),
+        formulas: sheet.formulas.map((row) => row.map(cloneCellValue)),
+        lastRow: sheet._lastContentRow(),
+        lastColumn: lastColumn,
+        maxRows: sheet.maxRows
+      };
+      return sheet;
+    },
+    clearStaleSpreadsheetAppSnapshot() {
+      spreadsheets.forEach(spreadsheet => spreadsheet.getSheets().forEach(sheet => {
+        sheet.staleSpreadsheetAppSnapshot = null;
+      }));
+    },
     clearStaleSpreadsheetAppView() {
       spreadsheets.forEach(spreadsheet => spreadsheet.getSheets().forEach(sheet => {
         delete sheet.staleSpreadsheetAppView;
@@ -1709,7 +1767,7 @@ function createGasStubs() {
     roundTrips() { return {rangeReads: roundTrips.rangeReads, rangeWrites: roundTrips.rangeWrites, flushes: roundTrips.flushes}; },
     resetRoundTrips() { roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; },
     resetApiCallCounts() { apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; },
-    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; }
+    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; }
   };
   return {Utilities, SpreadsheetApp, Sheets, DriveApp, Drive, Logger, LockService, Session,
     PropertiesService, CacheService, ScriptApp, MailApp, HtmlService, control};

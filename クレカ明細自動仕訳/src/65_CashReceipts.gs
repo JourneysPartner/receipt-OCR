@@ -123,6 +123,30 @@ function cashRows_() {
   return rows;
 }
 
+/**
+ * ロックの中で読み直すタブ（§5.8 の 1）。`SpreadsheetApp` の控えではなく
+ * Sheets API で A:M を 1 回読み、見出しを確かめる。`rowCount` は返ってきた
+ * 行の数（見出しを含む）。
+ */
+function cashRowsFresh_() {
+  var sheet = requireSheet_(masterSpreadsheet_(), CASH_SHEET_NAME_);
+  var response = registrationValuesGet_(sheet.getParent().getId(),
+    quoteSheetName_(sheet.getName()) + '!A:M',
+    {valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'SERIAL_NUMBER',
+      majorDimension: 'ROWS'});
+  var values = response && response.values ? response.values : [];
+  if (!values.length || !cashHeaderMatches_(values[0])) {
+    throw cashError_('CASH_TAB_INVALID');
+  }
+  var rows = [];
+  for (var index = 1; index < values.length; index += 1) {
+    var padded = padRowValues_(values[index], CASH_HEADERS_.length);
+    if (registrationTrim_(registrationNfkc_(padded[0])) === '') continue;
+    rows.push({rowNumber: index + 1, values: padded});
+  }
+  return {rows: rows, rowCount: values.length};
+}
+
 function cashRowFor_(customerId) {
   var wanted = String(customerId).toLowerCase();
   var matches = cashRows_().filter(function(row) {
@@ -413,14 +437,54 @@ function cashFolderFiles_(folderId) {
   return files;
 }
 
-/** 置き場の直下で名前が完全に一致するファイルの ID（§5.4 の 4.4・C10）。 */
-function cashNamedFiles_(folderId, name) {
-  var wanted = String(name);
-  return cashFolderFiles_(folderId).filter(function(file) {
-    return String(file.getName()) === wanted;
-  }).map(function(file) {
-    return String(file.getId());
-  });
+/** Drive の検索語に埋める文字列（`\` と `'` を逃がす）。 */
+function cashDriveQueryValue_(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+/**
+ * 置き場の直下で名前が完全に一致する Google スプレッドシート（§5.8 の 2）。
+ * ゴミ箱のものと Google スプレッドシートでないものは数えない。
+ * 一覧は `Drive.Files.list`。返すのは `id`・`name`・`mimeType`・`appProperties`。
+ */
+function cashNamedSheetFiles_(folderId, name) {
+  var query = "'" + cashDriveQueryValue_(folderId) + "' in parents" +
+    " and name = '" + cashDriveQueryValue_(name) + "'" +
+    " and trashed = false" +
+    " and mimeType = 'application/vnd.google-apps.spreadsheet'";
+  var files = [];
+  var pageToken = null;
+  do {
+    var request = {
+      q: query,
+      fields: 'nextPageToken, files(id, name, mimeType, trashed, appProperties)',
+      pageSize: 100,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true
+    };
+    if (pageToken) request.pageToken = pageToken;
+    var response = Drive.Files.list(request);
+    var page = response && response.files ? response.files : [];
+    for (var index = 0; index < page.length; index += 1) {
+      var file = page[index] || {};
+      if (String(file.name) !== String(name)) continue;
+      if (String(file.mimeType) !== 'application/vnd.google-apps.spreadsheet') continue;
+      if (file.trashed === true) continue;
+      files.push(file);
+    }
+    pageToken = response && response.nextPageToken ? String(response.nextPageToken) : null;
+  } while (pageToken);
+  return files;
+}
+
+/** 出納帳に付けた印（§5.8 の 2）。無ければ空。 */
+function cashCustomerMarker_(file) {
+  var properties = file && file.appProperties ? file.appProperties : {};
+  return registrationTrim_(registrationNfkc_(properties.cashCustomerId));
+}
+
+function cashMarkerMatches_(file, customerId) {
+  return cashCustomerMarker_(file).toLowerCase() === String(customerId).toLowerCase();
 }
 
 /** 監査行を書く（失敗は元の失敗を隠さない）。 */
@@ -536,23 +600,8 @@ function registerCashReceipts_(request) {
   if (conflict) return {ok: false, code: conflict};
 
   var inputSheetName = cashInputSheetName_();
-  // 押し直しで今ある出納帳を使う道では、雛形の C15 を確かめない（§5.7 の 5）。
-  var needsTemplate = true;
-  try {
-    var preview = cashRowFor_(customer.customerId);
-    if (preview) {
-      var previewC = registrationTrim_(registrationNfkc_(preview.values[2]));
-      var previewD = registrationTrim_(registrationNfkc_(preview.values[3]));
-      if (previewC === verified.cashFolderId && previewD !== '') needsTemplate = false;
-    }
-  } catch (error) {
-    return {ok: false, code: 'CASH_TAB_INVALID'};
-  }
-  if (needsTemplate) {
-    var checked = cashCheckTemplate_(templateId, folderId, inputSheetName);
-    if (!checked.ok) return {ok: false, code: checked.code};
-  }
-
+  // ロックの前は C9 だけ。雛形のタブ・C15 はロックの中で、行を書く前に見る
+  // （§5.8 の 3・5）。
   return withScriptLock_(function() {
     return cashRegisterLocked_(auth, customer, verified.cashFolderId, templateId, folderId,
       inputSheetName);
@@ -562,12 +611,13 @@ function registerCashReceipts_(request) {
 function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId, inputSheetName) {
   var master = masterSpreadsheet_();
   var spreadsheetId = String(master.getId());
-  var rows;
+  var fresh;
   try {
-    rows = cashRows_();
+    fresh = cashRowsFresh_();
   } catch (error) {
     return {ok: false, code: 'CASH_TAB_INVALID'};
   }
+  var rows = fresh.rows;
   var wanted = String(customer.customerId).toLowerCase();
   var matches = rows.filter(function(row) {
     return registrationTrim_(registrationNfkc_(row.values[0])).toLowerCase() === wanted;
@@ -585,11 +635,37 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
       return {ok: true, alreadyRegistered: true};
     }
   }
+
+  // **ロックの中で、ほかの顧客が同じフォルダを取っていないかをもう一度見る。**
+  // 取られていれば何も書かない（§5.8 の 1）。
+  for (var index = 0; index < rows.length; index += 1) {
+    var other = rows[index];
+    if (registrationTrim_(registrationNfkc_(other.values[0])).toLowerCase() === wanted) continue;
+    if (registrationTrim_(registrationNfkc_(other.values[2])) === cashFolderId) {
+      return {ok: false, code: 'CASH_FOLDER_IN_USE'};
+    }
+  }
+
   var year = customer.fiscalYear;
   var cashbookName = cashbookName_(customer);
   function failed(code) {
     cashAuditFailure_(auth, customer, code);
     return {ok: false, code: code};
+  }
+
+  // 雛形のタブと C15（と C9）はロックの中で、行を書く前に見る。新しく行を
+  // 作る道では、汚れた雛形で B=false の行を残さない（§5.8 の 5）。
+  var templateOk = false;
+  function checkTemplate() {
+    if (templateOk) return null;
+    var checked = cashCheckTemplate_(templateId, folderId, inputSheetName);
+    if (!checked.ok) return checked.code;
+    templateOk = true;
+    return null;
+  }
+  if (!existingRow) {
+    var templateProblem = checkTemplate();
+    if (templateProblem) return {ok: false, code: templateProblem};
   }
 
   // **監査を先に書く。** 書けなければ 1 マスも書かない（C8）。
@@ -612,7 +688,7 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
   try {
     var rowNumber;
     if (!existingRow) {
-      rowNumber = rows.length ? rows[rows.length - 1].rowNumber + 1 : 2;
+      rowNumber = fresh.rowCount + 1;
       ensureRowExists_(requireSheet_(master, CASH_SHEET_NAME_), rowNumber);
       var newRow = padRowValues_([], CASH_HEADERS_.length);
       newRow[0] = customer.customerId;
@@ -623,9 +699,35 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
       newRow[5] = auth.userEmail;
       newRow[6] = nowIso_();
       cashWriteValues_(spreadsheetId, rowNumber, 1, newRow);
-      var created = padRowValues_(cashReadValues_(spreadsheetId, rowNumber, 1,
-        CASH_HEADERS_.length), CASH_HEADERS_.length);
-      if (String(created[0]) !== String(customer.customerId) ||
+      var verify;
+      try {
+        verify = sheetsReadWithRetry_(function() {
+          return sheetsBatchGetPaced_(spreadsheetId, {
+            ranges: [quoteSheetName_(CASH_SHEET_NAME_) + '!A:A',
+              quoteSheetName_(CASH_SHEET_NAME_) + '!A' + rowNumber + ':M' + rowNumber],
+            valueRenderOption: 'UNFORMATTED_VALUE',
+            dateTimeRenderOption: 'SERIAL_NUMBER',
+            majorDimension: 'ROWS'
+          });
+        });
+      } catch (error) {
+        return failed('WRITE_VERIFY_FAILED');
+      }
+      var idColumn = (verify && verify.valueRanges && verify.valueRanges[0] &&
+        verify.valueRanges[0].values) || [];
+      var hits = [];
+      idColumn.forEach(function(values, rowIndex) {
+        var value = registrationTrim_(registrationNfkc_(values && values[0]));
+        if (value.toLowerCase() === String(customer.customerId).toLowerCase()) {
+          hits.push(rowIndex + 1);
+        }
+      });
+      var created = padRowValues_(
+        (verify && verify.valueRanges && verify.valueRanges[1] &&
+          verify.valueRanges[1].values && verify.valueRanges[1].values[0]) || [],
+        CASH_HEADERS_.length);
+      if (hits.length !== 1 || hits[0] !== rowNumber ||
+          String(created[0]) !== String(customer.customerId) ||
           String(created[2]) !== String(cashFolderId)) {
         return failed('WRITE_VERIFY_FAILED');
       }
@@ -634,38 +736,50 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
     }
 
     var cashbookId = null;
+    var named;
     if (existingRow && existingD !== '') {
-      // 途中で止まった登録の続き（§5.7 の 7）。置き場の直下・名前を確かめる。
+      // 途中で止まった登録の続き（§5.7 の 7）。置き場の直下・名前・印を確かめる。
       cashbookId = existingD;
-      var named = cashNamedFiles_(folderId, cashbookName);
-      if (named.length !== 1 || named[0] !== cashbookId) {
+      try {
+        named = cashNamedSheetFiles_(folderId, cashbookName);
+      } catch (error) {
+        return failed('CASHBOOK_COPY_FAILED');
+      }
+      if (named.length !== 1 || String(named[0].id) !== String(cashbookId) ||
+          !cashMarkerMatches_(named[0], customer.customerId)) {
         return failed('CASHBOOK_AMBIGUOUS');
       }
     } else {
-      var files;
       try {
-        files = cashNamedFiles_(folderId, cashbookName);
+        named = cashNamedSheetFiles_(folderId, cashbookName);
       } catch (error) {
-        return failed('CASH_NOT_READY');
+        return failed('CASHBOOK_COPY_FAILED');
       }
-      if (files.length > 1) return failed('CASHBOOK_AMBIGUOUS');
-      if (files.length === 1) {
-        cashbookId = files[0];
+      var marked = [];
+      var foreign = 0;
+      named.forEach(function(file) {
+        if (cashMarkerMatches_(file, customer.customerId)) marked.push(file);
+        else foreign += 1;
+      });
+      if (foreign > 0 || marked.length > 1) return failed('CASHBOOK_AMBIGUOUS');
+      if (marked.length === 1) {
+        cashbookId = String(marked[0].id);
       } else {
-        var checked = cashCheckTemplate_(templateId, folderId, inputSheetName);
-        if (!checked.ok) return failed(checked.code);
+        var copyProblem = checkTemplate();
+        if (copyProblem) return failed(copyProblem);
         var copy;
         try {
           copy = Drive.Files.copy({
             name: cashbookName,
             parents: [String(folderId)],
-            mimeType: 'application/vnd.google-apps.spreadsheet'
+            mimeType: 'application/vnd.google-apps.spreadsheet',
+            appProperties: {cashCustomerId: String(customer.customerId)}
           }, String(templateId), {supportsAllDrives: true});
         } catch (error) {
-          return failed('CASH_NOT_READY');
+          return failed('CASHBOOK_COPY_FAILED');
         }
         cashbookId = copy && copy.id ? String(copy.id) : '';
-        if (!cashbookId) return failed('CASH_NOT_READY');
+        if (!cashbookId) return failed('CASHBOOK_COPY_FAILED');
       }
     }
 
@@ -939,8 +1053,43 @@ function opsPrepareCashReceipts(options, apply) {
     throw makeCatalogError_('REQUIRED_LOG_WRITE_FAILED');
   }
 
-  var props = PropertiesService.getScriptProperties();
+  var master = masterSpreadsheet_();
+  var spreadsheetId = String(master.getId());
   var changes = 0;
+  // **タブ（作る・幅・flush・見出し・読み返し）→ プロパティ**（§5.8 の 3）。
+  if (report.plan.tab === 'CREATE') {
+    var sheet = master.insertSheet(CASH_SHEET_NAME_);
+    ensureSheetWidth_(sheet, CASH_HEADERS_.length);
+    // 作ったタブを確定させてから Sheets API で見出しを書く（47・48 と同じ順）。
+    SpreadsheetApp.flush();
+    Sheets.Spreadsheets.Values.update({values: [CASH_HEADERS_.slice()]},
+      spreadsheetId, quoteSheetName_(CASH_SHEET_NAME_) + '!A1:M1',
+      {valueInputOption: 'RAW'});
+    changes += 1;
+    var readBack = null;
+    try {
+      readBack = sheetsReadWithRetry_(function() {
+        return registrationValuesGet_(spreadsheetId,
+          quoteSheetName_(CASH_SHEET_NAME_) + '!A1:M1',
+          {valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'SERIAL_NUMBER',
+            majorDimension: 'ROWS'});
+      });
+    } catch (error) {
+      readBack = null;
+    }
+    var header = readBack && readBack.values && readBack.values[0] ? readBack.values[0] : [];
+    report.tab.headerMatches = cashHeaderMatches_(header);
+    if (!report.tab.headerMatches) {
+      report.tab.state = 'INVALID';
+      report.stoppedBy = 'CASH_TAB_INVALID';
+      report.changes = changes;
+      report.applied = false;
+      return cashLogPrepareReport_(report);
+    }
+    report.tab.state = 'EXISTS';
+  }
+
+  var props = PropertiesService.getScriptProperties();
   [
     [CASH_PROPERTIES_.TEMPLATE, templateId, report.plan.template],
     [CASH_PROPERTIES_.CASHBOOK_FOLDER, folderId, report.plan.cashbookFolder],
@@ -952,17 +1101,6 @@ function opsPrepareCashReceipts(options, apply) {
     props.setProperty(item[0], item[1]);
     changes += 1;
   });
-  if (report.plan.tab === 'CREATE') {
-    var sheet = masterSpreadsheet_().insertSheet(CASH_SHEET_NAME_);
-    ensureSheetWidth_(sheet, CASH_HEADERS_.length);
-    Sheets.Spreadsheets.Values.update({values: [CASH_HEADERS_.slice()]},
-      String(masterSpreadsheet_().getId()),
-      quoteSheetName_(CASH_SHEET_NAME_) + '!A1:M1',
-      {valueInputOption: 'RAW'});
-    report.tab.state = 'EXISTS';
-    report.tab.headerMatches = true;
-    changes += 1;
-  }
   report.changes = changes;
   report.applied = changes > 0;
   return cashLogPrepareReport_(report);
@@ -1021,10 +1159,12 @@ function opsRegisterCashReceipts(customerId, cashFolderId) {
   if (!wanted) {
     var resolved = cashResolveFolder_(customer, null);
     if (resolved.status !== 'READY') {
-      var result = {ok: false, code: resolved.code ||
-        (resolved.status === 'NEED_CHOICE' ? 'CASH_FOLDER_NOT_FOUND' : 'CASH_NOT_READY')};
-      if (resolved.choices) {
-        result.choices = resolved.choices.map(function(choice) { return choice.name; });
+      var result;
+      if (resolved.status === 'NEED_CHOICE') {
+        result = {ok: false, code: 'CASH_FOLDER_CHOICE',
+          choices: (resolved.choices || []).map(function(choice) { return choice.name; })};
+      } else {
+        result = {ok: false, code: resolved.code || 'CASH_NOT_READY'};
       }
       if (resolved.childNames) result.childNames = resolved.childNames.slice();
       return result;

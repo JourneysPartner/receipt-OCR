@@ -207,6 +207,27 @@ module.exports = ({test, assert, gas}) => {
     return world;
   }
 
+  function markCashbook(bookId, customerId) {
+    gas.stubs.getSpreadsheet(bookId).appProperties = {cashCustomerId: String(customerId)};
+  }
+
+  function trashCashbook(bookId) {
+    gas.stubs.getSpreadsheet(bookId).trashed = true;
+  }
+
+  /** 古い `SpreadsheetApp` の控えを作った後でも、いまの表へ 1 行足す。 */
+  function appendCashRow(row) {
+    const sheet = cashSheet();
+    const padded = row.slice();
+    while (padded.length < HEADERS.length) padded.push('');
+    sheet.getRange(sheet._lastContentRow() + 1, 1, 1, HEADERS.length).setValues([padded]);
+  }
+
+  function resumeRow(customerId, cashFolderId, bookId) {
+    appendCashRow([customerId, false, cashFolderId, bookId, YEAR, OWNER,
+      '2026-01-01T00:00:00+09:00', '', '', '', '', '', '']);
+  }
+
   function register(world, overrides) {
     return plainCall('registerCashReceipts_', [request(world, overrides)]);
   }
@@ -409,6 +430,8 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(String(row.values[3]), String(copies[0].id));
     assert.ok(folderFileIds(CASHBOOK_FOLDER).indexOf(String(row.values[3])) >= 0);
     assert.deepEqual(editorAdds().map((item) => item.email), [SERVICE_ACCOUNT]);
+    assert.equal(String(editorAdds()[0].id), String(row.values[3]),
+      '共有したのは D の出納帳ではない');
     assert.equal(auditOf('CASH_REGISTER', 'WEBAPP').length, 1);
     assert.equal(auditOf('CASH_REGISTER', 'SHARE_ADD').length, 1);
     assert.ok(gas.stubs.getSpreadsheet(String(row.values[3])).getSheetByName(INPUT_SHEET));
@@ -615,6 +638,7 @@ module.exports = ({test, assert, gas}) => {
   test('cash 26: a retry with D filled copies nothing and finishes sharing', () => {
     const world = setup({cashbookNames: [BOOK_NAME], cashbookEditors: []});
     const bookId = world.bookIds[0];
+    markCashbook(bookId, CUSTOMER_A);
     setupRowD(world, bookId);
     const result = register(world);
     assert.equal(result.ok, true);
@@ -638,6 +662,7 @@ module.exports = ({test, assert, gas}) => {
   test('cash 27: an existing service-account editor is not added again', () => {
     const world = setup({cashbookNames: [BOOK_NAME], cashbookEditors: [SERVICE_ACCOUNT]});
     const bookId = world.bookIds[0];
+    markCashbook(bookId, CUSTOMER_A);
     setupRowD(world, bookId);
     const result = register(world);
     assert.equal(result.ok, true);
@@ -800,6 +825,7 @@ module.exports = ({test, assert, gas}) => {
   test('cash 34: a failed SHARE_ADD audit means no share and B stays false', () => {
     const world = setup({cashbookNames: [BOOK_NAME], cashbookEditors: []});
     const bookId = world.bookIds[0];
+    markCashbook(bookId, CUSTOMER_A);
     setupRowD(world, bookId);
     const realAppend = gas.context.appendAuditRowsUnlocked_;
     gas.context.appendAuditRowsUnlocked_ = function(entries) {
@@ -861,5 +887,233 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(thrown.code, 'REQUIRED_LOG_WRITE_FAILED');
     assert.equal(cashSheet(), null);
     assert.equal(gas.stubs.getPropertyWrites().length, 0);
+  });
+
+  // cash 38: ロックの前の SpreadsheetApp の読みが古くても、ほかの顧客の行を上書きしない
+  test('cash 38: a stale pre-lock read does not overwrite another customer row', () => {
+    const world = setup();
+    gas.stubs.setStaleSpreadsheetAppSnapshot(MASTER, '現金レシート');
+    appendCashRow([CUSTOMER_B, false, CASH_B, '', YEAR, OWNER,
+      '2026-01-01T00:00:00+09:00', '', '', '', '', '', '']);
+    const result = register(world);
+    gas.stubs.clearStaleSpreadsheetAppSnapshot();
+    assert.equal(result.ok, true);
+    const rows = cashValues();
+    assert.equal(rows.length, 3);
+    assert.equal(rows[1][0], CUSTOMER_B);
+    assert.equal(rows[2][0], CUSTOMER_A);
+    assert.equal(copyOps().length, 1);
+  });
+
+  // cash 39: 同じ顧客の行が古い読みで見えなくても、2 行目も 2 冊目も作らない
+  test('cash 39: a stale read of the own row creates no second row or cashbook', () => {
+    const world = setup({cashbookNames: [BOOK_NAME]});
+    const bookId = world.bookIds[0];
+    markCashbook(bookId, CUSTOMER_A);
+    gas.stubs.setStaleSpreadsheetAppSnapshot(MASTER, '現金レシート');
+    appendCashRow([CUSTOMER_A, true, CASH_A, bookId, YEAR, OWNER,
+      '2026-01-01T00:00:00+09:00', '', '', '', '', '', '']);
+    const result = register(world);
+    gas.stubs.clearStaleSpreadsheetAppSnapshot();
+    assert.equal(result.ok, true);
+    assert.equal(result.alreadyRegistered, true);
+    assert.equal(copyOps().length, 0);
+    assert.equal(editorAdds().length, 0);
+    assert.equal(cashValues().length, 2);
+    assert.equal(String(cashRow(CUSTOMER_A).values[3]), String(bookId));
+  });
+
+  // cash 40: ロックの中でほかの顧客が同じフォルダを取っていたら 0 書き込み
+  test('cash 40: an in-lock folder conflict writes nothing', () => {
+    const world = setup();
+    gas.stubs.setStaleSpreadsheetAppSnapshot(MASTER, '現金レシート');
+    appendCashRow([CUSTOMER_B, false, CASH_A, '', YEAR, OWNER,
+      '2026-01-01T00:00:00+09:00', '', '', '', '', '', '']);
+    const auditBefore = auditRows().length;
+    const writesBefore = gas.stubs.getWriteLog().length;
+    const result = register(world);
+    gas.stubs.clearStaleSpreadsheetAppSnapshot();
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CASH_FOLDER_IN_USE');
+    assert.equal(auditRows().length, auditBefore);
+    assert.equal(gas.stubs.getWriteLog().length, writesBefore);
+    assert.equal(cashRow(CUSTOMER_A), null);
+    assert.equal(copyOps().length, 0);
+    assert.equal(editorAdds().length, 0);
+  });
+
+  // cash 41: ごみ箱の同じ名前は数えない
+  test('cash 41: a trashed same-name file is not counted', () => {
+    const world = setup({cashbookNames: [BOOK_NAME]});
+    const trashedId = world.bookIds[0];
+    trashCashbook(trashedId);
+    const result = register(world);
+    assert.equal(result.ok, true);
+    assert.equal(copyOps().length, 1);
+    const row = cashRow(CUSTOMER_A);
+    assert.notEqual(String(row.values[3]), String(trashedId));
+    assert.equal(gas.stubs.getSpreadsheet(trashedId).trashed, true);
+  });
+
+  // cash 42: 印の無い同じ名前は CASHBOOK_AMBIGUOUS
+  test('cash 42: an unmarked same-name file is ambiguous', () => {
+    const world = setup({cashbookNames: [BOOK_NAME]});
+    const result = register(world);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CASHBOOK_AMBIGUOUS');
+    assert.equal(copyOps().length, 0);
+    const row = cashRow(CUSTOMER_A);
+    assert.ok(row);
+    assert.equal(row.values[1], false);
+  });
+
+  // cash 43: 別の顧客の印も同じ
+  test('cash 43: a same-name file marked for another customer is ambiguous', () => {
+    const world = setup({cashbookNames: [BOOK_NAME]});
+    markCashbook(world.bookIds[0], CUSTOMER_B);
+    const result = register(world);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CASHBOOK_AMBIGUOUS');
+    assert.equal(copyOps().length, 0);
+  });
+
+  // cash 44: 写しに印が付く
+  test('cash 44: the copy carries this customer marker', () => {
+    const world = setup();
+    const result = register(world);
+    assert.equal(result.ok, true);
+    const bookId = String(cashRow(CUSTOMER_A).values[3]);
+    assert.equal(gas.stubs.getSpreadsheet(bookId).appProperties.cashCustomerId, CUSTOMER_A);
+    const listing = gas.context.Drive.Files.list({q: "'" + CASHBOOK_FOLDER + "' in parents"});
+    const listed = listing.files.filter((item) => String(item.id) === bookId)[0];
+    assert.ok(listed);
+    assert.equal(listed.appProperties.cashCustomerId, CUSTOMER_A);
+  });
+
+  // cash 45: 監査の後の失敗で WEBAPP_FAILED の 1 行
+  test('cash 45: a failure after the audit writes one WEBAPP_FAILED row', () => {
+    const world = setup();
+    const realCopy = gas.context.Drive.Files.copy;
+    gas.context.Drive.Files.copy = function() { throw new Error('copy denied'); };
+    let result;
+    try {
+      result = register(world);
+    } finally {
+      gas.context.Drive.Files.copy = realCopy;
+    }
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CASHBOOK_COPY_FAILED');
+    assert.equal(auditOf('CASH_REGISTER', 'WEBAPP').length, 1);
+    assert.equal(auditOf('CASH_REGISTER', 'WEBAPP_FAILED').length, 1);
+    assert.equal(cashRow(CUSTOMER_A).values[1], false);
+  });
+
+  // cash 46: alreadyRegistered は監査も書き込みも 0
+  test('cash 46: alreadyRegistered writes no audit and no cell', () => {
+    const world = setup();
+    assert.equal(register(world).ok, true);
+    const auditBefore = auditRows().length;
+    const writesBefore = gas.stubs.getWriteLog().length;
+    const second = register(world);
+    assert.equal(second.ok, true);
+    assert.equal(second.alreadyRegistered, true);
+    assert.equal(auditRows().length, auditBefore);
+    assert.equal(gas.stubs.getWriteLog().length, writesBefore);
+    assert.equal(copyOps().length, 1);
+    assert.equal(editorAdds().length, 1);
+  });
+
+  // cash 47: 写しが失敗しても、押し直しで 1 冊
+  test('cash 47: a copy failure leaves one cashbook after pressing again', () => {
+    const world = setup();
+    const realCopy = gas.context.Drive.Files.copy;
+    let failedOnce = false;
+    gas.context.Drive.Files.copy = function() {
+      if (!failedOnce) { failedOnce = true; throw new Error('copy denied'); }
+      return realCopy.apply(this, arguments);
+    };
+    let first;
+    try {
+      first = register(world);
+    } finally {
+      gas.context.Drive.Files.copy = realCopy;
+    }
+    assert.equal(first.ok, false);
+    assert.equal(first.code, 'CASHBOOK_COPY_FAILED');
+    assert.equal(cashRow(CUSTOMER_A).values[1], false);
+    const second = register(world);
+    assert.equal(second.ok, true);
+    assert.equal(copyOps().length, 1);
+    const row = cashRow(CUSTOMER_A);
+    assert.equal(row.values[1], true);
+    assert.ok(String(row.values[3]).length > 0);
+  });
+
+  // cash 48: 雛形で止まったとき行が残らない
+  test('cash 48: a template stop leaves no progress row', () => {
+    const world = setup();
+    templateSheet('処理管理').getRange(2, 1).setValue('残り');
+    const auditBefore = auditRows().length;
+    const writesBefore = gas.stubs.getWriteLog().length;
+    const result = register(world);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CASH_TEMPLATE_NOT_CLEAN');
+    assert.equal(cashRow(CUSTOMER_A), null);
+    assert.equal(auditRows().length, auditBefore);
+    assert.equal(gas.stubs.getWriteLog().length, writesBefore);
+    assert.equal(copyOps().length, 0);
+  });
+
+  // cash 49: 途中で止まった登録の続き（D あり）でも印を確かめる
+  test('cash 49: a resume with an unmarked same-name file is ambiguous', () => {
+    const world = setup({cashbookNames: [BOOK_NAME]});
+    const bookId = world.bookIds[0];
+    resumeRow(CUSTOMER_A, CASH_A, bookId);
+    const result = register(world);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CASHBOOK_AMBIGUOUS');
+    assert.equal(copyOps().length, 0);
+    assert.equal(editorAdds().length, 0);
+    const row = cashRow(CUSTOMER_A);
+    assert.equal(row.values[1], false);
+    assert.equal(String(row.values[3]), String(bookId));
+  });
+
+  // cash 50: NEED_CHOICE は CASH_FOLDER_CHOICE を返す
+  test('cash 50: ops registration returns CASH_FOLDER_CHOICE for NEED_CHOICE', () => {
+    setup({extraChildren: [{id: CASH_A_2, name: '現金予備レシート'}]});
+    const result = plainCall('opsRegisterCashReceipts', [CUSTOMER_A, '']);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CASH_FOLDER_CHOICE');
+    assert.deepEqual(result.choices.slice().sort(),
+      ['現金使用分レシート', '現金予備レシート'].sort());
+    assert.equal(copyOps().length, 0);
+    assert.equal(auditRows().length, 0);
+  });
+
+  // cash 51: 書いた後に同じ顧客の行が 2 つあれば WRITE_VERIFY_FAILED（A:A の確かめ）
+  test('cash 51: a second row for the customer after the write fails verification', () => {
+    const world = setup();
+    let injected = false;
+    gas.stubs.onValuesUpdate((body, spreadsheetId, a1) => {
+      const match = /!A(\d+):M\d+$/.exec(String(a1));
+      if (injected || !match || String(a1).indexOf('現金レシート') < 0) return;
+      injected = true;
+      const row = Number(match[1]) + 1;
+      cashSheet().getRange(row, 1, 1, HEADERS.length).setValues([[
+        CUSTOMER_A, false, CASH_A, '', YEAR, OWNER, '2026-01-01T00:00:00+09:00',
+        '', '', '', '', '', ''
+      ]]);
+    });
+    let result;
+    try {
+      result = register(world);
+    } finally {
+      gas.stubs.onValuesUpdate(null);
+    }
+    assert.equal(injected, true);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'WRITE_VERIFY_FAILED');
+    assert.equal(copyOps().length, 0);
   });
 };
