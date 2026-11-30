@@ -311,10 +311,20 @@ registerCashReceipts_(request)        -> 登録（§5.4）
 1. **ロックの中は Sheets API で読み直す（High）**: `SpreadsheetApp` の読みは、ほかの実行が書いた行を見せないことがある（K-W24）。後から来た登録が古い表を見て同じ行番号を選び、別の顧客の行を上書きする。直し: `cashRowsFresh_()` を足す＝`'現金レシート'!A:M` を `registrationValuesGet_`（`UNFORMATTED_VALUE`）で 1 回読み、見出しを確かめ、`{rows, rowCount}` を返す（`rowCount` は返ってきた行の数）。`cashRegisterLocked_` はこれで (a) その顧客の行を探す (b) 新しい行の番号を `rowCount + 1` にする (c) **ほかの顧客の C に同じフォルダが無いかをもう一度見る**（あれば `CASH_FOLDER_IN_USE`。何も書かない）。行を書いた後は A:A を読み、その顧客の ID がちょうど 1 つで、それが書いた行であることを確かめる（違えば `WRITE_VERIFY_FAILED`）。`cashRows_`（`SpreadsheetApp`）は、ロックの外の下調べと第 3 歩の状態（C11）にだけ使う。§5.7 の 4 はこう読み替える。
 2. **引き継ぐのは、この登録が作った出納帳だけ（Medium）**: 写すとき `Drive.Files.copy` の resource に `appProperties: {cashCustomerId: <顧客 ID>}` を付ける。置き場の同じ名前のファイルは、ごみ箱のもの（`trashed`）と Google スプレッドシートでないものを数えず、残りのうち **印がこの顧客 ID と同じもの**だけを引き継ぐ。印の無い（または別の顧客の）同じ名前のファイルが 1 つでもあれば `CASHBOOK_AMBIGUOUS` で止める（手で作った出納帳を黙って使わない＝§12.1 の「引き継ぐ入口は作らない」）。D が入っている続き（§5.7 の 7）でも、同じ確かめ（ごみ箱でない・印が合う）をする。一覧は `Drive.Files.list`（`q` に親・名前・`trashed = false`、`fields` に `id, name, mimeType, appProperties`。今ある呼び方に合わせる）。
 3. **タブを作った後に flush（Medium）**: `opsPrepareCashReceipts` は `insertSheet`・`ensureSheetWidth_` の後、見出しを書く前に `SpreadsheetApp.flush()`（`47_FreeeCardNames.gs`・`48_TaxCategory.gs` と同じ）。順は 監査 → タブ（作って見出しを書き、読み返して確かめる）→ プロパティ。
-4. **コードは隠さない（Medium）**: `ERROR_CATALOG` の 12 個はふつうの項目として足す（列挙しない形はやめる。`work/spec_partner_master.md` で前に退けた形）。`test/phase0.test.js` のコードの一覧に 12 個を足し、数を 61 → 73 に。`design_document.md` のエラーの表にも足す（前例: `spec_txlog_destination` 1.2・`spec_partner_master` 1.1）。§5.7 の 1 の「テストは足すだけ」は、この 1 か所だけ外す（Claude の判断。利用者に報告する）。
+4. **コードは隠さない（Medium）**: `ERROR_CATALOG` の 12 個はふつうの項目として足す（列挙しない形はやめる。`work/spec_partner_master.md` で前に退けた形）。`test/phase0.test.js` のコードの一覧に足し、数を変える（下の 5 の 1 個と合わせて 13 個・61 → 74）。`design_document.md` のエラーの表にも足す（前例: `spec_txlog_destination` 1.2・`spec_partner_master` 1.1）。§5.7 の 1 の「テストは足すだけ」は、この 1 か所だけ外す（Claude の判断。利用者に報告する）。
 5. **Low のうち直すもの**: ロックの中の雛形の確かめ（C9・C15）は行を書く**前**に（止まったとき B=false の行を残さない）／ロックの前の雛形の確かめは外し、C9 だけ残す（引き継ぐ道で、汚れた雛形に止められない）／失敗のコードを合わせる＝写しの失敗・置き場が読めないは `CASHBOOK_COPY_FAILED`（新しいコード。合わせて 13 個・数は 74）、出納帳が開けないは `CASHBOOK_AMBIGUOUS` のまま、`opsRegisterCashReceipts` の `NEED_CHOICE` は `{ok:false, code:'CASH_FOLDER_CHOICE', choices}`（コードは返す値だけ・カタログには足さない）。
 6. **テスト**（`cash 38〜`）: ロックの前の `SpreadsheetApp` の読みが古い（ほかの顧客の行が見えない）ときでも、その行を上書きせず次の行に書く（偽物に「`SpreadsheetApp` の読みだけ古い」仕掛けを足す）／同じ顧客の行が古い読みで見えなくても 2 行目を作らず・2 冊目を作らない／ロックの中でほかの顧客が同じフォルダを取っていたら 0 書き込み／ごみ箱の同じ名前は数えない／印の無い同じ名前は `CASHBOOK_AMBIGUOUS`／別の顧客の印も同じ／写しに印が付く／`cash 12` は `addEditor` の相手が D のファイルであることも見る／監査の後の失敗で `WEBAPP_FAILED` の 1 行／`alreadyRegistered` は監査も書き込みも 0／`Drive.Files.copy` が失敗 → 押し直しで 1 冊／雛形で止まったとき行が残らない。変異 `K13`（ロックの中を `cashRows_` に戻す）・`K14`（印の確かめを外す）・`K15`（ごみ箱を数える）・`K16`（A:A の確かめを外す）。
 7. **直さず記録する（Low）**: C9 の確かめは顧客マスター F の数だけ Drive を呼ぶ（ロックの中でも 1 回。登録はまれ）。読めない F が 1 つあると全部の現金の登録が止まる（fail-closed）／準備の監査は入れたプロパティの名前までは残さない・準備はロックを取らない／ロックと監査の前の失敗は監査に残らない（`registerCustomer_` と同じ）／`opsPrepareCashReceipts` は `authorizeOwner` を通らない（今の準備の関数と同じ流儀。K-W1 でスタッフに開くときに見直す）／`flush` の漏れと Drive の一覧の遅れは偽物では確かめられない＝本番の準備と登録の試しで見る。
+
+### 5.9 §5.8 の確かめ（Opus 5.5 xhigh、11-30、`cb39f83`）と、直さず記録するもの
+
+確かめは Critical 0・High 0・Medium 0・Low 4。前の 9 つ（H1・M1〜M3・L1〜L3・テスト 2 つ）は全部閉じた。新しい偽物の仕掛けは使うと決めたテストだけに効き、`cash 38〜51` は空振りなし。Low は直さず記録し、第 3 歩の依頼に入れる。
+
+1. ロックの中の読み（`cashRowsFresh_`）に `sheetsReadWithRetry_` が無く、API の一時の失敗が `CASH_TAB_INVALID` と出る（何も書かない＝安全側。原因の見え方だけ違う）。
+2. `cashNamedSheetFiles_` に `corpora: 'allDrives'` と送り直しが無い（マイドライブでは効かない。置き場が共有ドライブなら見直す）。
+3. 準備でタブを作った後に見出しの書き込みが落ちると、見出しの無いタブが残り、手で消すまで `CASH_TAB_INVALID`（flush を入れたので起こりにくい。プロパティは書かれない）。読み返しが合わないとき `applied:false`・`changes:1` と出る。
+4. 印（`appProperties`）は書いたアプリにしか見えない。`clasp run-function` で作った写しの印が Web アプリから見えるかは未確認（見えなければ `CASHBOOK_AMBIGUOUS` で止まる＝安全側）。**§9 の 3 の試しでは、登録の押し直しを同じ入口から 1 回して確かめる。**
+5. テストの抜け 2 つ: 行があり D が空のとき、汚れた雛形でも印のある出納帳を引き継げる（コードは正しい）／準備の見出しの読み返しが合わないときの早い戻り。
 
 ## 6. 第 3 歩: 起動と状態（GAS、`65_CashReceipts.gs`・`80_WebApp.gs`・`appsscript.json`）
 
@@ -465,6 +475,13 @@ cashStatus_(customerId)               -> 状態（§6.4）
 - 監査（Opus 5.5 xhigh）3 回: `65c19a8` C0・H1・M4・L6 → `a56c544` C0・H0・M2・L3 → `8948d3e` C0・H0・M1・L4。High と Medium は全部直した（§4.6〜§4.8）。最後の Medium の直し（`dcdfd20`）は小さく、中身は監査が指定した形なので、Claude が差分とテストを読んで閉じた。
 - 直さず記録したもの: §4.6 の 8・§4.7 の 4・§4.8 の 5。
 - 2026-11-30 利用者の了解で main へ ff。`.env.example` は go-job の権限で触れなかったので Claude が足した。
+
+### 13.3 第 2 歩（GAS のマスターと登録）の実装と監査（2026-11-30）
+
+- 実装: go-job（OpenCode・`opencode-go/deepseek-v4.1-flash`）3 回（最初は 60 分の上限で止まり報告なし → 仕上げ 15 分 → 監査の直し）。worktree のブランチ `go/cash-gas`、最後は `cb39f83`。最初の回の後に落ちていた `cash 10` は、変異の消し忘れ（`if (false && …)`）が本体に残っていたため。
+- テスト（worktree。固定データが無いので 97 件は前から落ちる）: 始める前 2359/2456 → 2396/2493 → 最後 **2410/2507**（落ちる 97 件は 3 回とも同じ。Claude が sbx で流し直した）。足したのは `test/cash-receipts.test.js`（`cash 1〜51`）。変異 K1〜K16 は go-job の報告（Claude は流し直していない）。今あるテストで変えたのは `phase0.test.js` のコードの数（61 → 74）だけ。
+- 監査（Opus 5.5 xhigh）2 回: `b606668` C0・H1・M3・L7 → `cb39f83` C0・H0・M0・L4。High と Medium は全部直した（§5.8）。直さず記録したものは §5.8 の 7 と §5.9。
+- main への取り込み・全テスト（main で）・`clasp push`: （ここに足す）
 
 ### 13.2 本番への反映と試し
 
