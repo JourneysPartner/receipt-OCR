@@ -1,6 +1,6 @@
 # 現金レシートの記帳をクレカの画面に統合する 第 1 段 仕様・設計
 
-版 2.0（2.0 は第 3 歩の依頼の前に、今のコードと照らして §6 の細部を足しただけ＝§6.8。1.8・1.9 は第 2 歩の監査の直しと記録＝§5.8・§5.9・§13.3。1.4〜1.6 は第 1 歩の監査の直し＝§4.6〜§4.8。1.7 は第 2 歩の依頼の前に、今のコードと照らして §5 の細部を足しただけ＝§5.7）。もとは 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
+版 2.1（2.1 は第 3 歩の監査の直し＝§6.9。2.0 は第 3 歩の依頼の前に、今のコードと照らして §6 の細部を足しただけ＝§6.8。1.8・1.9 は第 2 歩の監査の直しと記録＝§5.8・§5.9・§13.3。1.4〜1.6 は第 1 歩の監査の直し＝§4.6〜§4.8。1.7 は第 2 歩の依頼の前に、今のコードと照らして §5 の細部を足しただけ＝§5.7）。もとは 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
 
 対象は 2 つ: 直下 `src/`（Python の Cloud Run Job＝レシート OCR）と `クレカ明細自動仕訳/src/`（GAS の Web アプリ）。
 
@@ -462,6 +462,22 @@ cashStatus_(customerId)               -> 状態（§6.4）
 13. **テストの偽物**（`test/gas-stubs.js`・`gas-harness.js` に足すだけ。今ある偽物の動きを変えない）: `UrlFetchApp.fetch(url, params)`（呼び出しを全部記録する・URL と method ごとに返事を仕込める・投げさせられる・`reset()` で空）／`ScriptApp.getOAuthToken()`（決まった偽の文字列）。Sheets API と `SpreadsheetApp` の呼び出しの数は、今ある数え方（`apiReadCount_` など）か、足した記録で数える。
 14. **§5.9 の残り（`65_CashReceipts.gs`）**: (a) `cashRowsFresh_` の読みを `sheetsReadWithRetry_` で包む（§5.9 の 1）。(b) `opsPrepareCashReceipts`: タブがあり、1 行目が全部空で、ほかの行にも値が無いときは `INVALID` でなく `CREATE` として扱い、`apply` で見出しを書く（§5.9 の 3）。(c) テスト 2 本（§5.9 の 5）。§5.9 の 2（`corpora`）は直さない（今の呼び方で足りている。置き場が共有ドライブになるとき見直す）。
 15. **テスト `test/cash-run.test.js`**（`cashrun N`。値はすべて架空）: §6.6 の 22 本に足す——C・D の確かめ直し（D が置き場の外・C が経費の段の外なら `fetch` 0）／`fetch` は 1 回だけ（200 以外・例外・読めない返事のどれでも 2 回目なし）／`status 0` と「200 だが名前なし」は `STARTING` のまま・`CASH_START_UNCONFIRMED`／operation の名前だけ返る → `RUNNING`、状態の問い合わせで execution に書き換わる／別のジョブ・別のプロジェクトの名前は API を呼ばず `UNKNOWN`／`Completed` が無く `completionTime` だけのときの 2 通り／`runningCount 0` だけでは終わりにしない／締め: 同じ `requestId` の行が 2 つならいちばん下・見出しの違う「実行状況」は行なし扱い・H が違えば 0 書き込み・2 回目の締めは 0 書き込み／`STARTING` 10 分過ぎの 4 通り（`done`・`running` で名前を組み立て・短い名前が型に当たらない・行なし）／キャッシュが投げても起動と状態は動く／トークン・API の本文・ID が、返す値・`Logger`・監査のどこにも出ない（C13）／顧客 ID が型に当たらないとき `TARGET_LABEL` は空／bootstrap の `cash`（登録済み・未登録・タブなし・見出し違い）と、今ある項目が変わらないこと／入口 5 つの認可（オーナー以外は登録・起動できない・担当外の顧客の状態と数えは拒む）／`appsscript.json` のスコープは今の 5 つ＋2 つ。変異 `S1〜S14`（§6.6 の 10 個＋C・D の確かめ直しを外す／送り直しを入れる／H の確かめを外す／いちばん下でなく最初の行を使う）。**変異は確かめた後に必ず元へ戻す**（`false &&` などを本体に残さない）。
+
+### 6.9 監査（Opus 5.5 xhigh、12-01、`6bdc5b5`）の直し（2.1 で足した）
+
+監査は Critical 0・High 1・Medium 3・Low 6。`jobs.run` は 1 回だけ・C7・C8・C13・名前の確かめ・bootstrap・終わりの見分けは満たしている。弱いのは、締めが「まだ動いている実行」を失敗と書きうること。High は Claude の読みでも同じ点を見つけていた。
+
+1. **締めは、終わったと分かった実行にだけ書く（High）**: `cashFinalizeLocked_` の、読み直した K が `RUNNING` の枝の頭で、`executionState` が `SUCCEEDED` でも `FAILED` でもなければ**何も書かず**今の行を返す。2 つの問い合わせが重なり、先のものが `STARTING` → `RUNNING` に立て直した後で、後のもの（`UNKNOWN` を持って来る）が `FAILED` と書いて起動を開けてしまう穴をふさぐ。
+2. **`STARTING` が 10 分を過ぎた起動は、先に締めを通す（Medium）**: `cashStartLocked_` の `STARTING` の枝で、10 分を過ぎている・J が読めないときは、進む前に `cashFinalizeLocked_(顧客 ID, H, 'UNKNOWN', '')` を呼ぶ（「実行状況」を 1 回読む）。投げた・`null`・締めの後の K が `RUNNING` か `STARTING` → `CASH_ALREADY_RUNNING`（何も書かない・`fetch` 0）。それ以外（`DONE`・`FAILED`・`START_FAILED`）なら進む。§6.3 の 3・§6.8 の 7.3.4 はこう読み替える。
+3. **状態の問い合わせの入口は Sheets API を呼ばない（Medium・C11）**: `webAppCashStatus` の認可を `webAppAuthorizeCustomer_`（顧客マスターを Sheets API で読む）から `authorizeOwner(CASH_RUN_OPERATION_.STATUS)` に変える（今使うのはオーナーだけ。K-W1 でスタッフに開くとき見直す＝Claude の判断）。テストは**入口を通して**数える（キャッシュがあり実行が `RUNNING` のとき Sheets API の読み 0）。`webAppInvoke_` の中の処理で 0 にならないときは、`webAppInvoke_` を変えずに数を報告する。`webAppCashOverview` は 1 回だけ呼ぶものなので今のまま。
+4. **準備: 読めないタブを空と見なさない（Medium）**: `opsPrepareCashReceipts` の `getDataRange().getValues()` が投げたら `INVALID`（今までどおり止まる）。`CREATE` にするのは、読めて・全部のマスが空のときだけ。
+5. **K が知らない値なら起動を拒む（Low・C6）**: `cashStartLocked_` は K が 空・`DONE`・`FAILED`・`START_FAILED`・`RUNNING`・`STARTING` のどれでもないとき `CASH_ALREADY_RUNNING`。
+6. **名前の型を狭める（Low）**: `CASH_RUN_EXECUTION_PATTERN_` の最後の段を `[a-z0-9][a-z0-9-]{0,62}`、`CASH_RUN_OPERATION_PATTERN_` の最後の段を `[A-Za-z0-9_-]+` に。`cashStartLocked_` の operation の頭の確かめに「頭が空でない」を足す。
+7. **キャッシュを消すのは自分の実行のときだけ（Low）**: 締めの後の行の H が、期待した `requestId` と同じときだけ消す。
+8. **bootstrap の鍵（Low）**: 顧客 ID は `cashRowFor_` と同じ `registrationTrim_(registrationNfkc_())` の小文字。同じ顧客の行が 2 つ以上あれば、その顧客は `{registered:false, state:''}`。
+9. **期待値が変わる今あるテスト 2 本**（仕様どおりの変化。Claude の判断で直す・利用者に報告済み）: `test/phase8-webapp.test.js` の `webapp 02`（顧客の項目の一覧に `cash` を足すだけ）／`test/webapp-settings-load.test.js` の `wsl 5`（入口の数 27 → 32・直に `webAppInvoke_` を呼ぶ数 25 → 30 と、テストの名前の数字だけ）。
+10. **テストを足す**（`cashrun 33〜`・`cash 54〜`）: (a) K=`RUNNING` の行に `UNKNOWN`・`RUNNING` で締めを呼ぶ → 0 書き込み／`STARTING`＋「実行状況」が `running` の行に `UNKNOWN` で締めを 2 回 → 2 回目の後も `RUNNING` (b) 知らない K（小文字の `running`・別の文字）で起動 → 拒む・`fetch` 0 (c) 入口 `webAppCashStatus` を通した C11 と、キャッシュありで `UNKNOWN` の道 (d) `STARTING` を書いた後の読み返しが合わない → `fetch` 0 (e) `jobs.run` が通った後に I・K の書き込みが投げる → `ok:true`・行は `STARTING`・キャッシュあり (f) `requestId` が型に当たらない → 書き込み 0・`fetch` 0 (g) 担当のレビュー担当者（オーナーでない）は起動できない (h) 準備: 今ある全部空のタブ → `CREATE` → 見出しが書かれる／読みが投げる → `INVALID`・0 書き込み (i) 10 分過ぎの `STARTING` からの起動 3 通り（「実行状況」が `running` → 拒む・`fetch` 0／`done` → `DONE` に締めてから起動／行なし → `START_FAILED` に締めてから起動） (j) `..`・`?` を含む名前は API を呼ばず `UNKNOWN`。変異 `S15`（1 を外す）・`S16`（2 を外す）・`S17`（5 を外す）。
+11. **直さず記録する（Low）**: 「実行状況」の読みが一時的に落ちると、行なし扱いで締まり、文が違って残る（タブが無い場合と見分けられず、投げる形にすると新しい出納帳で永久に止まるおそれがあるため今のまま。記帳と C6 には効かない）／D の確かめは置き場の直下かどうかだけで、顧客との結び付き（印）は見ない（印が Web アプリから見えるかが未確認＝§5.9 の 4。第 4 歩で確かめた後に足すか決める。D は画面から渡せない）／`STARTING` を書いた後の失敗は監査に残らない／日付の型に手で直された J は 10 分過ぎと見なされる（2 の締めを通るので、動いていれば拒む）。
 
 ## 7. 第 4 歩: 画面（`81_WebAppUi.html`）
 
