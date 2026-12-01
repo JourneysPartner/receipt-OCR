@@ -1164,4 +1164,54 @@ module.exports = ({test, assert, gas}) => {
     assert.ok(cashSheet(), 'the tab itself remains for a retry');
     assert.equal(gas.stubs.getPropertyWrites().length, 0);
   });
+
+  // cash 54: 今ある全部空のタブは CREATE として見出しを書く（§6.9 の 4・10(h)）
+  test('cash 54: prepare treats a readable all-empty tab as CREATE and writes headers', () => {
+    setup({cashTab: false, noCashProps: true});
+    master().insertSheet('現金レシート', {maxRows: 50, maxColumns: 20});
+    const result = plainCall('opsPrepareCashReceipts', [prepareOptions(), true]);
+    assert.equal(result.stoppedBy, null);
+    assert.equal(result.plan.tab, 'CREATE');
+    assert.equal(result.tab.state, 'EXISTS');
+    assert.equal(result.applied, true);
+    assert.deepEqual(plain(cashSheet().getDataRange().getValues()[0]), HEADERS);
+    assert.equal(auditOf('CASH_PREPARE').length, 1);
+  });
+
+  // cash 55: 読めないタブは INVALID。見出しを書かない（§6.9 の 4・10(h)・安全の条件 6）
+  test('cash 55: prepare never writes a header over a tab it could not read', () => {
+    setup({cashTab: false, noCashProps: true});
+    const sheet = master().insertSheet('現金レシート', {maxRows: 50, maxColumns: 20});
+    const realGetDataRange = sheet.getDataRange.bind(sheet);
+    sheet.getDataRange = function() { throw new Error('read denied'); };
+    let result;
+    try {
+      result = plainCall('opsPrepareCashReceipts', [prepareOptions(), true]);
+    } finally {
+      sheet.getDataRange = realGetDataRange;
+    }
+    assert.equal(result.applied, false);
+    assert.equal(result.plan.tab, 'INVALID');
+    assert.equal(result.tab.state, 'INVALID');
+    assert.equal(result.stoppedBy, 'CASH_TAB_INVALID');
+    assert.equal(gas.stubs.getPropertyWrites().length, 0);
+    assert.equal(auditOf('CASH_PREPARE').length, 0);
+    assert.deepEqual(plain(sheet.getDataRange().getValues()[0]), ['']);
+  });
+
+  // cash 56: 値のあるタブは INVALID。見出しを書かない（安全の条件 6）
+  test('cash 56: prepare never writes a header over a tab that has any value', () => {
+    setup({cashTab: false, noCashProps: true});
+    const sheet = master().insertSheet('現金レシート', {maxRows: 50, maxColumns: 20});
+    sheet.getRange(3, 1).setValue('残り');
+    const before = plain(sheet.getDataRange().getValues());
+    const result = plainCall('opsPrepareCashReceipts', [prepareOptions(), true]);
+    assert.equal(result.applied, false);
+    assert.equal(result.plan.tab, 'INVALID');
+    assert.equal(result.tab.state, 'INVALID');
+    assert.equal(result.stoppedBy, 'CASH_TAB_INVALID');
+    assert.deepEqual(plain(sheet.getDataRange().getValues()), before);
+    assert.equal(gas.stubs.getPropertyWrites().length, 0);
+    assert.equal(auditOf('CASH_PREPARE').length, 0);
+  });
 };

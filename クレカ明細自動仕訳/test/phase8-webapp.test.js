@@ -451,7 +451,7 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(result.actor, 'reviewer@example.com');
     assert.deepEqual(result.customers.map((row) => row.customerId), ['C001']);
     assert.deepEqual(Object.keys(result.customers[0]).sort(),
-      ['canImport', 'customerCategory', 'customerId', 'customerName']);
+      ['canImport', 'cash', 'customerCategory', 'customerId', 'customerName']);
     assert.equal(result.customers[0].canImport, true);
     assert.equal(typeof result.version, 'string');
   });

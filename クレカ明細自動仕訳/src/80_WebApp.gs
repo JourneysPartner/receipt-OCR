@@ -272,12 +272,18 @@ function webAppBootstrap() {
     // 現金レシートの登録状態（「現金レシート」タブを 1 回だけ読む＝§6.8 の 11）。
     // タブが無い・見出しが違う・読めないときは全員 `registered:false` にして、
     // 今の画面のまま動かす。ID・execution・結果の文は入れない。
+    // 鍵は `cashRowFor_` と同じ正規化の小文字（§6.9 の 8）。同じ顧客の行が
+    // 2 つ以上あれば、その顧客は登録なしとして扱う。
     var cashById = Object.create(null);
+    var cashDuplicateById = Object.create(null);
     try {
       cashRows_().forEach(function(row) {
-        var key = String(row.values[0] === null || row.values[0] === undefined ? '' :
-          row.values[0]).trim().toLowerCase();
+        var key = registrationTrim_(registrationNfkc_(row.values[0])).toLowerCase();
         if (!key) return;
+        if (cashById[key]) {
+          cashDuplicateById[key] = true;
+          return;
+        }
         cashById[key] = {
           registered: cashTruthy_(row.values[1]) &&
             String(row.values[2] === null || row.values[2] === undefined ? '' :
@@ -290,15 +296,17 @@ function webAppBootstrap() {
       });
     } catch (ignored) {
       cashById = Object.create(null);
+      cashDuplicateById = Object.create(null);
     }
     var customers = scope.customers.map(function(customer) {
+      var cashKey = registrationTrim_(registrationNfkc_(customer.customerId)).toLowerCase();
       return {
         customerId: customer.customerId,
         customerName: customer.customerName,
         customerCategory: customer.customerCategory,
         canImport: Boolean(importableById[String(customer.customerId)]),
-        cash: cashById[String(customer.customerId).toLowerCase()] ||
-          {registered: false, state: ''}
+        cash: cashDuplicateById[cashKey] ? {registered: false, state: ''} :
+          (cashById[cashKey] || {registered: false, state: ''})
       };
     });
     customers.sort(function(a, b) {
@@ -453,10 +461,14 @@ function webAppCashOverview(customerId) {
   });
 }
 
-/** 現金レシートの記帳の状態。担当の顧客だけ。 */
+/**
+ * 現金レシートの記帳の状態。**Sheets API を呼ばない**（C11）。今使うのは
+ * オーナーだけなので `authorizeOwner` で認可する（§6.9 の 3。K-W1 でスタッフに
+ * 開くとき見直す）。
+ */
 function webAppCashStatus(customerId) {
   return webAppInvoke_(function() {
-    webAppAuthorizeCustomer_(customerId, CASH_RUN_OPERATION_.STATUS);
+    authorizeOwner(CASH_RUN_OPERATION_.STATUS);
     return cashStatus_(String(customerId));
   });
 }

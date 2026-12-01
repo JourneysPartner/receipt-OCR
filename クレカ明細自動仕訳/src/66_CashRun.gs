@@ -28,8 +28,9 @@ var CASH_RUN_CACHE_SECONDS_ = 3600;
 var CASH_RUN_REQUEST_ID_PATTERN_ = /^[0-9a-f-]{36}$/;
 var CASH_RUN_LABEL_PATTERN_ = /^[A-Za-z0-9_-]{0,40}$/;
 var CASH_RUN_EXECUTION_PATTERN_ =
-  /^projects\/[^\/]+\/locations\/[^\/]+\/jobs\/[^\/]+\/executions\/[^\/]+$/;
-var CASH_RUN_OPERATION_PATTERN_ = /^projects\/[^\/]+\/locations\/[^\/]+\/operations\/[^\/]+$/;
+  /^projects\/[^\/]+\/locations\/[^\/]+\/jobs\/[^\/]+\/executions\/[a-z0-9][a-z0-9-]{0,62}$/;
+var CASH_RUN_OPERATION_PATTERN_ =
+  /^projects\/[^\/]+\/locations\/[^\/]+\/operations\/[A-Za-z0-9_-]+$/;
 var CASH_RUN_SHORT_NAME_PATTERN_ = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 var CASH_OVERVIEW_MAX_FOLDERS_ = 100;
@@ -309,6 +310,12 @@ function cashStartLocked_(auth, customer, jobResource) {
   }
 
   var state = registrationTrim_(registrationNfkc_(values[10]));
+  // **知らない K では起動しない**（§6.9 の 5・C6）。小文字の `running` や
+  // 手で打ち間違えた値は、動いているかもしれないので fail-closed。
+  var knownStates = ['', 'DONE', 'FAILED', 'START_FAILED', 'RUNNING', 'STARTING'];
+  if (knownStates.indexOf(state) < 0) {
+    return {ok: false, code: 'CASH_ALREADY_RUNNING'};
+  }
   if (state === 'RUNNING') {
     var current = cashExecutionState_(registrationTrim_(registrationNfkc_(values[8])), jobResource);
     if (current.state === 'RUNNING' || current.state === 'UNKNOWN') {
@@ -330,6 +337,22 @@ function cashStartLocked_(auth, customer, jobResource) {
   } else if (state === 'STARTING') {
     var startedMs = new Date(registrationTrim_(registrationNfkc_(values[9]))).getTime();
     if (isFinite(startedMs) && apiClockNow_() - startedMs < CASH_RUN_STARTING_TTL_MS_) {
+      return {ok: false, code: 'CASH_ALREADY_RUNNING'};
+    }
+    // **10 分を過ぎた STARTING は、進む前に締めを通す**（§6.9 の 2）。
+    // 「実行状況」を 1 回読み、まだ動いている（行が running）・締められないなら
+    // 譲る。ここで抜ければ起動の書き込みも `fetch` もしない。
+    var closed;
+    try {
+      closed = cashFinalizeLocked_(customer.customerId,
+        registrationTrim_(registrationNfkc_(values[7])), 'UNKNOWN', '');
+    } catch (error) {
+      return {ok: false, code: 'CASH_ALREADY_RUNNING'};
+    }
+    if (!closed) return {ok: false, code: 'CASH_ALREADY_RUNNING'};
+    values = padRowValues_(closed, CASH_HEADERS_.length);
+    state = registrationTrim_(registrationNfkc_(values[10]));
+    if (state === 'RUNNING' || state === 'STARTING') {
       return {ok: false, code: 'CASH_ALREADY_RUNNING'};
     }
   }
@@ -382,6 +405,7 @@ function cashStartLocked_(auth, customer, jobResource) {
     if (!storedName && response.json && typeof response.json === 'object' &&
         typeof response.json.name === 'string' &&
         CASH_RUN_OPERATION_PATTERN_.test(response.json.name) &&
+        cashRunScopePrefix_(jobResource) !== '' &&
         response.json.name.indexOf(cashRunScopePrefix_(jobResource)) === 0) {
       storedName = response.json.name;
     }
@@ -512,6 +536,13 @@ function cashFinalizeLocked_(customerId, expectedRequestId, executionState, exec
   if (String(expectedRequestId || '') !== '' && requestId !== String(expectedRequestId)) {
     return values;
   }
+  // **終わったと分かった実行にだけ締める**（§6.9 の 1）。`UNKNOWN`・`RUNNING` を
+  // 持って来た問い合わせは、ほかの問い合わせが `STARTING` から `RUNNING` に
+  // 立て直した行を失敗にしない。何も書かずに今の行を返す。
+  if (state === 'RUNNING' && String(executionState) !== 'SUCCEEDED' &&
+      String(executionState) !== 'FAILED') {
+    return values;
+  }
 
   var jobResource = cashProperty_(CASH_PROPERTIES_.JOB_RESOURCE);
   var jobOk = CASH_JOB_RESOURCE_PATTERN_.test(jobResource);
@@ -614,7 +645,10 @@ function cashStatusFinalize_(customerId, row) {
   } catch (error) {
     return {state: 'UNKNOWN'};
   }
-  cashRunCacheRemove_(customerId);
+  if (values && registrationTrim_(registrationNfkc_(values[7])) ===
+      registrationTrim_(registrationNfkc_(row.values[7]))) {
+    cashRunCacheRemove_(customerId);
+  }
   if (!values) return {state: 'UNKNOWN'};
   return cashStatusFromValues_(values);
 }
@@ -648,7 +682,12 @@ function cashStatus_(customerId) {
     } catch (error) {
       return {state: 'UNKNOWN'};
     }
-    cashRunCacheRemove_(wanted);
+    // **消すのは自分の実行のときだけ**（§6.9 の 7）。ほかの起動が H を
+    // 書き換えていたら、その起動のキャッシュを消さない。
+    if (settled && registrationTrim_(registrationNfkc_(settled[7])) ===
+        registrationTrim_(registrationNfkc_(cached.requestId))) {
+      cashRunCacheRemove_(wanted);
+    }
     if (!settled) return {state: 'UNKNOWN'};
     return cashStatusFromValues_(settled);
   }

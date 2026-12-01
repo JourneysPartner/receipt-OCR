@@ -1004,14 +1004,18 @@ function opsPrepareCashReceipts(options, apply) {
     report.plan.tab = 'CREATE';
   } else {
     var tabValues = [];
+    // **読めないタブを空と見なさない**（§6.9 の 4）。読めて、全部のマスが
+    // 空のときだけ `CREATE` にする。読めなければ `INVALID` で止める。
+    var tabReadable = true;
     try {
       tabValues = cashSheet.getDataRange().getValues();
     } catch (error) {
+      tabReadable = false;
       tabValues = [];
     }
     // **中身が全部空のタブは、見出しの無いタブとして作り直す**（§5.9 の 3）。
     // 前の準備がタブだけ作って落ちた形を、手で消さずに続けられるようにする。
-    var tabEmpty = true;
+    var tabEmpty = tabReadable;
     for (var rowIndex = 0; rowIndex < tabValues.length && tabEmpty; rowIndex += 1) {
       var tabRow = tabValues[rowIndex] || [];
       for (var columnIndex = 0; columnIndex < tabRow.length; columnIndex += 1) {
@@ -1021,7 +1025,10 @@ function opsPrepareCashReceipts(options, apply) {
         }
       }
     }
-    if (tabEmpty) {
+    if (!tabReadable) {
+      report.tab.state = 'INVALID';
+      report.plan.tab = 'INVALID';
+    } else if (tabEmpty) {
       report.tab.state = 'CREATE';
       report.plan.tab = 'CREATE';
     } else {

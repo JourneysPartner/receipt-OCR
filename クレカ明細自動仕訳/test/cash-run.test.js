@@ -852,4 +852,216 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(result.alreadyRegistered, true);
     assert.equal(result.monthFolders.length, 0);
   });
+
+  // cashrun 33: 締めは終わったと分かった実行にだけ書く（§6.9 の 1・S15）
+  test('cashrun 33: finalize never writes a RUNNING row on UNKNOWN or RUNNING', () => {
+    setup({cashRows: [rowValues({7: REQUEST, 8: EXEC, 10: 'RUNNING'})],
+      statusRows: [statusRow({5: 'done', 6: '成功1'})]});
+    const before = cashValues();
+    const unknown = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'UNKNOWN', EXEC]);
+    assert.equal(unknown[10], 'RUNNING');
+    assert.deepEqual(cashValues(), before);
+    assert.equal(gas.stubs.getWriteLog().length, 0);
+
+    const stillRunning = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'RUNNING', EXEC]);
+    assert.equal(stillRunning[10], 'RUNNING');
+    assert.deepEqual(cashValues(), before);
+    assert.equal(gas.stubs.getWriteLog().length, 0);
+  });
+
+  // cashrun 34: STARTING を running で 2 回締めても RUNNING のまま（§6.9 の 10(a)）
+  test('cashrun 34: a second UNKNOWN finalize keeps the lifted RUNNING row', () => {
+    setup({cashRows: [rowValues({7: REQUEST, 9: STARTED_AT, 10: 'STARTING'})],
+      statusRows: [statusRow({1: 'receipt-ocr-job-abc12:0', 5: 'running'})]});
+    const first = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'UNKNOWN', '']);
+    assert.equal(first[10], 'RUNNING');
+    assert.equal(first[8], JOB + '/executions/receipt-ocr-job-abc12');
+    gas.stubs.resetWriteLog();
+    const second = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'UNKNOWN', '']);
+    assert.equal(second[10], 'RUNNING');
+    assert.equal(cashValues()[1][10], 'RUNNING');
+    assert.equal(gas.stubs.getWriteLog().length, 0);
+  });
+
+  // cashrun 35: 知らない K は起動を拒む（§6.9 の 5・S17）
+  test('cashrun 35: an unknown K refuses the start with no fetch and no writes', () => {
+    ['running', 'PAUSED', 'UNKNOWN'].forEach((state) => {
+      setup({cashRows: [rowValues({7: REQUEST, 9: STARTED_AT, 10: state})]});
+      const before = cashValues();
+      const result = plainCall('startCashRun_', [CUSTOMER]);
+      assert.equal(result.ok, false, state);
+      assert.equal(result.code, 'CASH_ALREADY_RUNNING', state);
+      assert.deepEqual(cashValues(), before, state);
+      assert.equal(gas.stubs.getUrlFetchCalls().length, 0, state);
+    });
+  });
+
+  // cashrun 36: 10 分を過ぎた STARTING は先に締める（§6.9 の 2・10(i)・S16）
+  test('cashrun 36: an expired STARTING finalizes before the start in three ways', () => {
+    const now = Date.parse('2026-12-01T10:00:00+09:00');
+    const stale = new Date(now - 11 * 60000).toISOString();
+
+    // (1) まだ動いている → 譲る。起動の書き込みも fetch もしない。
+    setup({cashRows: [rowValues({7: REQUEST, 9: stale, 10: 'STARTING'})],
+      statusRows: [statusRow({5: 'running'})]});
+    setClock(now);
+    const refused = plainCall('startCashRun_', [CUSTOMER]);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, 'CASH_ALREADY_RUNNING');
+    assert.equal(runCalls().length, 0);
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 0);
+    assert.equal(cashValues()[1][7], REQUEST, 'no new request id was written');
+    assert.equal(cashValues()[1][10], 'RUNNING');
+    assert.equal(auditOf('CASH_RUN_START').length, 0);
+
+    // (2) done → DONE に締めてから起動する。
+    setup({cashRows: [rowValues({7: REQUEST, 9: stale, 10: 'STARTING'})],
+      statusRows: [statusRow({5: 'done', 6: '成功2'})]});
+    setClock(now);
+    gas.stubs.setUrlFetchHandler((request) => (request.method === 'POST' ?
+      {code: 200, body: {metadata: {name: EXEC}}} : {code: 200, body: {}}));
+    const done = plainCall('startCashRun_', [CUSTOMER]);
+    assert.equal(done.ok, true);
+    assert.equal(runCalls().length, 1);
+    assert.equal(cashValues()[1][10], 'RUNNING');
+    assert.notEqual(cashValues()[1][7], REQUEST);
+
+    // (3) 行なし → START_FAILED に締めてから起動する。
+    setup({cashRows: [rowValues({7: REQUEST, 9: stale, 10: 'STARTING'})]});
+    setClock(now);
+    gas.stubs.setUrlFetchHandler((request) => (request.method === 'POST' ?
+      {code: 200, body: {metadata: {name: EXEC}}} : {code: 200, body: {}}));
+    const noRow = plainCall('startCashRun_', [CUSTOMER]);
+    assert.equal(noRow.ok, true);
+    assert.equal(runCalls().length, 1);
+    assert.equal(cashValues()[1][10], 'RUNNING');
+  });
+
+  // cashrun 37: 入口を通してもキャッシュの状態は Sheets API を読まない（§6.9 の 3・10(c)）
+  test('cashrun 37: the status entry reads no Sheets and answers UNKNOWN from the cache', () => {
+    setup({cashRows: [rowValues({7: REQUEST, 8: EXEC, 9: STARTED_AT, 10: 'RUNNING'})]});
+    putCache(CUSTOMER, {name: EXEC, requestId: REQUEST, startedAt: STARTED_AT});
+    gas.stubs.setUrlFetchHandler(() => ({code: 200, body: {runningCount: 1}}));
+    gas.stubs.resetApiCallCounts();
+    gas.stubs.resetRoundTrips();
+
+    let result = plainCall('webAppCashStatus', [CUSTOMER]);
+    assert.equal(result.state, 'RUNNING');
+    let api = gas.stubs.getApiCallCounts();
+    assert.equal(api.get, 0);
+    assert.equal(api.batchGet, 0);
+    assert.equal(gas.stubs.roundTrips().rangeReads, 0);
+
+    gas.stubs.setUrlFetchHandler(() => ({code: 500, body: {}}));
+    gas.stubs.resetApiCallCounts();
+    gas.stubs.resetRoundTrips();
+    result = plainCall('webAppCashStatus', [CUSTOMER]);
+    assert.equal(result.state, 'UNKNOWN');
+    api = gas.stubs.getApiCallCounts();
+    assert.equal(api.get, 0);
+    assert.equal(api.batchGet, 0);
+    assert.equal(gas.stubs.roundTrips().rangeReads, 0);
+  });
+
+  // cashrun 38: STARTING の読み返しが合わなければ fetch しない（§6.9 の 10(d)）
+  test('cashrun 38: a mismatched STARTING readback stops before jobs.run', () => {
+    setup();
+    const values = gas.context.Sheets.Spreadsheets.Values;
+    const realGet = values.get;
+    values.get = function(spreadsheetId, a1, options) {
+      if (String(a1).indexOf('!H2:K2') >= 0) {
+        return {values: [['wrong-request-id', '', '', '']]};
+      }
+      return realGet.apply(this, arguments);
+    };
+    let result;
+    try {
+      result = plainCall('startCashRun_', [CUSTOMER]);
+    } finally {
+      values.get = realGet;
+    }
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'WRITE_VERIFY_FAILED');
+    assert.equal(runCalls().length, 0);
+    assert.equal(cashValues()[1][10], 'STARTING');
+  });
+
+  // cashrun 39: jobs.run の後の I・K が書けなくても ok:true・行は STARTING（§6.9 の 10(e)）
+  test('cashrun 39: a failed RUNNING write keeps the row STARTING and the cache', () => {
+    setup();
+    gas.stubs.setUrlFetchHandler((request) => (request.method === 'POST' ?
+      {code: 200, body: {metadata: {name: EXEC}}} : {code: 200, body: {}}));
+    gas.stubs.onValuesUpdate((body, spreadsheetId, a1) => {
+      if (String(a1).indexOf('!I2:K2') >= 0) throw new Error('write denied');
+    });
+    let result;
+    try {
+      result = plainCall('startCashRun_', [CUSTOMER]);
+    } finally {
+      gas.stubs.onValuesUpdate(null);
+    }
+    assert.equal(result.ok, true);
+    assert.equal(result.state, 'RUNNING');
+    assert.equal(runCalls().length, 1);
+    assert.equal(cashValues()[1][10], 'STARTING');
+    const cached = cacheValue(CUSTOMER);
+    assert.ok(cached);
+    assert.equal(cached.name, EXEC);
+  });
+
+  // cashrun 40: requestId の型が外れたら書かず fetch しない（§6.9 の 10(f)）
+  test('cashrun 40: an unshaped request id writes nothing and calls no job', () => {
+    setup();
+    const original = gas.context.CASH_RUN_REQUEST_ID_PATTERN_;
+    gas.context.CASH_RUN_REQUEST_ID_PATTERN_ = /^never-match-this$/;
+    const before = cashValues();
+    let result;
+    try {
+      result = plainCall('startCashRun_', [CUSTOMER]);
+    } finally {
+      gas.context.CASH_RUN_REQUEST_ID_PATTERN_ = original;
+    }
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CASH_START_FAILED');
+    assert.deepEqual(cashValues(), before);
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 0);
+  });
+
+  // cashrun 41: 担当のレビュー担当者でもオーナーでなければ起動できない（§6.9 の 10(g)）
+  test('cashrun 41: an assigned reviewer who is not the owner cannot start', () => {
+    setup();
+    masterSheet().getRange(2, 17).setValue(OTHER_USER);
+    gas.stubs.setActiveUser(OTHER_USER);
+    assert.throws(() => gas.call('webAppStartCashRun', [CUSTOMER]),
+      (error) => error && error.name === 'AuthorizationError');
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 0);
+  });
+
+  // cashrun 42: `..`・`?` を含む名前は API を呼ばず UNKNOWN（§6.9 の 6・10(j)）
+  test('cashrun 42: names with two dots or a query are UNKNOWN without any API call', () => {
+    setup();
+    const names = [
+      JOB + '/executions/..',
+      JOB + '/executions/abc?x',
+      'projects/fake-proj/locations/asia-northeast1/operations/..',
+      'projects/fake-proj/locations/asia-northeast1/operations/abc?x'
+    ];
+    names.forEach((name) => {
+      const result = plainCall('cashExecutionState_', [name, JOB]);
+      assert.equal(result.state, 'UNKNOWN', name);
+      assert.equal(result.executionName, '', name);
+    });
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 0);
+  });
+
+  // cashrun 43: bootstrap の鍵は正規化した小文字、2 行なら未登録（§6.9 の 8）
+  test('cashrun 43: bootstrap normalizes the key and hides a duplicated customer', () => {
+    setup({cashRows: [rowValues({0: 'ＣＵＳＴ-ＲＵＮ-０００１', 10: 'RUNNING'})]});
+    let result = plainCall('webAppBootstrap');
+    assert.deepEqual(result.customers[0].cash, {registered: true, state: 'RUNNING'});
+
+    setup({cashRows: [rowValues({10: 'RUNNING'}), rowValues({10: 'DONE'})]});
+    result = plainCall('webAppBootstrap');
+    assert.deepEqual(result.customers[0].cash, {registered: false, state: ''});
+  });
 };
