@@ -579,6 +579,14 @@ cashStatus_(customerId)               -> 状態（§6.4）
   - **確かめていないもの**: 押し直しは B が true の行で早く戻る道（§5.4 の 4.1）を通ったので、印（`appProperties`）で引き継ぐ道は本番では通っていない。Web アプリから印が見えるか（§5.9 の 4）は第 4 歩で確かめる。「現金レシート」タブの行と出納帳の中のタブは、返り値と置き場の一覧で確かめただけで、開いては見ていない。
   - 利用者の判断（12-01）: 今のメニューのマスターに同じテスト顧客のフォルダが残っていてよい（`SAME_FOLDER_IN_MENU_MASTER`）。
 
+### 13.4 第 3 歩（起動と状態）の実装と監査（2026-12-01）
+
+- 実装: go-job（OpenCode・`opencode-go/deepseek-v4.1-flash`）3 回（最初の実装 → 監査の直し → 小さい直し）。worktree のブランチ `go/cash-run`、コミットは `6bdc5b5` → `0b9fe98` → 最後の直し（§6.10）。
+- テスト（worktree。固定データが無いので 97 件は前から落ちる）: 始める前 2410/2507 → 2442/2541 → 2458/2555 → 最後 **2465/2562**（落ちる 97 件は毎回同じ。3 回とも Claude が sbx で流し直した）。足したのは `test/cash-run.test.js`（`cashrun 1〜50`）と `cash 52〜56`。変異 S1〜S19 は go-job の報告（Claude は流し直していない）。今あるテストで変えたのは、`phase0.test.js` のコードの数（74 → 78）・`webapp 02`（顧客の項目に `cash`）・`wsl 5`（入口 27 → 32）だけ。
+- 監査（Opus 5.5 xhigh）2 回: `6bdc5b5` C0・H1・M3・L6 → `0b9fe98` C0・H0・M1・L2。High と Medium は全部直した（§6.9・§6.10）。監査役は最初に 1 回止まり（600 秒進まず）、続きを頼んで完了した。最後の直し（§6.10 の Medium 1・Low 1）は小さく、形は監査が指定したものなので、Claude が本体の差分とテスト（`cashrun 44〜50`）を読んで閉じた。直さず記録したものは §6.9 の 11 の残りと §6.10 の 4。
+- Claude の判断（利用者に報告済み）: 状態の問い合わせの認可はオーナーだけ（Sheets API を呼ばないため。K-W1 で見直す）／出納帳と顧客の結び付き（印）の確かめは第 4 歩の後に決める／今あるテスト 2 本の期待値を変えた。
+- **まだしていないもの**: main への取り込み・`clasp push`・§9 の 4 の試し（`opsCashJobProbe` → `opsStartCashRun` → `opsCashStatus` → `opsCashLastRunShape` が `EXECUTION` を返すこと）。
+
 ### 13.2 本番への反映と試し
 
 - 2026-11-30 19:59 main `d8ce04e` を push。CI・Deploy to Cloud Run とも成功＝本番ジョブに入った。main でも pytest 1516 passed・1 xfailed、ruff 2 つ通過。
