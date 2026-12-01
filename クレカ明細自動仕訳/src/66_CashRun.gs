@@ -379,6 +379,12 @@ function cashStartLocked_(auth, customer, jobResource) {
     throw makeCatalogError_('REQUIRED_LOG_WRITE_FAILED');
   }
 
+  // **前の実行のキャッシュを消す**（§6.10 の 1）。監査の後・`STARTING` を書く直前。
+  // これをしないと、次の起動が `START_FAILED`・`CASH_START_UNCONFIRMED` で終わった
+  // とき、前の実行の名前が最長 1 時間キャッシュに残り、問い合わせのたびにロックと
+  // Sheets API の読みが走る（C11）。消せなくても進む（`cashRunCacheRemove_` の中で握る）。
+  cashRunCacheRemove_(String(customer.customerId));
+
   var startedAt = nowIso_();
   try {
     cashWriteValues_(spreadsheetId, rowNumber, 8,
@@ -474,10 +480,22 @@ function cashRunStatusHeaderMatches_(header) {
   return true;
 }
 
-/** 出納帳の「実行状況」を 1 回読む（Sheets API）。見出しが違う・読めないは空。 */
+/**
+ * 出納帳の「実行状況」を 1 回読む（§6.8 の 9・§6.10 の 2）。
+ * 出納帳が開けない・Sheets API の読みが投げた → `null`（締めない＝fail-closed）。
+ * タブが無い・見出しが違う → `[]`（行なし扱い）。**タブの有無は Sheets API でなく
+ * `SpreadsheetApp` で先に見る**（タブの無い新しい出納帳で永久に止まらないため）。
+ */
 function cashReadRunStatus_(cashbookId) {
   var id = String(cashbookId || '');
-  if (!CASH_ID_PATTERN_.test(id)) return [];
+  if (!CASH_ID_PATTERN_.test(id)) return null;
+  var sheet;
+  try {
+    sheet = SpreadsheetApp.openById(id).getSheetByName(CASH_RUN_STATUS_TAB_);
+  } catch (error) {
+    return null;
+  }
+  if (!sheet) return [];
   var values;
   try {
     var response = sheetsReadWithRetry_(function() {
@@ -490,7 +508,7 @@ function cashReadRunStatus_(cashbookId) {
     });
     values = response && response.values ? response.values : [];
   } catch (error) {
-    return [];
+    return null;
   }
   if (!values.length || !cashRunStatusHeaderMatches_(values[0])) return [];
   return values;
@@ -568,8 +586,15 @@ function cashFinalizeLocked_(customerId, expectedRequestId, executionState, exec
     setCell(8, String(executionName));
   }
 
-  var statusRow = cashRunStatusRow_(
-    cashReadRunStatus_(registrationTrim_(registrationNfkc_(values[3]))), requestId);
+  // **「実行状況」が読めないときは締めない**（§6.10 の 2）。出納帳が開けない・
+  // Sheets API の読みが投げたときは、次の問い合わせ・次の起動でやり直す。
+  // 例外は K=`RUNNING` で実行が `FAILED` と分かっているときだけ（タブが要らない）。
+  var statusValues = cashReadRunStatus_(registrationTrim_(registrationNfkc_(values[3])));
+  if (statusValues === null && !(state === 'RUNNING' &&
+      String(executionState) === 'FAILED')) {
+    return values;
+  }
+  var statusRow = statusValues ? cashRunStatusRow_(statusValues, requestId) : null;
   var runState = statusRow ? registrationTrim_(registrationNfkc_(statusRow[5])) : '';
 
   if (state === 'RUNNING') {

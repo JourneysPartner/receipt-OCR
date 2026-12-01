@@ -1064,4 +1064,231 @@ module.exports = ({test, assert, gas}) => {
     result = plainCall('webAppBootstrap');
     assert.deepEqual(result.customers[0].cash, {registered: false, state: ''});
   });
+
+  // cashrun 44: 起動が失敗しても前の実行のキャッシュは残らない（§6.10 の 1・3・S18）
+  test('cashrun 44: a failed or unconfirmed start leaves no earlier cache and reads nothing', () => {
+    setup({cashRows: [rowValues({7: OTHER_REQUEST, 9: STARTED_AT, 10: ''})]});
+    putCache(CUSTOMER, {name: EXEC, requestId: REQUEST, startedAt: STARTED_AT});
+    gas.stubs.setUrlFetchHandler((request) => (request.method === 'POST' ?
+      {code: 500, body: {}} :
+      {code: 200, body: {conditions: [{type: 'Completed', state: 'CONDITION_SUCCEEDED'}],
+        completionTime: '2026-12-01T09:30:00Z', taskCount: 1, succeededCount: 1}}));
+    const failed = plainCall('startCashRun_', [CUSTOMER]);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.code, 'CASH_START_FAILED');
+    assert.equal(runCalls().length, 1);
+    assert.equal(cacheValue(CUSTOMER), null, 'the earlier execution was forgotten');
+
+    gas.stubs.resetApiCallCounts();
+    gas.stubs.resetRoundTrips();
+    gas.stubs.getScriptLock().reset();
+    const status = plainCall('cashStatus_', [CUSTOMER]);
+    assert.equal(status.state, 'START_FAILED');
+    const api = gas.stubs.getApiCallCounts();
+    assert.equal(api.batchGet, 0);
+    assert.equal(api.get, 0);
+    assert.equal(gas.stubs.getScriptLock().tryCount, 0);
+    assert.equal(getCalls().length, 0, 'no execution is asked about');
+
+    setup({cashRows: [rowValues({7: OTHER_REQUEST, 9: STARTED_AT, 10: ''})]});
+    putCache(CUSTOMER, {name: EXEC, requestId: REQUEST, startedAt: STARTED_AT});
+    gas.stubs.setUrlFetchHandler(() => ({throw: true}));
+    const unconfirmed = plainCall('startCashRun_', [CUSTOMER]);
+    assert.equal(unconfirmed.ok, false);
+    assert.equal(unconfirmed.code, 'CASH_START_UNCONFIRMED');
+    assert.equal(runCalls().length, 1);
+    assert.equal(cacheValue(CUSTOMER), null);
+
+    // キャッシュの削除が投げても、起動の結果は変えない（§6.10 の 1）。
+    setup();
+    gas.stubs.setScriptCacheFailures({remove: ['denied']});
+    gas.stubs.setUrlFetchHandler(() => ({code: 500, body: {}}));
+    const swallowed = plainCall('startCashRun_', [CUSTOMER]);
+    assert.equal(swallowed.ok, false);
+    assert.equal(swallowed.code, 'CASH_START_FAILED');
+  });
+
+  // cashrun 45: 起動が通ればキャッシュは新しい実行に入れ替わる（§6.10 の 1）
+  test('cashrun 45: a successful start replaces the earlier cache with the new run', () => {
+    setup({cashRows: [rowValues({7: OTHER_REQUEST, 9: STARTED_AT, 10: ''})]});
+    putCache(CUSTOMER, {name: EXEC, requestId: REQUEST, startedAt: STARTED_AT});
+    gas.stubs.setUrlFetchHandler((request) => (request.method === 'POST' ?
+      {code: 200, body: {metadata: {name: EXEC}}} : {code: 200, body: {}}));
+    const started = plainCall('startCashRun_', [CUSTOMER]);
+    assert.equal(started.ok, true);
+    const cached = cacheValue(CUSTOMER);
+    assert.ok(cached);
+    assert.equal(cached.name, EXEC);
+    assert.notEqual(cached.requestId, REQUEST);
+    assert.equal(cached.requestId, cashValues()[1][7]);
+  });
+
+  // cashrun 46: 「実行状況」が読めないと 10 分過ぎの STARTING を締めない（§6.10 の 2）
+  test('cashrun 46: an unreadable status tab refuses an expired STARTING start', () => {
+    const now = Date.parse('2026-12-01T10:00:00+09:00');
+    const stale = new Date(now - 11 * 60000).toISOString();
+    setup({cashRows: [rowValues({7: REQUEST, 9: stale, 10: 'STARTING'})],
+      statusRows: [statusRow({5: 'done', 6: '成功1'})]});
+    setClock(now);
+    const values = gas.context.Sheets.Spreadsheets.Values;
+    const realGet = values.get;
+    values.get = function(spreadsheetId, a1) {
+      if (String(a1).indexOf('実行状況') >= 0) throw new Error('read denied');
+      return realGet.apply(this, arguments);
+    };
+    const before = cashValues();
+    let refused;
+    try {
+      refused = plainCall('startCashRun_', [CUSTOMER]);
+    } finally {
+      values.get = realGet;
+    }
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, 'CASH_ALREADY_RUNNING');
+    assert.deepEqual(cashValues(), before);
+    assert.equal(gas.stubs.getWriteLog().length, 0);
+    assert.equal(runCalls().length, 0);
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 0);
+    restoreClock();
+  });
+
+  // cashrun 47: 「実行状況」が読めない間は締めず、読めた次の回に締める（§6.10 の 2）
+  test('cashrun 47: an unreadable status tab pauses a RUNNING close until the next call', () => {
+    setup({cashRows: [rowValues({7: REQUEST, 8: EXEC, 9: STARTED_AT, 10: 'RUNNING'})],
+      statusRows: [statusRow({5: 'done', 6: '成功1'})]});
+    const values = gas.context.Sheets.Spreadsheets.Values;
+    const realGet = values.get;
+    values.get = function(spreadsheetId, a1) {
+      if (String(a1).indexOf('実行状況') >= 0) throw new Error('read denied');
+      return realGet.apply(this, arguments);
+    };
+    const before = cashValues();
+    let paused;
+    try {
+      paused = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'SUCCEEDED', EXEC]);
+    } finally {
+      values.get = realGet;
+    }
+    assert.equal(paused[10], 'RUNNING');
+    assert.deepEqual(cashValues(), before);
+    assert.equal(gas.stubs.getWriteLog().length, 0);
+
+    const closed = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'SUCCEEDED', EXEC]);
+    assert.equal(closed[10], 'DONE');
+    assert.equal(closed[11], '成功1');
+
+    // 出納帳が開けないときも書かない（fail-closed）。
+    setup({cashRows: [rowValues({3: 'cashrun-book-missing', 7: REQUEST, 8: EXEC,
+      9: STARTED_AT, 10: 'RUNNING'})]});
+    const unopenableBefore = cashValues();
+    const unopenable = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'SUCCEEDED', EXEC]);
+    assert.equal(unopenable[10], 'RUNNING');
+    assert.deepEqual(cashValues(), unopenableBefore);
+    assert.equal(gas.stubs.getWriteLog().length, 0);
+  });
+
+  // cashrun 48: 実行が FAILED なら「実行状況」が読めなくても締める（§6.10 の 2）
+  test('cashrun 48: a failed execution settles even when the status tab cannot be read', () => {
+    setup({cashRows: [rowValues({7: REQUEST, 8: EXEC, 9: STARTED_AT, 10: 'RUNNING'})]});
+    const values = gas.context.Sheets.Spreadsheets.Values;
+    const realGet = values.get;
+    values.get = function(spreadsheetId, a1) {
+      if (String(a1).indexOf('実行状況') >= 0) throw new Error('read denied');
+      return realGet.apply(this, arguments);
+    };
+    let failed;
+    try {
+      failed = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'FAILED', EXEC]);
+    } finally {
+      values.get = realGet;
+    }
+    assert.equal(failed[10], 'FAILED');
+    assert.equal(failed[11], '記帳が途中で止まりました。出納帳を確かめてください');
+    assert.equal(cashValues()[1][10], 'FAILED');
+
+    setup({cashRows: [rowValues({3: 'cashrun-book-missing', 7: REQUEST, 8: EXEC,
+      9: STARTED_AT, 10: 'RUNNING'})]});
+    const unopenable = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'FAILED', EXEC]);
+    assert.equal(unopenable[10], 'FAILED');
+    assert.equal(cashValues()[1][10], 'FAILED');
+  });
+
+  // cashrun 49: タブの無い出納帳は「行なし」で、締めて起動できる（§6.10 の 2・3）
+  test('cashrun 49: a cashbook without the status tab closes a stale STARTING and starts', () => {
+    const now = Date.parse('2026-12-01T10:00:00+09:00');
+    const stale = new Date(now - 11 * 60000).toISOString();
+    setup({cashRows: [rowValues({7: REQUEST, 9: stale, 10: 'STARTING'})]});
+    setClock(now);
+    gas.stubs.getSpreadsheet(BOOK).deleteSheet(bookSheet());
+    gas.stubs.resetApiCallCounts();
+    const closed = plainCall('cashFinalizeLocked_', [CUSTOMER, REQUEST, 'UNKNOWN', '']);
+    assert.equal(closed[10], 'START_FAILED');
+    assert.equal(closed[11], '起動を確かめられませんでした');
+    // 出納帳の A:M と K の読み返しだけ。タブの有無は Sheets API で見ない。
+    assert.equal(gas.stubs.getApiCallCounts().batchGet, 2);
+
+    setCashRows([rowValues({7: REQUEST, 9: stale, 10: 'STARTING'})]);
+    gas.stubs.setUrlFetchHandler((request) => (request.method === 'POST' ?
+      {code: 200, body: {metadata: {name: EXEC}}} : {code: 200, body: {}}));
+    const started = plainCall('startCashRun_', [CUSTOMER]);
+    assert.equal(started.ok, true);
+    assert.equal(runCalls().length, 1);
+    assert.equal(cashValues()[1][10], 'RUNNING');
+    restoreClock();
+  });
+
+  // cashrun 50: 起動の中の締めが投げる・null を返す → 拒む（§6.9 の 2・§6.10 の 2）
+  test('cashrun 50: a throwing or empty finalize inside a start refuses without writes', () => {
+    const now = Date.parse('2026-12-01T10:00:00+09:00');
+    const stale = new Date(now - 11 * 60000).toISOString();
+    const values = gas.context.Sheets.Spreadsheets.Values;
+    const realGet = values.get;
+    let reads = 0;
+
+    setup({cashRows: [rowValues({7: REQUEST, 9: stale, 10: 'STARTING'})],
+      statusRows: [statusRow({5: 'done', 6: '成功1'})]});
+    setClock(now);
+    values.get = function(spreadsheetId, a1) {
+      if (String(a1).indexOf('現金レシート') >= 0) {
+        reads += 1;
+        if (reads >= 2) throw new Error('read denied');
+      }
+      return realGet.apply(this, arguments);
+    };
+    let thrownRefused;
+    try {
+      thrownRefused = plainCall('startCashRun_', [CUSTOMER]);
+    } finally {
+      values.get = realGet;
+    }
+    assert.equal(thrownRefused.ok, false);
+    assert.equal(thrownRefused.code, 'CASH_ALREADY_RUNNING');
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 0);
+    assert.equal(cashValues()[1][10], 'STARTING');
+
+    setup({cashRows: [rowValues({7: REQUEST, 9: stale, 10: 'STARTING'})]});
+    setClock(now);
+    reads = 0;
+    values.get = function(spreadsheetId, a1) {
+      if (String(a1).indexOf('現金レシート') >= 0) {
+        reads += 1;
+        if (reads >= 2) {
+          const response = realGet.apply(this, arguments);
+          return {values: (response.values || []).slice(0, 1)};
+        }
+      }
+      return realGet.apply(this, arguments);
+    };
+    let emptyRefused;
+    try {
+      emptyRefused = plainCall('startCashRun_', [CUSTOMER]);
+    } finally {
+      values.get = realGet;
+    }
+    assert.equal(emptyRefused.ok, false);
+    assert.equal(emptyRefused.code, 'CASH_ALREADY_RUNNING');
+    assert.equal(runCalls().length, 0);
+    assert.equal(cashValues()[1][10], 'STARTING');
+    restoreClock();
+  });
 };
