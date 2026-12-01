@@ -1116,4 +1116,52 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(result.code, 'WRITE_VERIFY_FAILED');
     assert.equal(copyOps().length, 0);
   });
+
+  // cash 52: D が空でも、印のある出納帳は汚れた雛形から引き継ぐ（§5.9 の 5）
+  test('cash 52: a retry with D empty inherits a marked cashbook despite a dirty template', () => {
+    const world = setup({
+      cashbookNames: [BOOK_NAME],
+      templateSheets: [
+        {name: INPUT_SHEET, values: [['h1'], ['', ''], ['', ''], ['', '']],
+          maxRows: 20, maxColumns: 5},
+        {name: '取込用', values: [['取込A']], maxRows: 10, maxColumns: 5},
+        {name: '処理管理', values: [['管理'], ['残り']], maxRows: 10},
+        {name: 'AI詳細ログ', values: [['ログ']], maxRows: 10}
+      ]
+    });
+    const bookId = world.bookIds[0];
+    markCashbook(bookId, CUSTOMER_A);
+    appendCashRow([CUSTOMER_A, false, CASH_A, '', YEAR, OWNER, '2026-01-01T00:00:00+09:00',
+      '', '', '', '', '', '']);
+    const result = register(world);
+    assert.equal(result.ok, true);
+    assert.equal(copyOps().length, 0);
+    assert.equal(editorAdds().length, 1);
+    const row = cashRow(CUSTOMER_A);
+    assert.equal(String(row.values[3]), String(bookId));
+    assert.equal(row.values[1], true);
+  });
+
+  // cash 53: 準備の見出しの読み返しが合わないときは早く戻る（§5.9 の 5）
+  test('cash 53: prepare stops early when the header readback does not match', () => {
+    setup({cashTab: false, noCashProps: true});
+    const values = gas.context.Sheets.Spreadsheets.Values;
+    const realUpdate = values.update;
+    values.update = function(body, spreadsheetId, a1, options) {
+      if (String(a1).indexOf('!A1:M1') >= 0) return {updatedCells: 13};
+      return realUpdate.apply(this, arguments);
+    };
+    let result;
+    try {
+      result = plainCall('opsPrepareCashReceipts', [prepareOptions(), true]);
+    } finally {
+      values.update = realUpdate;
+    }
+    assert.equal(result.applied, false);
+    assert.equal(result.stoppedBy, 'CASH_TAB_INVALID');
+    assert.equal(result.tab.headerMatches, false);
+    assert.equal(result.changes, 1);
+    assert.ok(cashSheet(), 'the tab itself remains for a retry');
+    assert.equal(gas.stubs.getPropertyWrites().length, 0);
+  });
 };

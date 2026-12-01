@@ -109,7 +109,15 @@ const ERROR_CATALOG = Object.freeze({
   CASHBOOK_SHARE_FAILED: errorCatalogEntry_('現金出納帳をサービスアカウントと共有できない', false,
     'システム管理者', null, '出納帳の共有を確かめ、サービスアカウントを編集者として足す'),
   CASHBOOK_COPY_FAILED: errorCatalogEntry_('現金出納帳を写せない、または置き場を読めない', false,
-    'システム管理者', null, '置き場を確かめ、雛形から写せる状態にしてから登録する')
+    'システム管理者', null, '置き場を確かめ、雛形から写せる状態にしてから登録する'),
+  CASH_NOT_REGISTERED: errorCatalogEntry_('現金レシートが登録されていない、または無効', false,
+    'システム管理者', null, '設定の「現金レシートの登録」で登録してから記帳する'),
+  CASH_ALREADY_RUNNING: errorCatalogEntry_('現金レシートの記帳が起動中・記帳中、または状態を確かめられない', false,
+    'システム管理者', null, '記帳が終わってから、もう一度実行する。出納帳の「実行状況」を確かめる'),
+  CASH_START_FAILED: errorCatalogEntry_('現金レシートの記帳の起動が拒まれた', false,
+    'システム管理者', null, 'オーナーのアカウントの権限と、Cloud Run Admin API が有効かを確かめる'),
+  CASH_START_UNCONFIRMED: errorCatalogEntry_('現金レシートの記帳の起動の返事が受け取れなかった、または読めなかった', false,
+    'システム管理者', null, '出納帳の「実行状況」と状態を確かめる。二重に起動しない（送り直さない）')
 });
 
 /** エラーカタログのコードを正本として保持する基底例外。 */

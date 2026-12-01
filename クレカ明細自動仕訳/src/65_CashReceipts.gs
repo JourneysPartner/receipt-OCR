@@ -130,10 +130,12 @@ function cashRows_() {
  */
 function cashRowsFresh_() {
   var sheet = requireSheet_(masterSpreadsheet_(), CASH_SHEET_NAME_);
-  var response = registrationValuesGet_(sheet.getParent().getId(),
-    quoteSheetName_(sheet.getName()) + '!A:M',
-    {valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'SERIAL_NUMBER',
-      majorDimension: 'ROWS'});
+  var response = sheetsReadWithRetry_(function() {
+    return registrationValuesGet_(sheet.getParent().getId(),
+      quoteSheetName_(sheet.getName()) + '!A:M',
+      {valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'SERIAL_NUMBER',
+        majorDimension: 'ROWS'});
+  });
   var values = response && response.values ? response.values : [];
   if (!values.length || !cashHeaderMatches_(values[0])) {
     throw cashError_('CASH_TAB_INVALID');
@@ -1001,15 +1003,33 @@ function opsPrepareCashReceipts(options, apply) {
     report.tab.state = 'CREATE';
     report.plan.tab = 'CREATE';
   } else {
-    var header = [];
+    var tabValues = [];
     try {
-      header = cashSheet.getDataRange().getValues()[0] || [];
+      tabValues = cashSheet.getDataRange().getValues();
     } catch (error) {
-      header = [];
+      tabValues = [];
     }
-    report.tab.headerMatches = cashHeaderMatches_(header);
-    report.tab.state = report.tab.headerMatches ? 'EXISTS' : 'INVALID';
-    report.plan.tab = report.tab.state;
+    // **中身が全部空のタブは、見出しの無いタブとして作り直す**（§5.9 の 3）。
+    // 前の準備がタブだけ作って落ちた形を、手で消さずに続けられるようにする。
+    var tabEmpty = true;
+    for (var rowIndex = 0; rowIndex < tabValues.length && tabEmpty; rowIndex += 1) {
+      var tabRow = tabValues[rowIndex] || [];
+      for (var columnIndex = 0; columnIndex < tabRow.length; columnIndex += 1) {
+        if (registrationTrim_(registrationNfkc_(tabRow[columnIndex])) !== '') {
+          tabEmpty = false;
+          break;
+        }
+      }
+    }
+    if (tabEmpty) {
+      report.tab.state = 'CREATE';
+      report.plan.tab = 'CREATE';
+    } else {
+      var header = tabValues[0] || [];
+      report.tab.headerMatches = cashHeaderMatches_(header);
+      report.tab.state = report.tab.headerMatches ? 'EXISTS' : 'INVALID';
+      report.plan.tab = report.tab.state;
+    }
   }
 
   var conflicts = Object.keys(report.plan).filter(function(key) {
@@ -1058,7 +1078,8 @@ function opsPrepareCashReceipts(options, apply) {
   var changes = 0;
   // **タブ（作る・幅・flush・見出し・読み返し）→ プロパティ**（§5.8 の 3）。
   if (report.plan.tab === 'CREATE') {
-    var sheet = master.insertSheet(CASH_SHEET_NAME_);
+    var sheet = master.getSheetByName(CASH_SHEET_NAME_);
+    if (!sheet) sheet = master.insertSheet(CASH_SHEET_NAME_);
     ensureSheetWidth_(sheet, CASH_HEADERS_.length);
     // 作ったタブを確定させてから Sheets API で見出しを書く（47・48 と同じ順）。
     SpreadsheetApp.flush();

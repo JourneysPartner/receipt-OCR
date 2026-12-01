@@ -28,6 +28,7 @@ class GasHarness {
       CacheService: stubs.CacheService,
       MailApp: stubs.MailApp,
       HtmlService: stubs.HtmlService,
+      UrlFetchApp: stubs.UrlFetchApp,
       ...options.globals
     });
   }

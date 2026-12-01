@@ -269,12 +269,36 @@ function webAppBootstrap() {
     getAuthorizedCustomers(scope.userEmail).forEach(function(customer) {
       importableById[String(customer.customerId)] = true;
     });
+    // 現金レシートの登録状態（「現金レシート」タブを 1 回だけ読む＝§6.8 の 11）。
+    // タブが無い・見出しが違う・読めないときは全員 `registered:false` にして、
+    // 今の画面のまま動かす。ID・execution・結果の文は入れない。
+    var cashById = Object.create(null);
+    try {
+      cashRows_().forEach(function(row) {
+        var key = String(row.values[0] === null || row.values[0] === undefined ? '' :
+          row.values[0]).trim().toLowerCase();
+        if (!key) return;
+        cashById[key] = {
+          registered: cashTruthy_(row.values[1]) &&
+            String(row.values[2] === null || row.values[2] === undefined ? '' :
+              row.values[2]).trim() !== '' &&
+            String(row.values[3] === null || row.values[3] === undefined ? '' :
+              row.values[3]).trim() !== '',
+          state: String(row.values[10] === null || row.values[10] === undefined ? '' :
+            row.values[10])
+        };
+      });
+    } catch (ignored) {
+      cashById = Object.create(null);
+    }
     var customers = scope.customers.map(function(customer) {
       return {
         customerId: customer.customerId,
         customerName: customer.customerName,
         customerCategory: customer.customerCategory,
-        canImport: Boolean(importableById[String(customer.customerId)])
+        canImport: Boolean(importableById[String(customer.customerId)]),
+        cash: cashById[String(customer.customerId).toLowerCase()] ||
+          {registered: false, state: ''}
       };
     });
     customers.sort(function(a, b) {
@@ -360,6 +384,90 @@ function webAppRegisterCustomer(request) {
   return webAppInvoke_(function() {
     authorizeOwner('WEBAPP:顧客の登録');
     return registerCustomer_(request);
+  });
+}
+
+/**
+ * 現金レシートの登録の下調べ（§6.8 の 11）。Drive を読むだけで何も書かない。
+ * `cashFolderId` は次の登録の要求に要るが、登録はサーバーで確かめ直す。
+ */
+function webAppCashRegistrationInspect(customerId, pick) {
+  return webAppInvoke_(function() {
+    authorizeOwner('WEBAPP:現金レシートの下調べ');
+    loadSettingsFromProperties();
+    var readiness = cashReadiness_();
+    if (!readiness.ready) {
+      return {status: 'STOPPED', code: 'CASH_NOT_READY', missing: readiness.missing};
+    }
+    var customer;
+    try {
+      customer = getCustomerById(String(customerId));
+    } catch (error) {
+      return {status: 'STOPPED', code: 'CASH_NOT_READY'};
+    }
+    if (customer.isActive !== true) {
+      return {status: 'STOPPED', code: 'CASH_NOT_READY'};
+    }
+    if (customer.customerCategory !== CUSTOMER_CATEGORY.INDIVIDUAL) {
+      return {status: 'STOPPED', code: 'CASH_CORPORATE_UNSUPPORTED'};
+    }
+    var resolved = cashResolveFolder_(customer, pick === undefined ? null : pick);
+    if (resolved.status === 'READY') {
+      var registered = false;
+      try {
+        var row = cashRowFor_(String(customerId));
+        registered = Boolean(row && cashTruthy_(row.values[1]) &&
+          String(row.values[2] === null || row.values[2] === undefined ? '' :
+            row.values[2]).trim() !== '' &&
+          String(row.values[3] === null || row.values[3] === undefined ? '' :
+            row.values[3]).trim() !== '');
+      } catch (ignored) {
+        registered = false;
+      }
+      return {status: 'READY', cashFolderId: resolved.cashFolderId, name: resolved.name,
+        monthFolders: (resolved.monthFolders || []).slice(),
+        cashbookName: cashbookName_(customer), alreadyRegistered: registered};
+    }
+    if (resolved.status === 'NEED_CHOICE') {
+      return {status: 'NEED_CHOICE', choices: (resolved.choices || []).map(function(choice) {
+        return {id: choice.id, name: choice.name};
+      })};
+    }
+    return {status: 'STOPPED', code: resolved.code,
+      childNames: (resolved.childNames || []).slice()};
+  });
+}
+
+/** 現金レシートの登録。中で `authorizeOwner` を通る。 */
+function webAppRegisterCashReceipts(request) {
+  return webAppInvoke_(function() {
+    return registerCashReceipts_(request);
+  });
+}
+
+/** 現金レシートの一覧（数え）。担当の顧客だけ。 */
+function webAppCashOverview(customerId) {
+  return webAppInvoke_(function() {
+    webAppAuthorizeCustomer_(customerId, CASH_RUN_OPERATION_.OVERVIEW);
+    return cashOverview_(String(customerId));
+  });
+}
+
+/** 現金レシートの記帳の状態。担当の顧客だけ。 */
+function webAppCashStatus(customerId) {
+  return webAppInvoke_(function() {
+    webAppAuthorizeCustomer_(customerId, CASH_RUN_OPERATION_.STATUS);
+    return cashStatus_(String(customerId));
+  });
+}
+
+/**
+ * 現金レシートの記帳を始める。**引数は顧客 ID だけ**（フォルダ・出納帳・ジョブ名を
+ * 受け取らない＝C7）。中で `authorizeOwner` を通る。
+ */
+function webAppStartCashRun(customerId) {
+  return webAppInvoke_(function() {
+    return startCashRun_(String(customerId));
   });
 }
 

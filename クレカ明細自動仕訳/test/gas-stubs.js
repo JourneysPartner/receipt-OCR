@@ -1574,8 +1574,58 @@ function createGasStubs() {
     }
   };
 
+  // UrlFetchApp（Cloud Run Admin API の偽物）。呼出しを全部記録し、URL と method
+  // ごとに返事を仕込める。投げさせられる。`reset()` で空になる。
+  const FAKE_OAUTH_TOKEN_ = 'fake-oauth-token-value';
+  const urlFetchCalls = [];
+  const urlFetchResponses = [];
+  let urlFetchHandler = null;
+  const urlFetchResponse = (code, body) => {
+    const text = body === undefined || body === null ?
+      '' : (typeof body === 'string' ? body : JSON.stringify(body));
+    return {
+      getResponseCode: () => Number(code === undefined || code === null ? 200 : code),
+      getContentText: () => text,
+      getHeaders: () => ({'Content-Type': 'application/json'})
+    };
+  };
+  const nextUrlFetchResponse = (request) => {
+    if (!urlFetchResponses.length) return null;
+    const head = urlFetchResponses[0];
+    if (head.url !== undefined && String(head.url) !== request.url) return null;
+    if (head.method !== undefined && String(head.method).toUpperCase() !== request.method) return null;
+    urlFetchResponses.shift();
+    return head;
+  };
+  const UrlFetchApp = {
+    fetch(url, params) {
+      const request = {
+        url: String(url),
+        method: String((params && params.method) || 'get').toUpperCase(),
+        payload: params && params.payload !== undefined ? String(params.payload) : null,
+        headers: Object.assign({}, (params && params.headers) || {}),
+        contentType: params && params.contentType !== undefined ?
+          String(params.contentType) : null,
+        muteHttpExceptions: Boolean(params && params.muteHttpExceptions)
+      };
+      urlFetchCalls.push(request);
+      const queued = nextUrlFetchResponse(request);
+      if (queued) {
+        if (queued.throw === true) throw new Error('UrlFetchApp failed');
+        return urlFetchResponse(queued.code, queued.body);
+      }
+      if (urlFetchHandler) {
+        const next = urlFetchHandler(request) || {};
+        if (next.throw === true) throw new Error('UrlFetchApp failed');
+        return urlFetchResponse(next.code, next.body);
+      }
+      return urlFetchResponse(200, '{}');
+    }
+  };
+
   // 時間主導トリガー。実GASの ScriptApp のうち、取込の定期実行に使う分だけ。
   const ScriptApp = {
+    getOAuthToken: () => FAKE_OAUTH_TOKEN_,
     newTrigger(handler) {
       return {
         timeBased() {
@@ -1741,6 +1791,24 @@ function createGasStubs() {
     getScriptCacheEntries() {
       return Object.fromEntries(Array.from(scriptCacheValues, ([key, item]) => [key, item.value]));
     },
+    /** UrlFetchApp の記録（呼ばれた順）。 */
+    getUrlFetchCalls() {
+      return urlFetchCalls.map((call) => Object.assign({}, call,
+        {headers: Object.assign({}, call.headers)}));
+    },
+    resetUrlFetch() {
+      urlFetchCalls.length = 0;
+      urlFetchResponses.length = 0;
+      urlFetchHandler = null;
+    },
+    /** 返事を順に仕込む。`{url, method, code, body}` か `{throw: true}`。 */
+    setUrlFetchResponses(list) {
+      urlFetchResponses.length = 0;
+      (list || []).forEach((item) => urlFetchResponses.push(Object.assign({}, item)));
+    },
+    /** URL と method を見て返事を決める関数（`(request) => {code, body}`）。 */
+    setUrlFetchHandler(fn) { urlFetchHandler = typeof fn === 'function' ? fn : null; },
+    getFakeOAuthToken: () => FAKE_OAUTH_TOKEN_,
     setSleepHook(fn) { sleepHook = typeof fn === 'function' ? fn : null; },
     setClearContentIgnored(value) { clearContentIgnored = Boolean(value); },
     getSleepCalls() { return sleepCalls.slice(); },
@@ -1767,10 +1835,10 @@ function createGasStubs() {
     roundTrips() { return {rangeReads: roundTrips.rangeReads, rangeWrites: roundTrips.rangeWrites, flushes: roundTrips.flushes}; },
     resetRoundTrips() { roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; },
     resetApiCallCounts() { apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; },
-    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; }
+    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; }
   };
   return {Utilities, SpreadsheetApp, Sheets, DriveApp, Drive, Logger, LockService, Session,
-    PropertiesService, CacheService, ScriptApp, MailApp, HtmlService, control};
+    PropertiesService, CacheService, ScriptApp, MailApp, HtmlService, UrlFetchApp, control};
 }
 
 module.exports = {createUtilitiesStub, createGasStubs, columnToNumber, numberToColumn, parseA1};
