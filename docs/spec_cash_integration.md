@@ -1,6 +1,6 @@
 # 現金レシートの記帳をクレカの画面に統合する 第 1 段 仕様・設計
 
-版 1.7（1.4〜1.6 は第 1 歩の監査の直し＝§4.6〜§4.8。1.7 は第 2 歩の依頼の前に、今のコードと照らして §5 の細部を足しただけ＝§5.7）。もとは 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
+版 2.0（2.0 は第 3 歩の依頼の前に、今のコードと照らして §6 の細部を足しただけ＝§6.8。1.8・1.9 は第 2 歩の監査の直しと記録＝§5.8・§5.9・§13.3。1.4〜1.6 は第 1 歩の監査の直し＝§4.6〜§4.8。1.7 は第 2 歩の依頼の前に、今のコードと照らして §5 の細部を足しただけ＝§5.7）。もとは 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
 
 対象は 2 つ: 直下 `src/`（Python の Cloud Run Job＝レシート OCR）と `クレカ明細自動仕訳/src/`（GAS の Web アプリ）。
 
@@ -400,6 +400,69 @@ cashStatus_(customerId)               -> 状態（§6.4）
 5. **本番の試しで確かめるもの**（第 3 歩の `clasp push` の後、画面を作る前に `clasp run-function` で）: (a) 最初の返事の `metadata.name` (b) Web アプリの GAS のプロジェクトのままで 200 が返るか。API が有効でないという 403 なら、その文に出るプロジェクトで Cloud Run Admin API を有効にする（利用者の操作） (c) 今のメニューと同じくコンテナ名を省いて通るか。通らなければ、準備の関数がジョブの `template.template.containers[0].name` を読んでプロパティに持つ。
 6. **`env` の混ぜ方**: 「Will be merged with existing env for override.」＝送った 6 つだけが変わり、ほか（`READ_WORKERS` など）はジョブの設定のまま。ジョブそのものの設定は変わらない。
 
+### 6.8 細部（2.0 で足した。今のコードに合わせた Claude の判断。決定は変えていない）
+
+§6.1〜§6.7 と食い違うところは、この節を正とする。
+
+1. **第 3 歩で変えるファイル**: 新しい `src/66_CashRun.gs`（起動・状態・数え。`65_CashReceipts.gs` は 1100 行を超えたので分ける）／`src/65_CashReceipts.gs`（下の 14 だけ）／`src/80_WebApp.gs`（入口 5 つと bootstrap の `cash`。足すだけ）／`src/appsscript.json`（`oauthScopes` の最後に §6.1 の 2 つを足す。今ある 5 つは順も文字も変えない）／`src/06_ErrorCatalog.gs`（コード 4 つ）／`design_document.md` のエラーの表／新しい `test/cash-run.test.js`／`test/gas-stubs.js`・`test/gas-harness.js`（足すだけ）／`test/phase0.test.js`（コードの数 74 → 78 と一覧だけ）。`81_WebAppUi.html` は第 4 歩なので触らない。
+2. **定数**（`66_CashRun.gs`）: `CASH_RUN_API_BASE_ = 'https://run.googleapis.com/v2/'`／`CASH_RUN_STATUS_TAB_ = '実行状況'`／`CASH_RUN_STATUS_HEADERS_`＝`claimId`・`execution`・`requestId`・`startedAt`・`heartbeatAt`・`state`・`summary`・`finishedAt`（ジョブの `RUN_LOCK_HEADERS` と同じ）／`CASH_RUN_STARTING_TTL_MS_ = 600000`／`CASH_RUN_CACHE_PREFIX_ = 'CASH_RUN_V1_'`・`CASH_RUN_CACHE_SECONDS_ = 3600`／`CASH_RUN_REQUEST_ID_PATTERN_ = /^[0-9a-f-]{36}$/`・`CASH_RUN_LABEL_PATTERN_ = /^[A-Za-z0-9_-]{0,40}$/`（ジョブの `config.py` と同じ）／`CASH_RUN_EXECUTION_PATTERN_ = /^projects\/[^\/]+\/locations\/[^\/]+\/jobs\/[^\/]+\/executions\/[^\/]+$/`／`CASH_RUN_OPERATION_PATTERN_ = /^projects\/[^\/]+\/locations\/[^\/]+\/operations\/[^\/]+$/`／`CASH_RUN_SHORT_NAME_PATTERN_ = /^[a-z0-9][a-z0-9-]{0,62}$/`／数えの上限 `CASH_OVERVIEW_MAX_FOLDERS_ = 100`・`CASH_OVERVIEW_MAX_FILES_ = 3000`／`CASH_OVERVIEW_MIMES_`＝`image/jpeg`・`image/png`・`application/pdf`／`CASH_OVERVIEW_DONE_PREFIXES_`＝`[済]`・`【済】`・`【重複】`／`CASH_RUN_OPERATION_`＝`START: 'WEBAPP:現金レシートの記帳'`・`STATUS: 'WEBAPP:現金レシートの状態'`・`OVERVIEW: 'WEBAPP:現金レシートの一覧'`・`START_OPS: 'OPS:現金レシートの記帳'`。今の時刻は `apiClockNow_()`（テストで差し替えられる）、書く時刻は `nowIso_()`。
+3. **コード**（`ERROR_CATALOG` にふつうの項目として足す。`phase0.test.js` は 74 → 78）: `CASH_NOT_REGISTERED`（現金レシートが登録されていない・無効）／`CASH_ALREADY_RUNNING`（起動中・記帳中、または状態が確かめられない＝C6）／`CASH_START_FAILED`（起動が拒まれた。HTTP の番号だけ持つ）／`CASH_START_UNCONFIRMED`（起動の返事が受け取れなかった・読めなかった）。
+4. **`cashRunApi_(method, path, body) -> {status, json}`**: `UrlFetchApp.fetch(CASH_RUN_API_BASE_ + path, {method, contentType: 'application/json', headers: {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()}, payload: body があるときだけ JSON, muteHttpExceptions: true})`。`status` は `getResponseCode()`、`json` は本文を `JSON.parse` したもの（空・読めないときは `null`）。`fetch` が投げたら `{status: 0, json: null}`（例外にしない）。**トークン・本文・URL を `Logger`・`console`・例外・返す値（`json` を除く）・監査に出さない**。`path` は呼ぶ側が `CASH_JOB_RESOURCE`（プロパティ）か、型と頭を確かめた execution／operation の名前からだけ作る。
+5. **`cashExecutionNameFrom_(json, jobResource) -> string`**: §6.7 の 1 の順（`metadata.name` → `response.name`）。`CASH_RUN_EXECUTION_PATTERN_` に当たり、かつ `jobResource + '/executions/'` で始まるものだけ。無ければ空。
+6. **`cashExecutionState_(name, jobResource) -> {state, executionName}`**（§6.2 の形を広げた）:
+   - `name` が execution の型で `jobResource + '/executions/'` で始まる → `GET <name>` → §6.7 の 2 で `RUNNING`／`SUCCEEDED`／`FAILED`／`UNKNOWN`。
+   - `name` が operation の型で、`jobResource` の `projects/<P>/locations/<R>/` で始まる → `GET <name>` を 1 回 → `cashExecutionNameFrom_` で取れたら、続けて上の `GET` を 1 回して、その状態と `executionName`（書き換え用）を返す。取れなければ `UNKNOWN`。
+   - どちらでもない（空・別のジョブ・別のプロジェクト）→ **API を呼ばずに** `UNKNOWN`。
+7. **起動 `startCashRun_(customerId, operation) -> {ok, ...}`**（§6.3 を細かく。失敗は `{ok:false, code}` で返し例外にしない。監査が書けないときだけ `REQUIRED_LOG_WRITE_FAILED` を投げる）:
+   1. `auth = authorizeOwner(operation || CASH_RUN_OPERATION_.START)`・`loadSettingsFromProperties()`・`cashReadiness_()`（足りなければ `CASH_NOT_READY`）。`jobResource = cashProperty_(CASH_PROPERTIES_.JOB_RESOURCE)`。
+   2. `getCustomerById`（投げたら `CASH_NOT_REGISTERED`）。有効でない → `CASH_NOT_REGISTERED`。個人でない → `CASH_CORPORATE_UNSUPPORTED`。
+   3. `withScriptLock_` の中（関数 `cashStartLocked_(auth, customer, jobResource)`）:
+      1. `cashRowsFresh_()`（Sheets API。投げたら `CASH_TAB_INVALID`）。その顧客の行が 0 → `CASH_NOT_REGISTERED`、2 以上 → `CASH_TAB_INVALID`。B が true でない・C か D が `CASH_ID_PATTERN_` に当たらない → `CASH_NOT_REGISTERED`。
+      2. **C と D を確かめ直す（C7・C14）**: `cashVerifyRequest_({customerId, cashFolderId: C})` が `ok` でなければそのコード。D は `cashFileParent_(D)` が `CASH_CASHBOOK_FOLDER_ID` と同じでなければ `CASHBOOK_AMBIGUOUS`（開けないときも）。
+      3. K が `RUNNING`: `cashExecutionState_(I, jobResource)`。`RUNNING`・`UNKNOWN` → `CASH_ALREADY_RUNNING`（何も書かない）。`SUCCEEDED`・`FAILED` → 下の 9 の締め（`cashFinalizeLocked_`）をしてから進む。締めが書けなければ `CASH_ALREADY_RUNNING`。
+      4. K が `STARTING`: J を `new Date(J).getTime()` で読み、`apiClockNow_() - J < CASH_RUN_STARTING_TTL_MS_` なら `CASH_ALREADY_RUNNING`。過ぎている・J が読めない → 進む（ジョブの側の止め C1 が最後の守り）。
+      5. `requestId = Utilities.getUuid()`（小文字にし、`CASH_RUN_REQUEST_ID_PATTERN_` に当たらなければ `CASH_START_FAILED`・何も書かない）。
+      6. **監査を先に**（`appendAuditRowsUnlocked_`、型 `CASH_RUN_START`・`targetType: 'CUSTOMER'`・`after: {requestId}`・`reason: 'WEBAPP'`、続けて `SpreadsheetApp.flush()`。書けなければ `REQUIRED_LOG_WRITE_FAILED` を投げ、行も書かず `fetch` も呼ばない＝C8）。
+      7. `cashWriteValues_` で H〜M を 1 回で書く: `[requestId, '', nowIso_(), 'STARTING', '', '']`。`cashReadValues_` で H・K を読み返し、合わなければ `WRITE_VERIFY_FAILED`（`fetch` を呼ばない）。
+      8. `cashRunApi_('post', jobResource + ':run', {overrides: {containerOverrides: [{env: [...]}]}})`。`env` は**この 6 つちょうど・この順**: `RUN_MODE=prod`・`TARGET_SCOPE=direct`・`TARGET_FOLDER_ID`（C）・`TARGET_CASHBOOK_ID`（D）・`TARGET_LABEL`（顧客 ID が `CASH_RUN_LABEL_PATTERN_` に当たればそれ、当たらなければ空文字）・`RUN_REQUEST_ID`。**`fetch` は 1 回だけ。どの結果でも送り直さない。**
+      9. 結果:
+         - 200 番台で execution の名前が取れた → I=名前・K=`RUNNING` を書く → `{ok:true, state:'RUNNING', startedAt}`。
+         - 200 番台で execution は取れないが、`json.name` が operation の型（下の 6 の頭の確かめも通る）→ I=その名前・K=`RUNNING` → 同じく `ok:true`。
+         - 200 番台だがどちらも取れない、または `status === 0`（通信の例外）→ K は `STARTING` のまま、L=「起動の返事が受け取れませんでした」→ `{ok:false, code:'CASH_START_UNCONFIRMED'}`。
+         - それ以外（400・403・404・409・429・500 番台など）→ K=`START_FAILED`・L=`HTTP <番号>`・M=`nowIso_()` → 失敗の監査 1 行（`reason: 'WEBAPP_FAILED'`・`after: {failed: 'CASH_START_FAILED', status}`。書けなくても元の失敗を返す）→ `{ok:false, code:'CASH_START_FAILED', status}`。
+         - I・K の書き込みが投げた（ジョブは動いている）→ 例外にせず `{ok:true, state:'RUNNING', startedAt}` を返し、行は `STARTING` のまま（下の 10 の道で後から直る）。
+   4. ロックを出た後、`ok:true` のときだけ `CacheService.getScriptCache().put(CASH_RUN_CACHE_PREFIX_ + 顧客 ID, JSON({name, requestId, startedAt}), 3600)`。キャッシュの失敗は握りつぶす。
+   5. **画面へ返す値に execution・operation の名前・フォルダと出納帳の ID・API の本文を入れない**（C13）。
+8. **状態 `cashStatus_(customerId) -> {state, startedAt, finishedAt, summary}`**（`state` は `NONE`・`STARTING`・`RUNNING`・`DONE`・`FAILED`・`START_FAILED`・`UNKNOWN`）:
+   1. 認可は入口（`webAppAuthorizeCustomer_(customerId, CASH_RUN_OPERATION_.STATUS)`）。`jobResource` が形に当たらなければ `UNKNOWN`。
+   2. キャッシュに `{name, requestId}` があれば、行を読まずに `cashExecutionState_`。`RUNNING` → `{state:'RUNNING', startedAt}`。`UNKNOWN` → `{state:'UNKNOWN', startedAt}`。**この 2 つの道は Sheets API も `SpreadsheetApp` も呼ばない**（C11）。operation から execution の名前が分かったら、キャッシュを新しい名前で入れ直す（行の I は締めのとき一緒に直る）。
+   3. キャッシュが無ければ `cashRowFor_`（`SpreadsheetApp` 1 回。投げたら `UNKNOWN`）。行が無い・B が true でない → `NONE`。K が空・`DONE`・`FAILED`・`START_FAILED` → 行の値をそのまま返す（API を呼ばない）。K が `RUNNING` → `cashExecutionState_(I)`、`RUNNING`・`UNKNOWN` は 2 と同じ（`RUNNING` ならキャッシュに入れる）。K が `STARTING` で 10 分以内 → `{state:'STARTING', startedAt}`（API も Sheets API も呼ばない）。
+   4. 実行が `SUCCEEDED`・`FAILED`、または K が `STARTING` で 10 分を過ぎた → `withScriptLock_` の中で 9 の締め。キャッシュを消す。締めの後の行の値を返す。締めが投げたら `{state:'UNKNOWN'}`（次の問い合わせでやり直す）。
+9. **締め `cashFinalizeLocked_(customerId, expectedRequestId, executionState, executionName) -> 行の値`**（ロックの中でだけ呼ぶ。締めは監査を書かない＝記帳でなく状態の記録。Claude の判断）:
+   1. `cashRowsFresh_()` でその顧客の行を読み直す。K が `RUNNING` でも `STARTING` でもない、または H が `expectedRequestId` と違う（空でないとき）→ **何も書かず**今の行を返す（締めは 1 回・ほかの起動を潰さない）。
+   2. 出納帳（D）の `'実行状況'!A:H` を Sheets API で **1 回**読む（`sheetsReadWithRetry_`＋`registrationValuesGet_`）。見出しが `CASH_RUN_STATUS_HEADERS_` と違う・タブが無い・読めない → 「行が無い」と同じ扱い。C 列が H と同じ行のうち**いちばん下の行**を使う（引き継ぎで同じ `requestId` の行が 2 つになることがある）。
+   3. K が `RUNNING`（実行は終わっている）:
+      - 実行が `FAILED` → K=`FAILED`・L=「記帳が途中で止まりました。出納帳を確かめてください」。
+      - 実行が `SUCCEEDED` で行の F が `done` → K=`DONE`・L=行の G（`summary`。空なら「完了」。200 字で切る）。
+      - `yielded` → K=`FAILED`・L=「他の実行が記帳中でした」。
+      - `error`・`running` のまま・行が無い → K=`FAILED`・L=「記帳できませんでした」。
+   4. K が `STARTING`（10 分を過ぎた）:
+      - 行があり F が `done`／`yielded`／`error` → 3 と同じ文で締める（`done` は `DONE`）。
+      - 行があり F が `running` → 行の B（`<実行の短い名前>:<番号>`）の `:` より前が `CASH_RUN_SHORT_NAME_PATTERN_` に当たれば、I=`jobResource + '/executions/' + 短い名前`・K=`RUNNING`（M は空のまま）。当たらなければ `START_FAILED`。
+      - 行が無い → K=`START_FAILED`・L=「起動を確かめられませんでした」。
+   5. 書くのは I〜M のうち要るマスだけを 1 回（`cashWriteValues_`）。`DONE`・`FAILED`・`START_FAILED` のとき M=`nowIso_()`。書いた後 `cashReadValues_` で K を読み返す（合わなければ投げる）。
+10. **数え `cashOverview_(customerId) -> {ok, folderName, pending, excluded, months: [{name, pending, excluded}], tooMany, cashbookUrl, last: {state, summary, startedAt, finishedAt}}`**: 認可は入口（`OVERVIEW`）。`cashRowFor_`（`SpreadsheetApp`）で行を読み、登録が無ければ `{ok:false, code:'CASH_NOT_REGISTERED'}`。C のフォルダを `DriveApp` で下へたどる（幅優先。フォルダ 100・ファイル 3000 を超えたら `tooMany: true` で打ち切り、数は返さない）。`pending`＝型が `CASH_OVERVIEW_MIMES_` で、NFKC する前の名前の頭が `CASH_OVERVIEW_DONE_PREFIXES_` のどれでもないもの。頭に印のあるものはどちらにも数えない。ショートカット（`application/vnd.google-apps.shortcut`）はたどらず数えない。それ以外の型は `excluded`。`months` は C の直下の子フォルダごと（その下の全部を足す。名前の順）、C の直下のファイルは `name: ''` の 1 件。`cashbookUrl` は `https://docs.google.com/spreadsheets/d/<D>/edit`（D が `CASH_ID_PATTERN_` のときだけ）。**ファイルを開かない・名前を変えない・Sheets API を呼ばない。ファイルの名前は返さない**（数だけ）。
+11. **Web アプリの入口**（`80_WebApp.gs`。どれも `webAppInvoke_` の中）:
+    - `webAppCashRegistrationInspect(customerId, pick)`: `authorizeOwner('WEBAPP:現金レシートの下調べ')` → 準備の不足は `{status:'STOPPED', code:'CASH_NOT_READY', missing}` → 顧客（有効・個人）→ `cashResolveFolder_(customer, pick || null)`。返す値: `READY` は `{status, cashFolderId, name, monthFolders, cashbookName, alreadyRegistered}`（`cashFolderId` は次の登録の要求に要る。登録はサーバーで確かめ直す）、`NEED_CHOICE` は `{status, choices: [{id, name}]}`、`STOPPED` は `{status, code, childNames}`。
+    - `webAppRegisterCashReceipts(request)`: `registerCashReceipts_(request)` を呼ぶだけ（中で `authorizeOwner`）。
+    - `webAppCashOverview(customerId)`・`webAppCashStatus(customerId)`: `webAppAuthorizeCustomer_` → 本体。
+    - `webAppStartCashRun(customerId)`: `startCashRun_(String(customerId))`（中で `authorizeOwner`）。**引数は顧客 ID だけ**（フォルダ・出納帳・ジョブ名を受け取らない＝C7）。
+    - `webAppBootstrap`: 顧客ごとに `cash: {registered, state}` を足す。`cashRows_()` を `try` の中で 1 回（タブが無い・見出しが違う・投げた → 全員 `{registered:false, state:''}`）。`registered`＝B が true で C・D がある。ID・execution・結果の文は入れない。今ある項目（`customerId`・`customerName`・`customerCategory`・`canImport`・並び）は変えない（C12）。
+12. **`clasp run-function` の入口**（§9 の 4 の試し用。`66_CashRun.gs`）: `opsCashJobProbe()`（`authorizeOwner` → `GET <ジョブ>` → `{status, containers: 数}` だけ。§6.7 の 3・5 の確かめ。準備の関数には足さない）／`opsStartCashRun(customerId)`（`startCashRun_(customerId, CASH_RUN_OPERATION_.START_OPS)`）／`opsCashStatus(customerId)`・`opsCashOverview(customerId)`（どちらも `authorizeOwner` の後に本体）／`opsCashLastRunShape(customerId)`（`authorizeOwner`。行の I が execution か operation かと、K だけを返す＝§6.7 の 5 の (a) の確かめ。名前そのものは返さない）。
+13. **テストの偽物**（`test/gas-stubs.js`・`gas-harness.js` に足すだけ。今ある偽物の動きを変えない）: `UrlFetchApp.fetch(url, params)`（呼び出しを全部記録する・URL と method ごとに返事を仕込める・投げさせられる・`reset()` で空）／`ScriptApp.getOAuthToken()`（決まった偽の文字列）。Sheets API と `SpreadsheetApp` の呼び出しの数は、今ある数え方（`apiReadCount_` など）か、足した記録で数える。
+14. **§5.9 の残り（`65_CashReceipts.gs`）**: (a) `cashRowsFresh_` の読みを `sheetsReadWithRetry_` で包む（§5.9 の 1）。(b) `opsPrepareCashReceipts`: タブがあり、1 行目が全部空で、ほかの行にも値が無いときは `INVALID` でなく `CREATE` として扱い、`apply` で見出しを書く（§5.9 の 3）。(c) テスト 2 本（§5.9 の 5）。§5.9 の 2（`corpora`）は直さない（今の呼び方で足りている。置き場が共有ドライブになるとき見直す）。
+15. **テスト `test/cash-run.test.js`**（`cashrun N`。値はすべて架空）: §6.6 の 22 本に足す——C・D の確かめ直し（D が置き場の外・C が経費の段の外なら `fetch` 0）／`fetch` は 1 回だけ（200 以外・例外・読めない返事のどれでも 2 回目なし）／`status 0` と「200 だが名前なし」は `STARTING` のまま・`CASH_START_UNCONFIRMED`／operation の名前だけ返る → `RUNNING`、状態の問い合わせで execution に書き換わる／別のジョブ・別のプロジェクトの名前は API を呼ばず `UNKNOWN`／`Completed` が無く `completionTime` だけのときの 2 通り／`runningCount 0` だけでは終わりにしない／締め: 同じ `requestId` の行が 2 つならいちばん下・見出しの違う「実行状況」は行なし扱い・H が違えば 0 書き込み・2 回目の締めは 0 書き込み／`STARTING` 10 分過ぎの 4 通り（`done`・`running` で名前を組み立て・短い名前が型に当たらない・行なし）／キャッシュが投げても起動と状態は動く／トークン・API の本文・ID が、返す値・`Logger`・監査のどこにも出ない（C13）／顧客 ID が型に当たらないとき `TARGET_LABEL` は空／bootstrap の `cash`（登録済み・未登録・タブなし・見出し違い）と、今ある項目が変わらないこと／入口 5 つの認可（オーナー以外は登録・起動できない・担当外の顧客の状態と数えは拒む）／`appsscript.json` のスコープは今の 5 つ＋2 つ。変異 `S1〜S14`（§6.6 の 10 個＋C・D の確かめ直しを外す／送り直しを入れる／H の確かめを外す／いちばん下でなく最初の行を使う）。**変異は確かめた後に必ず元へ戻す**（`false &&` などを本体に残さない）。
+
 ## 7. 第 4 歩: 画面（`81_WebAppUi.html`）
 
 1. 上のメニューの「クレカ取込・記帳」を「取込・記帳」に。
@@ -482,7 +545,14 @@ cashStatus_(customerId)               -> 状態（§6.4）
 - テスト（worktree。固定データが無いので 97 件は前から落ちる）: 始める前 2359/2456 → 2396/2493 → 最後 **2410/2507**（落ちる 97 件は 3 回とも同じ。Claude が sbx で流し直した）。足したのは `test/cash-receipts.test.js`（`cash 1〜51`）。変異 K1〜K16 は go-job の報告（Claude は流し直していない）。今あるテストで変えたのは `phase0.test.js` のコードの数（61 → 74）だけ。
 - 監査（Opus 5.5 xhigh）2 回: `b606668` C0・H1・M3・L7 → `cb39f83` C0・H0・M0・L4。High と Medium は全部直した（§5.8）。直さず記録したものは §5.8 の 7 と §5.9。
 - 2026-11-30 夜 利用者の了解で main へ ff（`ff16f0e`）。main で全テスト **2507/2507**（固定データあり）。push の前の pull は gas-push-165 と一致（違いは `06_ErrorCatalog` だけ・`65_CashReceipts` は無し）。**23:02 `clasp push`（65 ファイル）＝gas-push-166**、push の後の pull は手元と 65/65 一致。入ったのは新しい `65_CashReceipts.gs` とエラーコード 13 個だけで、画面からはまだ呼べない。GitHub へは未 push。
-- §9 の 3 の残り（準備の関数を見るだけ → 了解 → `true` → テスト顧客で登録・押し直し 1 回）: （結果をここに足す）
+- §9 の 3 の残り（2026-12-01、Claude が `clasp -u runner run-function` で流した。ID はここに書かない）:
+  1. `opsPrepareCashReceipts(options)` 見るだけ: `stoppedBy` 無し・`changes` 0。雛形は開けて空（処理管理 0・AI詳細ログ 0・入力用 0）・タブ 4 つ・「取込用」13 列／置き場は開けて 7 本／置き場と雛形の編集者にサービスアカウントが居る／C9 のぶつかり無し／ジョブの名前の形は正しい／計画はタブ `CREATE`・プロパティ 5 つ `SET`。ジョブのプロジェクトは Cloud Console で確かめ、サービスアカウントは `deploy.yml` の形（共有に居たので実在）。
+  2. 利用者の了解（「準備を書いてよい」）→ `true`: `applied: true`・`changes` 6。見るだけで確かめ直し: プロパティ 5 つ `ALREADY_SET`・タブ `EXISTS`（見出し一致）。§5.9 の 3（見出しの無いタブが残る）は起きなかった。
+  3. `opsCashResolveFolder('TEST01')`: 経費の段の直下に「現金」を含む名前が 10 個あり `NEED_CHOICE`（仕様どおり）。利用者がテスト用の 1 つを指定。
+  4. `opsRegisterCashReceipts('TEST01', <指定のフォルダ>)`: `{ok: true, alreadyRegistered: false}`。置き場は 7 → 8 本、`テスト顧客_現金出納帳_2026` が 1 冊（共有あり）。
+  5. 押し直し（同じ入口）: `{ok: true, alreadyRegistered: true}`。置き場は 8 本のまま＝2 冊目なし。
+  - **確かめていないもの**: 押し直しは B が true の行で早く戻る道（§5.4 の 4.1）を通ったので、印（`appProperties`）で引き継ぐ道は本番では通っていない。Web アプリから印が見えるか（§5.9 の 4）は第 4 歩で確かめる。「現金レシート」タブの行と出納帳の中のタブは、返り値と置き場の一覧で確かめただけで、開いては見ていない。
+  - 利用者の判断（12-01）: 今のメニューのマスターに同じテスト顧客のフォルダが残っていてよい（`SAME_FOLDER_IN_MENU_MASTER`）。
 
 ### 13.2 本番への反映と試し
 
