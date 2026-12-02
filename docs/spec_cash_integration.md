@@ -1,6 +1,6 @@
 # 現金レシートの記帳をクレカの画面に統合する 第 1 段 仕様・設計
 
-版 2.2（2.1・2.2 は第 3 歩の監査の直し＝§6.9・§6.10。2.0 は第 3 歩の依頼の前に、今のコードと照らして §6 の細部を足しただけ＝§6.8。1.8・1.9 は第 2 歩の監査の直しと記録＝§5.8・§5.9・§13.3。1.4〜1.6 は第 1 歩の監査の直し＝§4.6〜§4.8。1.7 は第 2 歩の依頼の前に、今のコードと照らして §5 の細部を足しただけ＝§5.7）。もとは 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
+版 2.3（2.3 は第 4 歩の依頼の前に、今のコードと照らして §7 の細部を足しただけ＝§7.1。§7 の 8 の数えの内訳のため `66_CashRun.gs` を第 4 歩で変えてよいファイルに足した）。2.2 まで: 2.1・2.2 は第 3 歩の監査の直し＝§6.9・§6.10。2.0 は第 3 歩の依頼の前に、今のコードと照らして §6 の細部を足しただけ＝§6.8。1.8・1.9 は第 2 歩の監査の直しと記録＝§5.8・§5.9・§13.3。1.4〜1.6 は第 1 歩の監査の直し＝§4.6〜§4.8。1.7 は第 2 歩の依頼の前に、今のコードと照らして §5 の細部を足しただけ＝§5.7）。もとは 1.3（2026-11-30。**利用者が 1.1 を了解した**＝11-30。1.2 は第 1 歩の依頼の前に、今のコードと照らして §4.1・§4.3 の細部を足しただけ＝§4.5。1.3 は §6.1 の残りを公式の文書で確かめて §6.7 に書いた。決定は変えていない）。
 
 対象は 2 つ: 直下 `src/`（Python の Cloud Run Job＝レシート OCR）と `クレカ明細自動仕訳/src/`（GAS の Web アプリ）。
 
@@ -501,10 +501,230 @@ cashStatus_(customerId)               -> 状態（§6.4）
 
 テスト（`cashui N`、1 件ずつ子プロセス）: 切り替えの既定／未登録は押せない／現金の間は帯と 2 欄が隠れる（`hidden` の値でなく表示で見る）／起動の後に画面が塞がらない・クレカの操作ができる／帯が顧客の切り替えで消えない／問い合わせの間隔と停止／古い返事を捨てる／F5 の再開／文言は全部 `textContent`。既存の画面テストの期待値は「取込・記帳」の 1 語だけ変わる。変異 `U1〜U8`。
 
+### 7.1 細部（2.3 で足した。今のコードに合わせた Claude の判断。決定は変えていない）
+
+§7 の 1〜8 と食い違うところは、この節を正とする。画面は 1 枚の `81_WebAppUi.html`（約 6,400 行。関数は即時関数の中の素の `function`）。今の流儀（`el` の表・`state` の 1 つの箱・`gasCall` の振り分け・世代の数・`textContent` だけ）に合わせる。
+
+1. **変えるファイル**: `src/81_WebAppUi.html`（足すのが主。今の関数で変えるのは、この節で名前を挙げたものだけ）／`src/66_CashRun.gs`（下の 12 の数えの内訳だけ）／新しい `test/cash-ui.test.js`（`cashui N`）／`test/cash-run.test.js`（`cashrun 51〜` を足すだけ）／`test/kw26-ui-helpers.js`（足すだけ。下の 13）。`80_WebApp.gs`・`65_CashReceipts.gs`・`06_ErrorCatalog.gs`・`appsscript.json`・`design_document.md` は触らない（入口 5 つは第 3 歩で入った。コードは足さない＝`phase0` の数は 78 のまま）。**今あるテストの期待値は変えない**（今のテストは「クレカ取込・記帳」の文字を見ていない。変わるものが出たら止めて報告）。
+
+2. **HTML（足す場所と id）**:
+   - `nav-import` の文字を「取込・記帳」に、`settings-back` の文字を「取込・記帳へ戻る」に。
+   - `</nav>` の直後（`.steps` の前）に帯 `<section id="cash-banner" class="cash-banner" role="status" aria-live="polite" hidden></section>`。設定を開いても、クレカ明細の表示でも見える場所。
+   - `#notice` の直後（`<main class="workspace">` の前）に切り替え `<div id="mode-switch" class="mode-switch" role="group" aria-label="記帳するもの" hidden>`。中は `<span id="mode-customer-name" class="mode-customer"></span>`・`<button id="mode-card" type="button" class="button" aria-pressed="true">クレカ明細</button>`・`<button id="mode-cash" type="button" class="button" aria-pressed="false">現金レシート</button>`・`<span id="mode-cash-note" class="muted"></span>`。**§7 の 3 の「真ん中の欄の上」は、作業欄（`.workspace`）の上の帯に読み替える**（`.workspace` の格子の行と列は `files-panel-layout.test.js` の `lay 1・4` が固めているので、行を足さない）。
+   - `<main class="workspace">` の中、`<section class="panel reviews" …>…</section>` の**後ろ**（`</main>` の前）に現金の欄:
+     ```html
+     <section class="panel cash" id="cash-panel" aria-labelledby="cash-heading" hidden>
+       <div class="panel-header"><h2 id="cash-heading">現金レシート</h2><span id="cash-customer-name" class="muted"></span></div>
+       <div class="panel-body">
+         <div id="cash-overview" aria-live="polite"></div>
+         <div id="cash-last" class="muted"></div>
+         <div id="cash-start-reason" class="muted"></div>
+         <div class="action-row">
+           <button id="cash-refresh" type="button" class="button">数え直す</button>
+           <button id="cash-start" type="button" class="button primary" disabled>記帳を実行</button>
+         </div>
+       </div>
+     </section>
+     ```
+     `drive`・`files`・`reviews` の 3 つの枠の中身・属性・順は変えない（`lay 1〜3`）。
+   - `<div class="final-wrap">` に `id="final-wrap"` を足す。
+   - 「設定」の切り替えに 3 つ目: `settings-view-freee-card` の後ろに `<button id="settings-view-cash" type="button" class="button" aria-pressed="false">現金レシートの登録</button>`。`freee-card-view` の後ろ（`settings-panel` の中）に:
+     ```html
+     <div id="cash-registration-view" hidden>
+       <section class="settings-step" aria-labelledby="cash-reg-customer-heading">
+         <h3 id="cash-reg-customer-heading" class="subheading">1. 顧客</h3>
+         <select id="cash-reg-customer"></select>
+       </section>
+       <section id="cash-reg-folder-section" class="settings-step" aria-labelledby="cash-reg-folder-heading" hidden>
+         <h3 id="cash-reg-folder-heading" class="subheading">2. 現金レシートのフォルダと出納帳</h3>
+         <div id="cash-reg-status"></div>
+         <div id="cash-reg-choices" class="settings-list"></div>
+       </section>
+       <div class="action-row"><button id="cash-reg-submit" type="button" class="button primary" disabled>登録する</button></div>
+       <div class="muted">登録すると、出納帳を雛形から作り、記帳のサービスアカウントと共有します。レシートのフォルダの共有（編集者）は手で足してください。共有が無いと、記帳しても「対象なし」になります。</div>
+     </div>
+     ```
+   - `registration-next` の中、`registration-next-freee-card` の後ろに `<button id="registration-next-cash" type="button" class="button">続けて現金レシートを登録</button>`（§11 の 6）。
+   - 足した id は全部 `el` の表に足す。
+
+3. **CSS**（`<style>` の中、今の `.panel.reviews { … }` の後ろ・`@media (max-width: 1120px)` より前。`lay 4` は最初の一致を読むので、`.panel.drive {`・`.panel.files {`・`.panel.reviews {` の形になる新しい規則は書かない）:
+   ```css
+   .workspace.cash-mode > .panel:not(.customers):not(.cash) { display: none; }
+   .panel.cash { grid-column: 2 / -1; grid-row: 1 / span 2; }
+   .panel.cash[hidden] { display: none; }
+   .mode-switch { display: flex; align-items: center; gap: 8px; margin: 12px 22px 0; }
+   .mode-switch[hidden] { display: none; }
+   .mode-switch button[aria-pressed="true"] { color: var(--brand); background: var(--brand-soft); font-weight: 700; }
+   .cash-banner { display: flex; flex-direction: column; gap: 6px; margin: 8px 22px 0; }
+   .cash-banner[hidden] { display: none; }
+   .cash-banner-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--brand-soft); }
+   .cash-banner-item.done { background: #e8f5ee; }
+   .cash-banner-item.failed { background: #fdecea; }
+   .cash-banner-close { margin-left: auto; }
+   ```
+   狭い画面（`@media` の中の最後）に `.panel.cash { grid-column: 2; grid-row: 1 / span 3; }`。**`hidden` で隠す要素のうち CSS が `display` を決めているものは、必ず `[hidden] { display: none; }` を持つ**（`.mode-switch`・`.cash-banner`・`.panel.cash`）。`.panel`・`.final-wrap` は `display` を決めていないので `hidden` で隠れる。`.steps` は今ある `.steps[hidden]` で隠れる。
+
+4. **状態**（`state` に足す。今の項目は変えない）: `cashMode: 'card'`（`'card'`／`'cash'`）・`cashGeneration: 0`（数えの返事の世代）・`cashOverview: null`・`cashOverviewLoading: false`・`cashOverviewProblem: ''`（画面に出す文）・`cashStartBusy: false`・`cashRuns: {}`（顧客 ID → 見張り。下の 7）・`cashRunToken: 0`・`cashPollTimer: null`・`cashbookUrls: {}`（顧客 ID → 出納帳の URL。数えから覚える）・`cashRegCustomerId: ''`・`cashRegGeneration: 0`・`cashRegInspecting: null`・`cashRegResult: null`・`cashRegRegistering: false`。定数（即時関数の中）: `CASH_POLL_MS = 15000`・`CASH_POLL_LIMIT_MS = 7200000`（2 時間）・`CASH_BOOK_URL_PREFIX = 'https://docs.google.com/spreadsheets/d/'`。
+
+5. **`gasCall` に 5 つ**: `webAppCashOverview(args[0])`・`webAppCashStatus(args[0])`・`webAppStartCashRun(args[0])`・`webAppCashRegistrationInspect(args[0], args[1])`・`webAppRegisterCashReceipts(args[0])`。
+
+6. **表示の切り替え**:
+   - `cashInfo(customer) -> {registered, state}`: `customer.cash` が無い・形が違えば `{registered: false, state: ''}`。
+   - `cashModeAvailable(customer) -> boolean`: `state.isOwner === true` かつ `cashInfo(customer).registered === true`。
+   - `applyViewMode()`: `cash = state.cashMode === 'cash' && Boolean(selectedCustomer())`。`.steps` の `hidden = state.settingsOpen || cash`／`.workspace` の `hidden = state.settingsOpen`・`className = cash ? 'workspace cash-mode' : 'workspace'`／`el['final-wrap'].hidden = cash`／`el['cash-panel'].hidden = !cash`／`el['mode-switch'].hidden = state.settingsOpen || !selectedCustomer()`。
+   - `renderModeSwitch()`: `mode-customer-name` に顧客名。`mode-card`・`mode-cash` の `aria-pressed`。`mode-cash.disabled = !cashModeAvailable(customer)`、`mode-card` は押せる。`mode-cash-note`: 未登録 →「設定で登録できます」、オーナーでない →「現金レシートはオーナーだけが使えます」、ほかは空。**クレカの記帳・確定の最中（`isMutationBusy()`）でも切り替えられる**（クレカの記帳中に現金を始められるように＝§1.1。顧客一覧は今までどおり押せない）。
+   - `chooseCashMode(mode)`: 顧客が無い・`'cash'` なのに `cashModeAvailable` でない・今と同じ → 何もしない。`state.cashMode = mode`・`cashGeneration += 1`・`cashOverview = null`・`cashOverviewProblem = ''` → `applyViewMode()`・`renderModeSwitch()`・`renderCashPanel()` → `'cash'` なら `loadCashOverview(顧客 ID)`。**クレカの状態（選んだカードフォルダ・ファイル・要確認と入力・最終確認）には触らない**（戻すと元どおり）。
+   - `chooseCustomer`（今の関数）: `state.selectedCustomerId` を変える前に `state.cashMode = 'card'`・`cashGeneration += 1`・`cashOverview = null`・`cashOverviewProblem = ''`（顧客を選び直すと既定のクレカ明細）。**`state.cashRuns` と帯には触らない**（§7 の 5）。
+   - `renderSelection`（今の関数）の最後に `applyViewMode()`・`renderModeSwitch()`・`renderCashPanel()`。`setSettingsVisible`（今の関数）の最後に `applyViewMode()`（設定を閉じたとき現金の表示に戻る）。
+   - `renderCustomers`（今の関数）: 「記帳不可」の札の後ろに、`cashInfo(customer).registered` なら札（`tag cash`）。その顧客の見張りが動いている（`cashRunActive`）か、見張りが無く `cashInfo(customer).state` が `RUNNING`／`STARTING` なら文は「現金 記帳中」、そうでなければ「現金」。
+
+7. **見張り（記帳の状態）**:
+   - 形: `{customerId, state, startedAt, finishedAt, summary, token, inFlight, since, failed, stalled}`。`state` は動いている 3 つ（`STARTING`・`RUNNING`・`UNKNOWN`）と終わった 3 つ（`DONE`・`FAILED`・`START_FAILED`）。
+   - `cashRunActive(run) -> boolean`: run があり、`state` が動いている 3 つのどれかで、`stalled` でない。
+   - `cashTrackRun(customerId, runState, startedAt)`: 見張りを新しく入れる（前のものは置き換える）。`token = ++state.cashRunToken`・`since = Date.now()`・`inFlight = false`・`failed = false`・`stalled = false`。顧客の `cash.state` も `runState`（`UNKNOWN` は `RUNNING`）にする。→ `ensureCashPolling()` → `renderCashBanner()`・`renderCustomers()`・`renderCashPanel()`。
+   - `ensureCashPolling()`: 動いている見張りがあり `cashPollTimer === null` → `state.cashPollTimer = setInterval(cashPollTick, CASH_POLL_MS)`。無く `cashPollTimer !== null` → `clearInterval`・`null`。
+   - `cashPollTick()`: 動いている見張りのうち `inFlight` でないものに `pollCashStatus(顧客 ID)`。
+   - `pollCashStatus(customerId)`: 見張りが無い・動いていない → 何もしない。`Date.now() - since > CASH_POLL_LIMIT_MS` → `stalled = true` → `ensureCashPolling()`・`renderCashBanner()` で終わる（呼ばない）。ほかは `token` を控え `inFlight = true` → `gasCall('webAppCashStatus', [customerId])`。返事・失敗のどちらでも、**今の見張りが無い、または `token` が控えと違えば捨てる**。同じなら `inFlight = false`、返事は `applyCashStatus`、失敗は `failed = true` → `renderCashBanner()`（見張りは続ける）。
+   - `applyCashStatus(customerId, result)`: `result.state` が文字列でなければ `UNKNOWN`。
+     - `NONE` → 見張りを消す・顧客の `cash.state = ''`。
+     - `STARTING`・`RUNNING`・`UNKNOWN` → `state` を入れ、`startedAt` が空でない文字列ならそれも。`failed = false`。
+     - `DONE`・`FAILED`・`START_FAILED` → `state`・`startedAt`・`finishedAt`・`summary` を入れる。顧客の `cash.state` も同じ値に（× で帯を消した後に札が「記帳中」に戻らないため）。今の画面がその顧客の現金の表示なら `loadCashOverview(customerId)`（数えと最後の結果を新しくする）。
+     - それ以外の文字 → `UNKNOWN` と同じ。
+     → `ensureCashPolling()`・`renderCashBanner()`・`renderCustomers()`・`renderCashPanel()`。
+   - `dismissCashRun(customerId)`: 終わった・`stalled` の見張りだけ消す（動いているものは消さない）→ `ensureCashPolling()`・`renderCashBanner()`・`renderCustomers()`。
+   - `cashResumeFromBootstrap()`: `bootstrap()` の `renderSelection();` の後ろで呼ぶ。`state.isOwner` でなければ何もしない。顧客のうち `cashInfo().registered` で `state` が `RUNNING`・`STARTING` で、見張りが動いていないものに `cashTrackRun(id, state, '')` → **すぐ** `pollCashStatus(id)`（開始の時刻を早く出すため 15 秒待たない）。**足す行を「空白 4 つ以上＋`bootstrap();`」の形で書かない**（テストの道具が最後の `    bootstrap();` を目印に置き換えるため。呼ぶときは `await bootstrap();`）。
+   - 数えの返事の `last.state` が `RUNNING`・`STARTING` で、その顧客の見張りが動いていなければ `cashTrackRun(id, last.state, last.startedAt)`（F5 の後や、起動の返事が届かなかったときの立て直し）。
+
+8. **帯 `renderCashBanner()`**: `#cash-banner` を空にし、見張りを顧客名の順に 1 つずつ `div.cash-banner-item`（終わったものは `done`、`FAILED`・`START_FAILED` は `failed` を足す）で並べる。見張りが 0 なら `hidden = true`。文（全部 `textContent`。顧客名は `state.customers` から、無ければ顧客 ID）:
+   - `STARTING`: `現金レシート：<名> 起動しています（開始 hh:mm）`／`RUNNING`: `現金レシート：<名> 記帳中（開始 hh:mm）`／`UNKNOWN`: `現金レシート：<名> 状態を確かめています（開始 hh:mm）`。`failed` なら後ろに「・状態を聞けませんでした。続けて確かめます」。開始の時刻が空・読めないときは「（開始 hh:mm）」を付けない。`hh:mm` は `cashClock(value)`＝`new Intl.DateTimeFormat('ja-JP', {hour: '2-digit', minute: '2-digit', hour12: false}).format(new Date(value))`。
+   - `stalled`: `現金レシート：<名> 2 時間たっても終わりを確かめられません。画面を開き直してください`
+   - `DONE`: `現金レシート：<名> 完了：<summary、空なら「完了」>`／`FAILED`: `現金レシート：<名> 記帳できませんでした：<summary>`／`START_FAILED`: `現金レシート：<名> 起動できませんでした：<summary>`
+   - 終わったものには、`state.cashbookUrls[id]` が `CASH_BOOK_URL_PREFIX` で始まるときだけリンク（`<a>`・`href`・`target="_blank"`・`rel="noopener"`・文「出納帳を開く」）。終わった・`stalled` のものに `<button type="button" class="button cash-banner-close" aria-label="閉じる">×</button>`（`dismissCashRun`）。
+
+9. **現金の欄 `renderCashPanel()`**（全部 `textContent`。現金の表示でなければ `cash-start.disabled = true` にして戻る）:
+   - `cash-customer-name` に顧客名。`cash-overview`: 数えの最中 →「数えています…（フォルダの数によって数十秒かかります）」／`cashOverviewProblem` があればその文／数えがあれば:
+     - 「フォルダ：<folderName>」
+     - `tooMany`: 「レシートが多すぎて数えられません（フォルダ 100・ファイル 3,000 まで）。記帳はできます。」
+     - `review.available`: 「まだ読んでいないレシート：X 本」「要確認が残るレシート：Y 本（読んだが、出納帳に要確認の行があるため【済】が付いていません。記帳を実行すると読み直しますが、行は増えません）」。`available` でない: 「未記帳：N 本（内訳は出せませんでした）」
+     - 「対象外：Z 本（HEIC など。記帳されません）」
+     - 月の表（`table`）: `available` なら列「フォルダ・まだ読んでいない・要確認が残る・対象外」（`months` と `review.months` を同じ順で組む）、でなければ「フォルダ・未記帳・対象外」。名前が空の行は「（直下）」。
+     - 出納帳: `cashbookUrl` が `CASH_BOOK_URL_PREFIX` で始まるときだけリンク（上と同じ形）。`state.cashbookUrls[id]` に覚える。
+   - `cash-last`: 「最後の記帳：」＋状態の言葉（`NONE` まだ記帳していません／`STARTING` 起動中／`RUNNING` 記帳中／`DONE` 完了／`FAILED` 記帳できませんでした／`START_FAILED` 起動できませんでした／ほか 状態が分かりません）＋開始・終了（`formatDate(value, true)`、空なら出さない）＋`summary`。その顧客の見張りがあれば見張りの値を、無ければ数えの `last` を使う。
+   - `cash-start.disabled`: 顧客が無い・オーナーでない・未登録・`cashStartBusy`・数えの最中・その顧客の見張りが動いている。`cash-start-reason`: オーナーでない →「記帳はオーナーだけができます」／見張りが動いている →「記帳中です。終わると上の帯に結果が出ます」／`cashStartBusy` →「起動しています…」／ほかは空。**未記帳が 0 本でも押せる**（数えは目安。ジョブが探す）。
+   - `cash-refresh.disabled = cashOverviewLoading`。押すと `loadCashOverview(顧客 ID)`。
+
+10. **数え `loadCashOverview(customerId)`**: `generation = ++state.cashGeneration`・`cashOverviewLoading = true`・`cashOverview = null`・`cashOverviewProblem = ''` → `renderCashPanel()` → `gasCall('webAppCashOverview', [customerId])`。**返事・失敗とも、`generation !== state.cashGeneration`・`state.cashMode !== 'cash'`・顧客が変わった、のどれかなら捨てる**。`ok: true` → `cashOverview = result`（URL を覚える・7 の最後の立て直し）。`ok` でない → `cashOverviewProblem = cashCodeText(result.code, result)`。失敗 → `failureMessage(error)`。最後に（世代が同じときだけ）`cashOverviewLoading = false`・`renderCashPanel()`。
+
+11. **起動 `startCashRunFromPanel()`**（`cash-start` の `click`）:
+    1. 顧客が無い・現金の表示でない・オーナーでない・`cashStartBusy`・その顧客の見張りが動いている・`state.formatConfirmResolve` がある（ほかの確かめの窓が開いている）→ 何もしない。顧客 ID と名前をここで控える。
+    2. `formatConfirm(TEXT.cash.confirmTitle, TEXT.cash.confirmText(名前, state.cashOverview))`。文:「<名> の現金レシートを記帳します。」＋（数えが無い →「本数はまだ数えていません。」／`tooMany` →「本数は多すぎて数えられません。」／`review.available` →「まだ読んでいない X 本・要確認が残る Y 本（読み直しますが、行は増えません）。」／ほか →「未記帳 N 本。」）＋「記帳は Cloud Run で動き、途中で止められません。記帳の間もクレカ明細の作業を続けられます。」。いいえ → 何もしない。
+    3. 窓の後に `cashStartBusy` と見張りをもう一度見る（2 回押しの守り）。`cashStartBusy = true` → `renderCashPanel()`。
+    4. `gasCall('webAppStartCashRun', [控えた顧客 ID])`（**引数は顧客 ID だけ**＝C7）。返事の間に顧客や表示を変えても、控えた顧客の見張りにする。
+    5. 返事: `ok: true` → `cashTrackRun(id, result.state === 'STARTING' ? 'STARTING' : 'RUNNING', result.startedAt || '')`・お知らせ（成功）「現金レシートの記帳を始めました（<名>）。終わると上の帯に結果が出ます。クレカ明細の作業を続けられます。」／`CASH_ALREADY_RUNNING` → `cashTrackRun(id, 'UNKNOWN', '')`・お知らせ（注意）／`CASH_START_UNCONFIRMED` → `cashTrackRun(id, 'STARTING', '')`・お知らせ（注意）／ほかの `ok: false` → お知らせ（エラー）`cashCodeText(code, result)`・その顧客の現金の表示なら `loadCashOverview(id)`／投げた → お知らせ（エラー）`failureMessage(error)`・その顧客の現金の表示なら `loadCashOverview(id)`（数えの `last` が `RUNNING` なら 7 の立て直しで見張りが付く）。
+    6. 最後に `cashStartBusy = false`・`renderCashPanel()`。
+    - **起動・見張りは `isMutationBusy()` を変えない**（`importBusy` などに触らない）。顧客一覧・クレカの操作・設定はそのまま使える（§7 の 5）。
+
+12. **数えの内訳（§7 の 8。`66_CashRun.gs`）**:
+    - 定数: `CASH_OVERVIEW_LOG_TAB_ = '処理管理'`・`CASH_OVERVIEW_LOG_MAX_ROWS_ = 20000`・`CASH_OVERVIEW_REVIEW_STATUS_ = 'manual_entry'`。
+    - `cashOverviewReviewIds_(cashbookId) -> {available, ids}`（`ids` は ファイル ID → `true`）: `CASH_ID_PATTERN_` に当たらない → `{available: false, ids: {}}`。`SpreadsheetApp.openById(cashbookId).getSheetByName(CASH_OVERVIEW_LOG_TAB_)`（**Sheets API は使わない**）。タブが無い → `available: false`（雛形にあるタブなので、無いのはおかしい）。`getLastRow()` が 1 以下 → `{available: true, ids: {}}`。`getLastRow() - 1 > CASH_OVERVIEW_LOG_MAX_ROWS_` → `available: false`。`getRange(2, 1, getLastRow() - 1, 6).getValues()` を **1 回**。各行の A（fileId）と F（status）を `String(…).trim()` し、F が `CASH_OVERVIEW_REVIEW_STATUS_` と同じで A が空でなければ `ids[A] = true`。見出しの文字は見ない（ジョブも位置で読む＝`src/sheets/client.py` の `_PL_FILE_ID`・`_PL_STATUS`）。どこかで投げたら `available: false`。出納帳には書かない。
+    - `cashOverview_`: 出納帳の ID（D）を読んだ後、フォルダをたどる前に `reviewIds = cashOverviewReviewIds_(D)`。`pending` と判じたファイルは `file.getId()`（投げたら空）で `reviewIds.ids` を引き、あれば `remaining`、無ければ `untouched` にも数える（`pending` は今までどおり両方の和）。`cashOverviewWalk_(root, budget, reviewIds)` の返す値に `untouched`・`remaining` を足す（`reviewIds` が無いときは内訳なし）。直下のファイルも同じ。
+    - 返す値に `review: {available, untouched, remaining, months: [{name, untouched, remaining}]}` を足す（`available` は処理管理が読めて `tooMany` でないとき。`months` は今の `months` と同じ順・同じ数。`available` でないとき `untouched`・`remaining` は `null`、`months` は `[]`）。**今の項目（`pending`・`excluded`・`months` とその中の形・`tooMany`・`cashbookUrl`・`last`）は変えない**（`cashrun 13` の `deepEqual` はそのまま通る）。
+    - 数えは今までどおり `webAppCashOverview` からだけ（15 秒ごとの問い合わせでは呼ばない＝C11）。§6.8 の 10 の「ファイルを開かない」は、レシートのファイルのこと（出納帳は読むだけ開く）。
+
+13. **テストの道具（`test/kw26-ui-helpers.js`。足すだけ・今の動きを変えない）**: 偽の `google.script.run` の名前の一覧に 5 つ（`webAppCashOverview`・`webAppCashStatus`・`webAppStartCashRun`・`webAppCashRegistrationInspect`・`webAppRegisterCashReceipts`）。`globalThis.__ui` に足す関数: `chooseCashMode`・`applyViewMode`・`renderModeSwitch`・`loadCashOverview`・`renderCashPanel`・`startCashRunFromPanel`・`cashTrackRun`・`cashPollTick`・`pollCashStatus`・`applyCashStatus`・`renderCashBanner`・`dismissCashRun`・`cashResumeFromBootstrap`・`cashCodeText`・`cashClock`・`isMutationBusy`・`openCashRegistration`・`onCashRegCustomerChanged`・`inspectCashRegistration`・`chooseCashRegistrationFolder`・`submitCashRegistration`・`renderCashRegistration`・`openCashRegistrationForRegisteredCustomer`。偽の `setInterval(fn, ms)` は `ms` も覚え、返す値に `intervalDelays`（id → ms）を足す。
+
+14. **設定の「現金レシートの登録」**（§7 の 6）:
+    - `switchSettingsView(view)`（今の関数）: `'freee-card'`・`'cash'`・ほかは `'registration'`。最後に `renderCashRegistration()` も呼ぶ。`renderSettingsChrome`（今の関数）: 見出し（`'cash'` →「現金レシートの登録」）・3 つのボタンの `aria-pressed`・3 つの欄の `hidden`。`locked` に `state.cashRegRegistering` を足す。`closeSettings`・`switchSettingsView` の頭の止めにも `state.cashRegRegistering`。`openSettings` で `resetCashRegistrationState()`。
+    - `resetCashRegistrationState()`: `cashRegGeneration += 1`・`cashRegCustomerId = ''`・`cashRegInspecting = null`・`cashRegResult = null`。
+    - `openCashRegistration(customerId)`: `switchSettingsView('cash')` → `customerId` が `state.customers` に居れば `cashRegCustomerId = String(customerId)` → `inspectCashRegistration(null)`。
+    - `onCashRegCustomerChanged()`（`cash-reg-customer` の `change`）: 登録の最中は何もしない。値を `cashRegCustomerId` に・`cashRegGeneration += 1`・`cashRegResult = null`。値があれば `inspectCashRegistration(null)`、無ければ `renderCashRegistration()`。
+    - `inspectCashRegistration(pick)`: `generation = ++state.cashRegGeneration`・`cashRegInspecting = generation`・`cashRegResult = null` → 描く → `gasCall('webAppCashRegistrationInspect', [cashRegCustomerId, pick || null])`。**世代が違えば捨てる**。返事は `cashRegResult`、失敗は `{status: 'ERROR', message: failureMessage(error)}`。最後に `cashRegInspecting === generation` のときだけ `null` に戻して描く。
+    - `chooseCashRegistrationFolder(choiceId)`: 登録の最中は何もしない → `inspectCashRegistration(choiceId)`。
+    - `renderCashRegistration()`: `renderSettingsChrome()` → 顧客の選択肢（先頭に「（選んでください）」。`state.customers` 全員。文「<名>（<ID>）」、`cashInfo().registered` なら「・登録済み」、`customerCategory === 'CORPORATE'` なら「・法人は登録できません」で `disabled`）。登録の最中は選択肢を `disabled`。`cash-reg-folder-section` は顧客を選んだときだけ見せる。`cash-reg-status`: 調べている →「調べています…」／`READY` →「フォルダ：<name>」「月のフォルダ：N 個（<名前を「・」で>）」または「月のフォルダはまだありません」「作る出納帳：<cashbookName>」、`alreadyRegistered` なら「この顧客は登録済みです。」／`NEED_CHOICE` →「経費のフォルダの中に「現金」を含むフォルダが N 個あります。使うフォルダを選んでください。」と `cash-reg-choices` にボタン（文は `name`、押すと `chooseCashRegistrationFolder(id)`）／`STOPPED` → `cashCodeText(code, result)`、`childNames` があれば「経費のフォルダの中：<名前を「・」で>」（子を選ぶボタンは出さない）／`ERROR` → `message`。
+    - `cash-reg-submit.disabled`: `cashRegResult` が `READY` でない・`alreadyRegistered`・調べている・登録の最中。
+    - `submitCashRegistration()`: 押せる条件を満たさなければ何もしない → 顧客 ID・`cashFolderId`・名前を控える → `formatConfirm('現金レシートの登録', '<名> に現金レシートを登録します。フォルダ「<name>」を使い、出納帳「<cashbookName>」を雛形から作ります。')` → いいえなら何もしない → `cashRegRegistering = true` → 描く → `gasCall('webAppRegisterCashReceipts', [{customerId, cashFolderId}])`（**この 2 つだけ**。`cashFolderId` は `READY` の返事の値。サーバーが確かめ直す）→ `ok: true` → お知らせ（成功）「現金レシートを登録しました（<名>）。」＋（`alreadyRegistered` なら「前に登録済みでした。」）→ `await bootstrap()` → `inspectCashRegistration(null)`（「登録済み」と出る）／`ok: false` → お知らせ（エラー）`cashCodeText(code, result)`／投げた → `failureMessage(error)`。最後に `cashRegRegistering = false`・描く。
+    - `openCashRegistrationForRegisteredCustomer()`（`registration-next-cash` の `click`）: `state.registrationNextCustomerId` が `state.customers` に居れば `openCashRegistration(id)`。ボタンは `registration-next` の中なので、今の［続けて freee のカード名を設定］と一緒に出る。
+
+15. **文 `TEXT.cash`**（`TEXT` の中に足す。`cashCodeText(code, detail)` はコードから文を返す。知らないコードは「できませんでした（コード: <code>）」）:
+
+    | コード | 文 |
+    |---|---|
+    | `CASH_NOT_READY` | 現金レシートの準備が済んでいません（システム管理者が準備の関数を流します）。`detail.missing` が配列なら「足りないもの: <「・」で>」を足す |
+    | `CASH_TAB_INVALID` | マスターの「現金レシート」タブが仕様と違います。 |
+    | `CASH_FOLDER_NOT_FOUND` | 経費のフォルダの中に「現金」を含むフォルダが見つかりません。 |
+    | `CASH_FOLDER_OUTSIDE` | 選んだフォルダが、経費のフォルダの直下にありません。 |
+    | `CASH_FOLDER_IN_USE` | このフォルダは、ほかの顧客かクレカの明細で使われています。 |
+    | `CASH_ALREADY_REGISTERED` | この顧客は別のフォルダで登録済みです。 |
+    | `CASH_TEMPLATE_CONFLICT` | 現金の雛形・置き場の設定がクレカの雛形と重なっています（システム管理者へ）。 |
+    | `CASH_TEMPLATE_NOT_CLEAN` | 現金の雛形に前の記録が残っています。雛形の「処理管理」「AI詳細ログ」「入力用」を空にしてください。 |
+    | `CASH_TEMPLATE_TAB_MISSING` | 現金の雛形に記帳するタブがありません。 |
+    | `CASH_CORPORATE_UNSUPPORTED` | 法人の顧客には、まだ現金レシートを登録できません。 |
+    | `CASHBOOK_AMBIGUOUS` | 出納帳の置き場に同じ名前のファイルがあり、どれを使うか決められません。 |
+    | `CASHBOOK_SHARE_FAILED` | 出納帳をサービスアカウントと共有できませんでした。もう一度［登録する］を押すと続きから進みます。 |
+    | `CASHBOOK_COPY_FAILED` | 出納帳を雛形から作れませんでした。もう一度［登録する］を押してください。 |
+    | `CASH_FOLDER_CHOICE` | フォルダを選んでください。 |
+    | `CASH_NOT_REGISTERED` | この顧客には現金レシートが登録されていません（「設定」で登録できます）。 |
+    | `CASH_ALREADY_RUNNING` | 現金レシートの記帳が起動中・記帳中です（または状態を確かめられません）。終わると上の帯に出ます。 |
+    | `CASH_START_FAILED` | 記帳を起動できませんでした（HTTP <detail.status>）。 |
+    | `CASH_START_UNCONFIRMED` | 起動の返事が受け取れませんでした。記帳が動いているかもしれないので、状態を確かめています。 |
+    | `WRITE_VERIFY_FAILED` | 書き込みを確かめられませんでした。もう一度押してください。 |
+    | `FOLDER_STRUCTURE` | 顧客のフォルダの形が想定と違います。 |
+
+    ほかに `TEXT.cash` に置く文: 確かめの窓の見出し（「現金レシートの記帳」）と文（11 の 2）・起動の成功の文（11 の 5）・帯の文（8）・欄の文（9）・登録の文（14）。
+
+16. **安全**: 足す関数は `innerHTML`・`insertAdjacentHTML`・`outerHTML`・`document.write` を使わない（今のファイルの流儀）。リンクは `CASH_BOOK_URL_PREFIX` で始まる URL だけ。画面からサーバーへ送るのは顧客 ID と、登録の `cashFolderId`（下調べの返事の値）だけ（C7。サーバーが確かめ直す）。
+
+17. **テスト `test/cash-ui.test.js`**（`cashui N`。`browserWorld` を使い、1 件ずつ子プロセス＝`freee-card-names-ui.test.js` の `asyncTest` と同じ形。値はすべて架空。`.steps`・`.workspace` の節は `freee-card-names-ui` のように自分で足す）:
+    1. 上のメニューは「取込・記帳」、設定の戻るは「取込・記帳へ戻る」（HTML の文字）。
+    2. 顧客を選ぶと切り替えが見え、既定はクレカ明細（`aria-pressed`・`workspace` の class に `cash-mode` が無い・`cash-panel` は隠れる）。顧客が無い・設定を開いた → 切り替えは隠れる。
+    3. 未登録の顧客: `mode-cash` は押せず「設定で登録できます」。オーナーでない: 押せず「オーナーだけ」の文。`chooseCashMode('cash')` を直に呼んでも変わらない。
+    4. 現金の表示: `workspace` の class が `workspace cash-mode`・`.steps` と `final-wrap` が隠れる・`cash-panel` が見える。HTML の CSS に 3 の規則が全部ある（`.workspace.cash-mode > .panel:not(.customers):not(.cash) { display: none; }`・`[hidden]` の 3 つ・`.panel.cash` の位置 2 つ）。クレカ明細に戻すと元どおり（`files-content`・`review-content`・`import-button` の状態も切り替えの前と同じ）。
+    5. 現金の表示に入ると `webAppCashOverview` が 1 回・引数は `[顧客 ID]`。返事の本数（まだ読んでいない・要確認が残る・対象外）・月の表・フォルダ名・出納帳のリンク（`href` がそのまま）が出る。`tooMany`・`review.available: false`・`ok: false`（コードの文）の 3 通り。
+    6. 古い数えを捨てる（返事を `defer` にし、返る前に顧客を変える／クレカ明細に戻す → 返事は描かれない）。
+    7. 起動: 確かめの窓に本数と「途中で止められません」。いいえ → 呼ばない。はい → `webAppStartCashRun` が 1 回・引数は `[顧客 ID]` だけ。返事の後 `isMutationBusy()` は false・顧客一覧のボタンが押せる・`chooseCustomer` で別の顧客へ移れる・`import-button` はクレカの条件どおり。
+    8. 起動の後の帯「現金レシート：<名> 記帳中（開始 hh:mm）」（`hh:mm` はテストの中で同じ `Intl` で作る）。`setInterval` は 1 つ・間隔 15000。
+    9. 問い合わせ: `advance` で `webAppCashStatus([顧客 ID])`。`RUNNING` の間、ほかのサーバー呼び出しは 0。`DONE` で帯が「完了：<summary>」・リンク・× に変わり、`intervals` が空になる。× で帯が消える（`hidden`）。
+    10. 帯は残る: クレカ明細へ戻す・別の顧客を選ぶ・設定を開く、のどれでも帯の文が同じ。
+    11. 古い状態の返事を捨てる（`defer` の間に × で消した・起動し直した → 前の返事で帯が変わらない）。問い合わせ中は次の `advance` で 2 本目を出さない。
+    12. F5: bootstrap の `cash.state` が `RUNNING`・`STARTING` の顧客は、すぐ `webAppCashStatus` が 1 回・`setInterval` がある。`DONE`・空は呼ばない。オーナーでなければ呼ばない。
+    13. 起動の返事のコード: `CASH_ALREADY_RUNNING` → 見張りが付く・注意のお知らせ／`CASH_START_UNCONFIRMED` →「起動しています」の帯／`CASH_START_FAILED`（`status: 403`）→「HTTP 403」の文・見張りなし・数えを 1 回呼び直す／投げた → エラーのお知らせ・数えを呼び直す。
+    14. 2 回押し: 起動の返事が `defer` の間にもう一度押しても 1 回だけ。確かめの窓が開いている間にもう一度押しても窓の約束は 1 つ（`formatConfirmResolve` が置き換わらない）。
+    15. 2 時間: `options.clock` で時計を進め、`RUNNING` が続いても 2 時間を過ぎたら問い合わせが止まり、帯が「2 時間たっても…」・× が出る。
+    16. `UNKNOWN` の返事・呼び出しの失敗: 帯に出て、問い合わせは続く。`NONE` → 見張りが消える。
+    17. 顧客一覧の札: 登録済みに「現金」、記帳中に「現金 記帳中」、終わって × で消した後は「現金」。
+    18. クレカの記帳の最中（`state.importBusy = true`）でも現金へ切り替えられ、`cash-start` が押せる。顧客一覧は押せないまま。
+    19. 数えの返事の `last.state` が `RUNNING` → 見張りが付く。
+    20. 設定の「現金レシートの登録」: 切り替え（見出し・`aria-pressed`・3 つの欄の `hidden`）／顧客を選ぶ → 下調べの引数 `[ID, null]`・`defer` の間は「調べています…」／`READY` の中身／`alreadyRegistered` は押せない／`NEED_CHOICE` → ボタン → 下調べ `[ID, 選んだ ID]`／`STOPPED` の文と子の名前（ボタンは無い）／古い下調べを捨てる／法人は選べない。
+    21. 登録: 確かめ → `webAppRegisterCashReceipts` の引数は `{customerId, cashFolderId}` のちょうど 2 つ → 成功で `webAppBootstrap` がもう 1 回・下調べがもう 1 回・その顧客の `mode-cash` が押せる。`ok: false` の文。登録の最中は設定の切り替え・戻る・`nav-import` が押せない。
+    22. 顧客登録の後の［続けて現金レシートを登録］→ 現金の登録の欄にその顧客で下調べ。
+    23. 文は全部 `textContent`: 顧客名・フォルダ名・summary に `<img src=x onerror=alert(1)>` を入れても、そのままの文字で出て `img` の要素ができない。`<script>` の中で足した関数に `innerHTML`・`insertAdjacentHTML`・`outerHTML`・`document.write` が無い。
+    24. リンクの守り: `cashbookUrl` が `javascript:` などで始まるときはリンクを出さない（欄と帯の両方）。
+    25. 現金の表示にしてからクレカに戻すと、選んだカードフォルダ・ファイル・要確認の入力（`partnerInputs`）がそのまま。
+    変異 `U1〜U11`（確かめたら必ず元へ戻す。`false &&` などを本体に残さない）: U1 数えの世代の確かめを外す（6）／U2 状態の `token` の確かめを外す（11）／U3 `clearInterval` を外す（9）／U4 `cash-mode` の class を付けない（4）／U5 `chooseCustomer` で見張りを消す（10）／U6 起動の 2 回押しの守りを外す（14）／U7 bootstrap の立て直しを外す（12）／U8 summary を `innerHTML` で出す（23）／U9 2 時間の止めを外す（15）／U10 下調べの世代の確かめを外す（20）／U11 `manual_entry` の確かめを外す（`cashrun 51`）。
+
+18. **テスト `test/cash-run.test.js` に足す**（`cashrun 51〜`。今のテストは変えない）:
+    51. 処理管理に `manual_entry`（ファイル A に 2 行）・`success`（B）・`error`（C）→ 名前に印が無く型が合う A は「要確認が残る」、B・C は「まだ読んでいない」。`months` は今の形のまま、`review.months` は同じ順・同じ数。直下のファイルも分かれる。
+    52. 処理管理のタブが無い・`openById` が投げる・行が上限を超える → `review.available: false`・`untouched`／`remaining` は `null`・`review.months` は `[]`。`pending`・`excluded`・`months` は今と同じ値。
+    53. `tooMany` → `review.available: false`。
+    54. 数えは Sheets API を 1 回も呼ばない（今ある数え方で 0）。処理管理の範囲の読みは 1 回だけ。
+    55. 返す値に、ファイルの名前と処理管理の中身（ファイル ID・状態の文字）が入らない。
+
+19. **決めたこと（Claude の判断。利用者に報告する）**:
+    1. 切り替えは作業欄の上の帯に置く（格子に行を足すと今の並びのテストが崩れる）。
+    2. クレカの記帳の最中でも現金へ切り替えて起動できる（§1.1 の「記帳中にも同時に」）。顧客を変えるのは、今までどおりクレカの記帳が終わってから。
+    3. 顧客を選び直すとクレカ明細に戻る（既定）。
+    4. 現金の表示と状態の問い合わせはオーナーだけ（入口の認可に合わせた。K-W1 で見直す）。
+    5. 未記帳が 0 本でも［記帳を実行］は押せる。要確認が残るレシートは読み直すだけで行は増えない（確かめの窓に書く）。
+    6. 問い合わせは 2 時間で止める（ジョブの上限は 3600 秒）。
+    7. 帯の出納帳のリンクは、その顧客の数えを見たときに覚えた URL だけ（状態の返事に ID を足さない＝C13）。F5 の後、数えを見ていない顧客の帯にはリンクが出ない。
+    8. 「要確認が残る」の数えは、出納帳の「処理管理」を `SpreadsheetApp` で 1 回読む（数えるときだけ。問い合わせでは読まない）。
+    9. 下調べで「現金」のフォルダが見つからないとき、経費の中の子を画面から選ばせない（選び間違いを避ける。名前の一覧だけ出す。要るなら後で）。
+
 ## 8. 変えてよいファイル
 
 - 第 1 歩: `src/config.py`・`src/main.py`・`src/processing/manager.py`・`src/sheets/client.py`（タブの確かめだけ）・新しい `src/sheets/direct.py`・`src/sheets/run_lock.py`・`tests/`・`README.md`・`.env.example`
 - 第 2〜4 歩: 新しい `65_CashReceipts.gs`・`80_WebApp.gs`（入口と bootstrap）・`81_WebAppUi.html`・`appsscript.json`・`06_ErrorCatalog.gs`（コード）・`test/`
+- 第 4 歩で変えるのは §7.1 の 1 のとおり（`81_WebAppUi.html`・`66_CashRun.gs` の数えの内訳・テスト）
 - 触らない: `02_CustomerMaster.gs`・`59_CustomerRegistration.gs`・`70`・`71`・`10`〜`58`
 
 ## 9. 実装の順と、入れるまでの手順
@@ -522,6 +742,9 @@ cashStatus_(customerId)               -> 状態（§6.4）
 3. ［記帳を実行］→ すぐ画面が返る → そのままクレカ明細を 1 本記帳できる → 帯が結果に変わる → 出納帳に行・レシートに【済】。
 4. 記帳中にもう一度押せない。記帳中にメニューから同じ顧客を流すと、後のほうは何も書かない。
 5. メニューからの実行は今までどおり。
+6. （第 4 歩）テスト顧客で「現金レシート」を選ぶと、まだ読んでいない・要確認が残る・対象外の本数と、出納帳へのリンクが出る（12-02 の数えでは、要確認が残る 16 本）。
+7. （第 4 歩）記帳中に F5 → 帯と顧客一覧の「現金 記帳中」が戻り、終わると帯が結果に変わる。
+8. （第 4 歩）「設定」→「現金レシートの登録」でテスト顧客を選ぶと「登録済み」と出て、［登録する］は押せない。
 
 ## 11. Claude の判断（利用者の決定ではないもの）
 
