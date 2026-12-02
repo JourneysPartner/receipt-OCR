@@ -604,6 +604,31 @@ module.exports = ({test, assert}) => {
     w.pending[0].reply(plain({ok: true, state: 'RUNNING', startedAt: STARTED}));
     await tick();
     assert.equal(w.ui.state.cashStartBusy, false);
+
+    // 起動中（cashStartBusy）は、直に呼んでも窓を開かず、呼ばない（§7.2 の 3）。
+    const busy = world();
+    await busy.select('K9001');
+    await busy.enterCash();
+    busy.ui.state.cashStartBusy = true;
+    await busy.ui.startCashRunFromPanel();
+    await tick();
+    assert.equal(busy.ui.state.formatConfirmResolve, null);
+    assert.notEqual(busy.ids['confirm-dialog'].open, true);
+    assert.equal(busy.startCalls().length, 0);
+
+    // 窓が開いている間に見張りが付いたら、［実行する］でも起動しない（§7.2 の 3）。
+    const raced = world({webAppStartCashRun: () => ({defer: true})});
+    await raced.select('K9001');
+    await raced.enterCash();
+    raced.ids['cash-start'].fire('click');
+    await tick();
+    assert.equal(typeof raced.ui.state.formatConfirmResolve, 'function');
+    raced.ui.cashTrackRun('K9001', 'RUNNING', STARTED);
+    await tick();
+    raced.ids['confirm-submit'].fire('click');
+    await tick();
+    await tick();
+    assert.equal(raced.startCalls().length, 0);
   });
 
   // cashui 15
@@ -925,6 +950,144 @@ module.exports = ({test, assert}) => {
     assert.equal(w.ui.state.files.length, 1);
     assert.deepEqual(plain(w.ui.state.partnerInputs.get('review-1')),
       {partner: '架空商店', checked: true});
+  });
+
+  // cashui 26
+  asyncTest('cashui 26: a late bootstrap reply never brings a dismissed watch back', async () => {
+    const w = world({webAppBootstrap: {defer: true}});
+    await w.select('K9001');
+    await w.enterCash();
+    const lateBootstrap = w.ui.bootstrap();
+    await tick();
+    await w.start();
+    w.responses.webAppCashStatus = plain({state: 'DONE', summary: '完了', startedAt: STARTED,
+      finishedAt: FINISHED});
+    await w.tickAdvance(15000);
+    assert.equal(w.ui.state.cashRuns['K9001'].state, 'DONE');
+    w.ui.el['cash-banner'].querySelectorAll('button')[0].fire('click');
+    await tick();
+    assert.equal(w.ui.el['cash-banner'].hidden, true);
+    assert.equal(w.ui.state.cashRuns['K9001'], undefined);
+
+    const statusBefore = w.statusCalls().length;
+    w.pending[0].reply(plain(Object.assign({}, BOOTSTRAP, {
+      customers: [Object.assign({}, BOOTSTRAP.customers[0],
+        {cash: {registered: true, state: 'RUNNING'}})]
+    })));
+    await lateBootstrap;
+    await tick();
+    assert.equal(w.ui.state.cashRuns['K9001'], undefined);
+    assert.equal(w.ui.state.customers[0].cash.state, 'DONE');
+    assert.equal(w.statusCalls().length, statusBefore);
+    assert.equal(w.intervals.size, 0);
+    assert.equal(w.cashTag('架空 太郎'), '現金');
+  });
+
+  // cashui 27
+  asyncTest('cashui 27: a late bootstrap reply keeps one watch and the newer state', async () => {
+    const running = world({webAppBootstrap: {defer: true}});
+    await running.select('K9001');
+    await running.enterCash();
+    const bootA = running.ui.bootstrap();
+    await tick();
+    await running.start();
+    running.pending[0].reply(plain(Object.assign({}, BOOTSTRAP, {
+      customers: [Object.assign({}, BOOTSTRAP.customers[0],
+        {cash: {registered: true, state: 'DONE'}})]
+    })));
+    await bootA;
+    await tick();
+    assert.equal(Object.keys(running.ui.state.cashRuns).length, 1);
+    assert.equal(running.ui.state.cashRuns['K9001'].state, 'RUNNING');
+    assert.equal(running.ui.state.customers[0].cash.state, 'RUNNING');
+    assert.equal(running.statusCalls().length, 0);
+
+    const stale = world({webAppBootstrap: {defer: true}});
+    await stale.select('K9001');
+    await stale.enterCash();
+    const bootB = stale.ui.bootstrap();
+    await tick();
+    await stale.start();
+    stale.responses.webAppCashStatus = plain({state: 'DONE', summary: '完了', startedAt: STARTED,
+      finishedAt: FINISHED});
+    await stale.tickAdvance(15000);
+    assert.equal(stale.ui.state.cashRuns['K9001'].state, 'DONE');
+    const statusBefore = stale.statusCalls().length;
+    stale.pending[0].reply(plain(Object.assign({}, BOOTSTRAP, {
+      customers: [Object.assign({}, BOOTSTRAP.customers[0],
+        {cash: {registered: true, state: 'RUNNING'}})]
+    })));
+    await bootB;
+    await tick();
+    assert.equal(Object.keys(stale.ui.state.cashRuns).length, 1);
+    assert.equal(stale.ui.state.cashRuns['K9001'].state, 'DONE');
+    assert.equal(stale.ui.state.customers[0].cash.state, 'DONE');
+    assert.equal(stale.statusCalls().length, statusBefore);
+    assert.equal(stale.cashTag('架空 太郎'), '現金');
+
+    // bootstrap を呼んだ後に画面が何も知らないときは、返事の新しい状態に従う（seq の境目）。
+    const fresh = world({webAppBootstrap: {defer: true}});
+    await fresh.select('K9001');
+    await fresh.enterCash();
+    await fresh.start();
+    fresh.responses.webAppCashStatus = plain({state: 'DONE', summary: '完了', startedAt: STARTED,
+      finishedAt: FINISHED});
+    await fresh.tickAdvance(15000);
+    fresh.ui.el['cash-banner'].querySelectorAll('button')[0].fire('click');
+    await tick();
+    assert.equal(fresh.ui.state.cashRuns['K9001'], undefined);
+    const statusBeforeFresh = fresh.statusCalls().length;
+    fresh.responses.webAppCashStatus = plain({state: 'RUNNING', startedAt: STARTED});
+    const bootC = fresh.ui.bootstrap();
+    await tick();
+    fresh.pending[0].reply(plain(Object.assign({}, BOOTSTRAP, {
+      customers: [Object.assign({}, BOOTSTRAP.customers[0],
+        {cash: {registered: true, state: 'RUNNING'}})]
+    })));
+    await bootC;
+    await tick();
+    assert.equal(fresh.ui.state.customers[0].cash.state, 'RUNNING');
+    assert.equal(fresh.ui.state.cashRuns['K9001'].state, 'RUNNING');
+    assert.equal(fresh.statusCalls().length, statusBeforeFresh + 1);
+  });
+
+  // cashui 28
+  asyncTest('cashui 28: a poll that never returns still stops after two hours and takes a late DONE', async () => {
+    const base = Date.parse('2026-12-02T09:00:00+09:00');
+    const w = world({webAppCashStatus: {defer: true}}, {browser: {clock: true, now: base}});
+    await w.select('K9001');
+    await w.enterCash();
+    await w.start();
+    await w.tickAdvance(15000);
+    assert.equal(w.pending.length, 1);
+    assert.equal(w.ui.state.cashRuns['K9001'].inFlight, true);
+    assert.equal(w.intervals.size, 1);
+    w.setNow(base + 7200001);
+    await w.tickAdvance(1);
+    assert.equal(w.ui.state.cashRuns['K9001'].stalled, true);
+    assert.ok(w.bannerText().indexOf('2 時間たっても終わりを確かめられません') >= 0, w.bannerText());
+    assert.equal(w.intervals.size, 0);
+    w.pending[0].reply(plain({state: 'DONE', summary: '完了', startedAt: STARTED,
+      finishedAt: FINISHED}));
+    await tick();
+    assert.equal(w.ui.state.cashRuns['K9001'].stalled, false);
+    assert.ok(w.bannerText().indexOf('完了：完了') >= 0, w.bannerText());
+  });
+
+  // cashui 29
+  asyncTest('cashui 29: the stalled banner has no cashbook link but has the close button', async () => {
+    const base = Date.parse('2026-12-02T09:00:00+09:00');
+    const w = world({webAppCashStatus: {defer: true}}, {browser: {clock: true, now: base}});
+    await w.select('K9001');
+    await w.enterCash();
+    assert.equal(w.ui.state.cashbookUrls['K9001'], BOOK_URL);
+    await w.start();
+    await w.tickAdvance(15000);
+    w.setNow(base + 7200001);
+    await w.tickAdvance(1);
+    assert.ok(w.bannerText().indexOf('2 時間たっても終わりを確かめられません') >= 0, w.bannerText());
+    assert.equal(w.ui.el['cash-banner'].querySelectorAll('a').length, 0);
+    assert.equal(w.ui.el['cash-banner'].querySelectorAll('button').length, 1);
   });
 };
 
