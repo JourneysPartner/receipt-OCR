@@ -100,6 +100,19 @@
     .panel.drive { grid-column: 2; grid-row: 1 / span 2; }
     .panel.files { grid-column: 3; grid-row: 1; }
     .panel.reviews { grid-column: 3; grid-row: 2; }
+    /* 現金レシート（仕様 §7・§7.1）。欄は作業欄の格子の行を足さずに重ねる。 */
+    .workspace.cash-mode > .panel:not(.customers):not(.cash) { display: none; }
+    .panel.cash { grid-column: 2 / -1; grid-row: 1 / span 2; }
+    .panel.cash[hidden] { display: none; }
+    .mode-switch { display: flex; align-items: center; gap: 8px; margin: 12px 22px 0; }
+    .mode-switch[hidden] { display: none; }
+    .mode-switch button[aria-pressed="true"] { color: var(--brand); background: var(--brand-soft); font-weight: 700; }
+    .cash-banner { display: flex; flex-direction: column; gap: 6px; margin: 8px 22px 0; }
+    .cash-banner[hidden] { display: none; }
+    .cash-banner-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--brand-soft); }
+    .cash-banner-item.done { background: #e8f5ee; }
+    .cash-banner-item.failed { background: #fdecea; }
+    .cash-banner-close { margin-left: auto; }
     .panel {
       min-width: 0;
       border: 1px solid var(--line);
@@ -289,6 +302,7 @@
       .panel.drive { grid-column: 2; grid-row: 1; }
       .panel.files { grid-column: 1 / -1; grid-row: 2; }
       .panel.reviews { grid-column: 1 / -1; grid-row: 3; }
+      .panel.cash { grid-column: 2; grid-row: 1 / span 3; }
     }
   </style>
 </head>
@@ -299,12 +313,14 @@
   </header>
 
   <nav class="utility-nav" aria-label="機能">
-    <button type="button" id="nav-import" class="active">クレカ取込・記帳</button>
+    <button type="button" id="nav-import" class="active">取込・記帳</button>
     <button type="button" data-coming-soon>取引一覧</button>
     <button type="button" data-coming-soon>レポート</button>
     <button type="button" data-coming-soon>マスタ管理</button>
     <button type="button" id="nav-settings">設定</button>
   </nav>
+
+  <section id="cash-banner" class="cash-banner" role="status" aria-live="polite" hidden></section>
 
   <div class="steps" aria-label="進捗">
     <div class="step current" data-step="1">1. 顧客選定</div>
@@ -315,6 +331,13 @@
   </div>
 
   <section id="notice" class="notice" role="status" aria-live="polite"></section>
+
+  <div id="mode-switch" class="mode-switch" role="group" aria-label="記帳するもの" hidden>
+    <span id="mode-customer-name" class="mode-customer"></span>
+    <button id="mode-card" type="button" class="button" aria-pressed="true">クレカ明細</button>
+    <button id="mode-cash" type="button" class="button" aria-pressed="false">現金レシート</button>
+    <span id="mode-cash-note" class="muted"></span>
+  </div>
 
   <main class="workspace">
     <section class="panel customers" aria-labelledby="customers-heading">
@@ -425,9 +448,22 @@
         </div>
       </div>
     </section>
+
+    <section class="panel cash" id="cash-panel" aria-labelledby="cash-heading" hidden>
+      <div class="panel-header"><h2 id="cash-heading">現金レシート</h2><span id="cash-customer-name" class="muted"></span></div>
+      <div class="panel-body">
+        <div id="cash-overview" aria-live="polite"></div>
+        <div id="cash-last" class="muted"></div>
+        <div id="cash-start-reason" class="muted"></div>
+        <div class="action-row">
+          <button id="cash-refresh" type="button" class="button">数え直す</button>
+          <button id="cash-start" type="button" class="button primary" disabled>記帳を実行</button>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <div class="final-wrap">
+  <div id="final-wrap" class="final-wrap">
     <section id="format-panel" class="panel final" aria-labelledby="format-heading" hidden>
       <div class="panel-header">
         <h2 id="format-heading">形式の確認</h2>
@@ -454,12 +490,13 @@
   <section id="settings-panel" class="panel settings-panel" aria-labelledby="settings-heading" hidden>
     <div class="panel-header">
       <h2 id="settings-heading">顧客一覧への登録</h2>
-      <button id="settings-back" type="button" class="button">クレカ取込・記帳へ戻る</button>
+      <button id="settings-back" type="button" class="button">取込・記帳へ戻る</button>
     </div>
     <div class="panel-body">
       <div class="settings-switch" role="group" aria-label="設定の種類">
         <button id="settings-view-registration" type="button" class="button" aria-pressed="true">顧客一覧への登録</button>
         <button id="settings-view-freee-card" type="button" class="button" aria-pressed="false">freee のカード名</button>
+        <button id="settings-view-cash" type="button" class="button" aria-pressed="false">現金レシートの登録</button>
       </div>
       <div id="registration-view">
       <section class="settings-step" aria-labelledby="registration-category-heading">
@@ -503,6 +540,7 @@
       </div>
       <div id="registration-next" hidden>
         <button id="registration-next-freee-card" type="button" class="button">続けて freee のカード名を設定</button>
+        <button id="registration-next-cash" type="button" class="button">続けて現金レシートを登録</button>
       </div>
       </div>
       <div id="freee-card-view" hidden>
@@ -530,6 +568,19 @@
           <button id="freee-card-save" type="button" class="button primary" disabled>保存する</button>
         </div>
         <div class="muted">ここで保存した対応は、次に［記帳を実行］して作る転記シートから、入力用シートの B1 に入ります。今ある転記シートの B1 は変わりません（手で直してください）。</div>
+      </div>
+      <div id="cash-registration-view" hidden>
+        <section class="settings-step" aria-labelledby="cash-reg-customer-heading">
+          <h3 id="cash-reg-customer-heading" class="subheading">1. 顧客</h3>
+          <select id="cash-reg-customer"></select>
+        </section>
+        <section id="cash-reg-folder-section" class="settings-step" aria-labelledby="cash-reg-folder-heading" hidden>
+          <h3 id="cash-reg-folder-heading" class="subheading">2. 現金レシートのフォルダと出納帳</h3>
+          <div id="cash-reg-status"></div>
+          <div id="cash-reg-choices" class="settings-list"></div>
+        </section>
+        <div class="action-row"><button id="cash-reg-submit" type="button" class="button primary" disabled>登録する</button></div>
+        <div class="muted">登録すると、出納帳を雛形から作り、記帳のサービスアカウントと共有します。レシートのフォルダの共有（編集者）は手で足してください。共有が無いと、記帳しても「対象なし」になります。</div>
       </div>
     </div>
   </section>
@@ -759,6 +810,107 @@
           }
           return 'この操作はできませんでした（' + (key || 'UNKNOWN') + '）。';
         }
+      }),
+      // 現金レシート（仕様 §7・§7.1）。コードの文言は §7.1 の 15 の表のとおり。
+      cash: Object.freeze({
+        confirmTitle: '現金レシートの記帳',
+        confirmText: function(name, overview) {
+          var text = '「' + name + '」の現金レシートを記帳します。';
+          if (!overview) {
+            text += '本数はまだ数えていません。';
+          } else if (overview.tooMany) {
+            text += '本数は多すぎて数えられません。';
+          } else if (overview.review && overview.review.available) {
+            text += 'まだ読んでいない ' + Number(overview.review.untouched || 0) +
+              ' 本・要確認が残る ' + Number(overview.review.remaining || 0) +
+              ' 本（読み直しますが、行は増えません）。';
+          } else {
+            text += '未記帳 ' + Number(overview.pending || 0) + ' 本。';
+          }
+          text += '\n記帳は Cloud Run で動き、途中で止められません。' +
+            '記帳の間もクレカ明細の作業を続けられます。';
+          return text;
+        },
+        started: function(name) {
+          return '現金レシートの記帳を始めました（' + name + '）。' +
+            '終わると上の帯に結果が出ます。クレカ明細の作業を続けられます。';
+        },
+        counting: '数えています…（フォルダの数によって数十秒かかります）',
+        tooMany: 'レシートが多すぎて数えられません（フォルダ 100・ファイル 3,000 まで）。記帳はできます。',
+        untouched: function(count) { return 'まだ読んでいないレシート：' + Number(count || 0) + ' 本'; },
+        remaining: function(count) {
+          return '要確認が残るレシート：' + Number(count || 0) +
+            ' 本（読んだが、出納帳に要確認の行があるため【済】が付いていません。' +
+            '記帳を実行すると読み直しますが、行は増えません）';
+        },
+        pendingUnknown: function(count) {
+          return '未記帳：' + Number(count || 0) + ' 本（内訳は出せませんでした）';
+        },
+        excluded: function(count) { return '対象外：' + Number(count || 0) + ' 本（HEIC など。記帳されません）'; },
+        folder: function(name) { return 'フォルダ：' + String(name || ''); },
+        cashbook: '出納帳：',
+        openCashbook: '出納帳を開く',
+        last: {
+          prefix: '最後の記帳：',
+          NONE: 'まだ記帳していません',
+          STARTING: '起動中',
+          RUNNING: '記帳中',
+          DONE: '完了',
+          FAILED: '記帳できませんでした',
+          START_FAILED: '起動できませんでした',
+          UNKNOWN: '状態が分かりません'
+        },
+        startReasonOwner: '記帳はオーナーだけができます',
+        startReasonRunning: '記帳中です。終わると上の帯に結果が出ます',
+        startReasonBusy: '起動しています…',
+        banner: {
+          starting: function(name, clock) {
+            return '現金レシート：' + name + ' 起動しています' + (clock ? '（開始 ' + clock + '）' : '');
+          },
+          running: function(name, clock) {
+            return '現金レシート：' + name + ' 記帳中' + (clock ? '（開始 ' + clock + '）' : '');
+          },
+          unknown: function(name, clock) {
+            return '現金レシート：' + name + ' 状態を確かめています' + (clock ? '（開始 ' + clock + '）' : '');
+          },
+          failedSuffix: '・状態を聞けませんでした。続けて確かめます',
+          stalled: function(name) {
+            return '現金レシート：' + name + ' 2 時間たっても終わりを確かめられません。画面を開き直してください';
+          },
+          done: function(name, summary) {
+            return '現金レシート：' + name + ' 完了：' + (summary || '完了');
+          },
+          failed: function(name, summary) {
+            return '現金レシート：' + name + ' 記帳できませんでした：' + String(summary || '');
+          },
+          startFailed: function(name, summary) {
+            return '現金レシート：' + name + ' 起動できませんでした：' + String(summary || '');
+          },
+          close: '閉じる',
+          closeLabel: '×'
+        },
+        codes: Object.freeze({
+          CASH_NOT_READY: '現金レシートの準備が済んでいません（システム管理者が準備の関数を流します）。',
+          CASH_TAB_INVALID: 'マスターの「現金レシート」タブが仕様と違います。',
+          CASH_FOLDER_NOT_FOUND: '経費のフォルダの中に「現金」を含むフォルダが見つかりません。',
+          CASH_FOLDER_OUTSIDE: '選んだフォルダが、経費のフォルダの直下にありません。',
+          CASH_FOLDER_IN_USE: 'このフォルダは、ほかの顧客かクレカの明細で使われています。',
+          CASH_ALREADY_REGISTERED: 'この顧客は別のフォルダで登録済みです。',
+          CASH_TEMPLATE_CONFLICT: '現金の雛形・置き場の設定がクレカの雛形と重なっています（システム管理者へ）。',
+          CASH_TEMPLATE_NOT_CLEAN: '現金の雛形に前の記録が残っています。雛形の「処理管理」「AI詳細ログ」「入力用」を空にしてください。',
+          CASH_TEMPLATE_TAB_MISSING: '現金の雛形に記帳するタブがありません。',
+          CASH_CORPORATE_UNSUPPORTED: '法人の顧客には、まだ現金レシートを登録できません。',
+          CASHBOOK_AMBIGUOUS: '出納帳の置き場に同じ名前のファイルがあり、どれを使うか決められません。',
+          CASHBOOK_SHARE_FAILED: '出納帳をサービスアカウントと共有できませんでした。もう一度［登録する］を押すと続きから進みます。',
+          CASHBOOK_COPY_FAILED: '出納帳を雛形から作れませんでした。もう一度［登録する］を押してください。',
+          CASH_FOLDER_CHOICE: 'フォルダを選んでください。',
+          CASH_NOT_REGISTERED: 'この顧客には現金レシートが登録されていません（「設定」で登録できます）。',
+          CASH_ALREADY_RUNNING: '現金レシートの記帳が起動中・記帳中です（または状態を確かめられません）。終わると上の帯に出ます。',
+          CASH_START_FAILED: '記帳を起動できませんでした（HTTP {status}）。',
+          CASH_START_UNCONFIRMED: '起動の返事が受け取れませんでした。記帳が動いているかもしれないので、状態を確かめています。',
+          WRITE_VERIFY_FAILED: '書き込みを確かめられませんでした。もう一度押してください。',
+          FOLDER_STRUCTURE: '顧客のフォルダの形が想定と違います。'
+        })
       }),
       // freee のカード名（仕様 §4.6・§4.8）。本文は仕様の表のとおり。
       freeeCard: Object.freeze({
@@ -1060,8 +1212,28 @@
       registrationRegistering: false,
       registrationSubmitPending: false,
       // 登録が終わった顧客。次の「freee のカード名」のボタンに使う（§4.7）。
-      registrationNextCustomerId: null
+      registrationNextCustomerId: null,
+      // 現金レシート（§7.1 の 4）。既定はクレカ明細。数えは世代で古い返事を捨てる。
+      cashMode: 'card',
+      cashGeneration: 0,
+      cashOverview: null,
+      cashOverviewLoading: false,
+      cashOverviewProblem: '',
+      cashStartBusy: false,
+      cashRuns: {},
+      cashRunToken: 0,
+      cashPollTimer: null,
+      cashbookUrls: {},
+      cashRegCustomerId: '',
+      cashRegGeneration: 0,
+      cashRegInspecting: null,
+      cashRegResult: null,
+      cashRegRegistering: false
     };
+
+    var CASH_POLL_MS = 15000;
+    var CASH_POLL_LIMIT_MS = 7200000;
+    var CASH_BOOK_URL_PREFIX = 'https://docs.google.com/spreadsheets/d/';
 
     var el = {};
     [
@@ -1106,6 +1278,12 @@
       , 'freee-card-csv-upload', 'freee-card-csv-warning'
       , 'freee-card-map-section', 'freee-card-map'
       , 'freee-card-orphans', 'freee-card-orphans-list', 'freee-card-save'
+      , 'cash-banner', 'mode-switch', 'mode-customer-name', 'mode-card', 'mode-cash', 'mode-cash-note'
+      , 'cash-panel', 'cash-heading', 'cash-customer-name', 'cash-overview', 'cash-last',
+      'cash-start-reason', 'cash-refresh', 'cash-start', 'final-wrap'
+      , 'settings-view-cash', 'cash-registration-view', 'cash-reg-customer'
+      , 'cash-reg-folder-section', 'cash-reg-status', 'cash-reg-choices', 'cash-reg-submit'
+      , 'registration-next-cash'
     ].forEach(function(id) { el[id] = document.getElementById(id); });
     var activeProgressTimers = Object.create(null);
 
@@ -1138,6 +1316,11 @@
         else if (name === 'webAppRecheckCustomerFixFile') runner.webAppRecheckCustomerFixFile(args[0], args[1], args[2]);
         else if (name === 'webAppRecoverStuckFile') runner.webAppRecoverStuckFile(args[0], args[1], args[2]);
         else if (name === 'webAppWithdrawFormat') runner.webAppWithdrawFormat(args[0], args[1]);
+        else if (name === 'webAppCashOverview') runner.webAppCashOverview(args[0]);
+        else if (name === 'webAppCashStatus') runner.webAppCashStatus(args[0]);
+        else if (name === 'webAppStartCashRun') runner.webAppStartCashRun(args[0]);
+        else if (name === 'webAppCashRegistrationInspect') runner.webAppCashRegistrationInspect(args[0], args[1]);
+        else if (name === 'webAppRegisterCashReceipts') runner.webAppRegisterCashReceipts(args[0]);
         else reject(new Error('Unknown server function'));
       });
     }
@@ -1481,6 +1664,515 @@
       return state.importBusy || state.resolveBusy || state.formatBusy || state.registrationBusy;
     }
 
+    // -----------------------------------------------------------------
+    // 現金レシート（仕様 §7・§7.1）
+    // -----------------------------------------------------------------
+
+    function cashInfo(customer) {
+      var cash = customer && customer.cash;
+      if (!cash || typeof cash !== 'object') return {registered: false, state: ''};
+      return {
+        registered: cash.registered === true,
+        state: typeof cash.state === 'string' ? cash.state : ''
+      };
+    }
+
+    function cashModeAvailable(customer) {
+      return state.isOwner === true && cashInfo(customer).registered === true;
+    }
+
+    function cashCustomerById(customerId) {
+      var wanted = String(customerId);
+      return (state.customers || []).filter(function(customer) {
+        return String(customer.customerId) === wanted;
+      })[0] || null;
+    }
+
+    function cashCustomerName(customerId) {
+      var customer = cashCustomerById(customerId);
+      return customer ? String(customer.customerName || customerId) : String(customerId);
+    }
+
+    function cashCodeText(code, detail) {
+      var key = String(code === null || code === undefined ? '' : code);
+      var table = TEXT.cash.codes;
+      var entry = Object.prototype.hasOwnProperty.call(table, key) ? table[key] : null;
+      if (typeof entry === 'string') {
+        var context = detail && typeof detail === 'object' ? detail : {};
+        if (key === 'CASH_START_FAILED') {
+          return entry.replace('{status}', String(context.status === undefined ? '' : context.status));
+        }
+        if (key === 'CASH_NOT_READY' && Array.isArray(context.missing) && context.missing.length) {
+          return entry + '足りないもの: ' + context.missing.map(String).join('・');
+        }
+        return entry;
+      }
+      return 'できませんでした（コード: ' + (key || 'UNKNOWN') + '）';
+    }
+
+    function cashClock(value) {
+      if (!value) return '';
+      var date = new Date(value);
+      if (isNaN(date.getTime())) return '';
+      return new Intl.DateTimeFormat('ja-JP',
+        {hour: '2-digit', minute: '2-digit', hour12: false}).format(date);
+    }
+
+    function applyViewMode() {
+      var customer = selectedCustomer();
+      var cash = state.cashMode === 'cash' && Boolean(customer);
+      document.querySelectorAll('.steps').forEach(function(node) {
+        node.hidden = state.settingsOpen || cash;
+      });
+      document.querySelectorAll('.workspace').forEach(function(node) {
+        node.hidden = state.settingsOpen;
+        node.className = cash ? 'workspace cash-mode' : 'workspace';
+      });
+      el['final-wrap'].hidden = cash;
+      el['cash-panel'].hidden = !cash;
+      el['mode-switch'].hidden = state.settingsOpen || !customer;
+    }
+
+    function renderModeSwitch() {
+      var customer = selectedCustomer();
+      el['mode-customer-name'].textContent = customer ? String(customer.customerName || '') : '';
+      el['mode-card'].setAttribute('aria-pressed', state.cashMode === 'card' ? 'true' : 'false');
+      el['mode-cash'].setAttribute('aria-pressed', state.cashMode === 'cash' ? 'true' : 'false');
+      el['mode-card'].disabled = false;
+      el['mode-cash'].disabled = !cashModeAvailable(customer);
+      var note = '';
+      if (customer) {
+        if (!state.isOwner) note = '現金レシートはオーナーだけが使えます';
+        else if (!cashInfo(customer).registered) note = '設定で登録できます';
+      }
+      el['mode-cash-note'].textContent = note;
+    }
+
+    function chooseCashMode(mode) {
+      var customer = selectedCustomer();
+      if (!customer) return;
+      if (mode !== 'card' && mode !== 'cash') return;
+      if (mode === 'cash' && !cashModeAvailable(customer)) return;
+      if (state.cashMode === mode) return;
+      state.cashMode = mode;
+      state.cashGeneration += 1;
+      state.cashOverview = null;
+      state.cashOverviewProblem = '';
+      applyViewMode();
+      renderModeSwitch();
+      renderCashPanel();
+      if (mode === 'cash') loadCashOverview(String(customer.customerId));
+    }
+
+    function cashRunActive(run) {
+      if (!run) return false;
+      if (run.stalled === true) return false;
+      return run.state === 'STARTING' || run.state === 'RUNNING' || run.state === 'UNKNOWN';
+    }
+
+    function ensureCashPolling() {
+      var active = Object.keys(state.cashRuns).some(function(customerId) {
+        return cashRunActive(state.cashRuns[customerId]);
+      });
+      if (active && state.cashPollTimer === null) {
+        state.cashPollTimer = setInterval(cashPollTick, CASH_POLL_MS);
+      } else if (!active && state.cashPollTimer !== null) {
+        clearInterval(state.cashPollTimer);
+        state.cashPollTimer = null;
+      }
+    }
+
+    function cashPollTick() {
+      Object.keys(state.cashRuns).forEach(function(customerId) {
+        var run = state.cashRuns[customerId];
+        if (!cashRunActive(run) || run.inFlight === true) return;
+        pollCashStatus(customerId);
+      });
+    }
+
+    function cashTrackRun(customerId, runState, startedAt) {
+      var wanted = String(customerId);
+      state.cashRuns[wanted] = {
+        customerId: wanted,
+        state: runState,
+        startedAt: startedAt || '',
+        finishedAt: '',
+        summary: '',
+        token: ++state.cashRunToken,
+        inFlight: false,
+        since: Date.now(),
+        failed: false,
+        stalled: false
+      };
+      var customer = cashCustomerById(wanted);
+      if (customer) {
+        if (!customer.cash || typeof customer.cash !== 'object') {
+          customer.cash = {registered: false, state: ''};
+        }
+        customer.cash.state = runState === 'UNKNOWN' ? 'RUNNING' : runState;
+      }
+      ensureCashPolling();
+      renderCashBanner();
+      renderCustomers();
+      renderCashPanel();
+    }
+
+    async function pollCashStatus(customerId) {
+      var wanted = String(customerId);
+      var run = state.cashRuns[wanted];
+      if (!cashRunActive(run)) return;
+      if (Date.now() - run.since > CASH_POLL_LIMIT_MS) {
+        run.stalled = true;
+        ensureCashPolling();
+        renderCashBanner();
+        return;
+      }
+      var token = run.token;
+      run.inFlight = true;
+      try {
+        var result = await gasCall('webAppCashStatus', [wanted]);
+        var current = state.cashRuns[wanted];
+        if (!current || current.token !== token) return;
+        current.inFlight = false;
+        applyCashStatus(wanted, result);
+      } catch (error) {
+        var failed = state.cashRuns[wanted];
+        if (!failed || failed.token !== token) return;
+        failed.inFlight = false;
+        failed.failed = true;
+        renderCashBanner();
+      }
+    }
+
+    function applyCashStatus(customerId, result) {
+      var wanted = String(customerId);
+      var run = state.cashRuns[wanted];
+      if (!run) return;
+      var value = result && typeof result.state === 'string' ? result.state : 'UNKNOWN';
+      var customer = cashCustomerById(wanted);
+      if (value === 'NONE') {
+        delete state.cashRuns[wanted];
+        if (customer && customer.cash) customer.cash.state = '';
+      } else if (value === 'STARTING' || value === 'RUNNING' || value === 'UNKNOWN') {
+        run.state = value;
+        if (result && typeof result.startedAt === 'string' && result.startedAt) {
+          run.startedAt = result.startedAt;
+        }
+        run.failed = false;
+      } else if (value === 'DONE' || value === 'FAILED' || value === 'START_FAILED') {
+        run.state = value;
+        if (result && typeof result.startedAt === 'string') run.startedAt = result.startedAt;
+        if (result && typeof result.finishedAt === 'string') run.finishedAt = result.finishedAt;
+        run.summary = result && result.summary === undefined ? '' : String(result.summary || '');
+        if (customer && customer.cash) customer.cash.state = value;
+        if (state.cashMode === 'cash' &&
+            String(state.selectedCustomerId) === wanted) loadCashOverview(wanted);
+      } else {
+        run.state = 'UNKNOWN';
+        run.failed = false;
+      }
+      ensureCashPolling();
+      renderCashBanner();
+      renderCustomers();
+      renderCashPanel();
+    }
+
+    function dismissCashRun(customerId) {
+      var wanted = String(customerId);
+      var run = state.cashRuns[wanted];
+      if (!run || cashRunActive(run)) return;
+      delete state.cashRuns[wanted];
+      ensureCashPolling();
+      renderCashBanner();
+      renderCustomers();
+    }
+
+    function cashResumeFromBootstrap() {
+      if (state.isOwner !== true) return;
+      (state.customers || []).forEach(function(customer) {
+        var info = cashInfo(customer);
+        if (!info.registered) return;
+        if (info.state !== 'RUNNING' && info.state !== 'STARTING') return;
+        var id = String(customer.customerId);
+        var run = state.cashRuns[id];
+        if (run && cashRunActive(run)) return;
+        cashTrackRun(id, info.state, '');
+        pollCashStatus(id);
+      });
+    }
+
+    function cashAppendBookLink(parent, customerId) {
+      var url = state.cashbookUrls[String(customerId)];
+      if (typeof url !== 'string' || url.indexOf(CASH_BOOK_URL_PREFIX) !== 0) return;
+      var anchor = document.createElement('a');
+      anchor.textContent = TEXT.cash.openCashbook;
+      anchor.setAttribute('href', url);
+      anchor.setAttribute('target', '_blank');
+      anchor.setAttribute('rel', 'noopener');
+      parent.appendChild(anchor);
+    }
+
+    function renderCashBanner() {
+      var banner = el['cash-banner'];
+      banner.textContent = '';
+      var runs = Object.keys(state.cashRuns).map(function(customerId) {
+        return state.cashRuns[customerId];
+      }).sort(function(left, right) {
+        var leftName = cashCustomerName(left.customerId);
+        var rightName = cashCustomerName(right.customerId);
+        return leftName === rightName ? 0 : (leftName < rightName ? -1 : 1);
+      });
+      if (!runs.length) {
+        banner.hidden = true;
+        return;
+      }
+      banner.hidden = false;
+      runs.forEach(function(run) {
+        var item = document.createElement('div');
+        var finished = run.state === 'DONE' || run.state === 'FAILED' || run.state === 'START_FAILED';
+        var failed = run.state === 'FAILED' || run.state === 'START_FAILED';
+        item.className = 'cash-banner-item' + (finished ? (failed ? ' failed' : ' done') : '');
+        var name = cashCustomerName(run.customerId);
+        var clock = cashClock(run.startedAt);
+        var text = '';
+        if (run.stalled === true) {
+          text = TEXT.cash.banner.stalled(name);
+        } else if (run.state === 'STARTING') {
+          text = TEXT.cash.banner.starting(name, clock);
+        } else if (run.state === 'RUNNING') {
+          text = TEXT.cash.banner.running(name, clock);
+        } else if (run.state === 'UNKNOWN') {
+          text = TEXT.cash.banner.unknown(name, clock);
+        } else if (run.state === 'DONE') {
+          text = TEXT.cash.banner.done(name, run.summary);
+        } else if (run.state === 'FAILED') {
+          text = TEXT.cash.banner.failed(name, run.summary);
+        } else if (run.state === 'START_FAILED') {
+          text = TEXT.cash.banner.startFailed(name, run.summary);
+        }
+        if (cashRunActive(run) && run.failed === true) text += TEXT.cash.banner.failedSuffix;
+        var label = document.createElement('span');
+        label.textContent = text;
+        item.appendChild(label);
+        if (finished || run.stalled === true) cashAppendBookLink(item, run.customerId);
+        if (finished || run.stalled === true) {
+          var close = document.createElement('button');
+          close.type = 'button';
+          close.className = 'button cash-banner-close';
+          close.setAttribute('aria-label', TEXT.cash.banner.close);
+          close.textContent = TEXT.cash.banner.closeLabel;
+          close.addEventListener('click', function() { dismissCashRun(run.customerId); });
+          item.appendChild(close);
+        }
+        banner.appendChild(item);
+      });
+    }
+
+    function cashAppendOverViewText(parent, text) {
+      var node = document.createElement('div');
+      node.textContent = String(text === null || text === undefined ? '' : text);
+      parent.appendChild(node);
+      return node;
+    }
+
+    function renderCashOverview() {
+      var container = el['cash-overview'];
+      container.textContent = '';
+      var customer = selectedCustomer();
+      if (!customer) return;
+      var customerId = String(customer.customerId);
+      if (state.cashOverviewLoading) {
+        cashAppendOverViewText(container, TEXT.cash.counting);
+        return;
+      }
+      if (state.cashOverviewProblem) {
+        cashAppendOverViewText(container, state.cashOverviewProblem);
+        return;
+      }
+      var overview = state.cashOverview;
+      if (!overview) return;
+      cashAppendOverViewText(container, TEXT.cash.folder(overview.folderName));
+      if (overview.tooMany) {
+        cashAppendOverViewText(container, TEXT.cash.tooMany);
+      } else {
+        var review = overview.review && typeof overview.review === 'object' ? overview.review : null;
+        var reviewAvailable = Boolean(review && review.available === true);
+        if (reviewAvailable) {
+          cashAppendOverViewText(container, TEXT.cash.untouched(review.untouched));
+          cashAppendOverViewText(container, TEXT.cash.remaining(review.remaining));
+        } else {
+          cashAppendOverViewText(container, TEXT.cash.pendingUnknown(overview.pending));
+        }
+        cashAppendOverViewText(container, TEXT.cash.excluded(overview.excluded));
+
+        var months = Array.isArray(overview.months) ? overview.months : [];
+        var reviewMonths = reviewAvailable && Array.isArray(review.months) ? review.months : [];
+        var table = document.createElement('table');
+        var head = document.createElement('thead');
+        var headRow = document.createElement('tr');
+        (reviewAvailable ?
+          ['フォルダ', 'まだ読んでいない', '要確認が残る', '対象外'] :
+          ['フォルダ', '未記帳', '対象外']).forEach(function(label) {
+          var th = document.createElement('th');
+          th.textContent = label;
+          headRow.appendChild(th);
+        });
+        head.appendChild(headRow);
+        table.appendChild(head);
+        var body = document.createElement('tbody');
+        months.forEach(function(month, index) {
+          var row = document.createElement('tr');
+          var name = month && month.name ? String(month.name) : '（直下）';
+          var cells = reviewAvailable ? [
+            name,
+            String(Number((reviewMonths[index] || {}).untouched || 0)),
+            String(Number((reviewMonths[index] || {}).remaining || 0)),
+            String(Number((month && month.excluded) || 0))
+          ] : [name, String(Number((month && month.pending) || 0)),
+            String(Number((month && month.excluded) || 0))];
+          cells.forEach(function(value) {
+            var td = document.createElement('td');
+            td.textContent = value;
+            row.appendChild(td);
+          });
+          body.appendChild(row);
+        });
+        table.appendChild(body);
+        container.appendChild(table);
+      }
+
+      if (typeof overview.cashbookUrl === 'string' &&
+          overview.cashbookUrl.indexOf(CASH_BOOK_URL_PREFIX) === 0) {
+        state.cashbookUrls[customerId] = overview.cashbookUrl;
+        var book = document.createElement('div');
+        var bookLabel = document.createElement('span');
+        bookLabel.textContent = TEXT.cash.cashbook;
+        book.appendChild(bookLabel);
+        cashAppendBookLink(book, customerId);
+        container.appendChild(book);
+      }
+    }
+
+    function renderCashLast() {
+      var customer = selectedCustomer();
+      var run = customer ? state.cashRuns[String(customer.customerId)] : null;
+      var values = run || (state.cashOverview && state.cashOverview.last) || null;
+      if (!values) {
+        el['cash-last'].textContent = '';
+        return;
+      }
+      var stateValue = typeof values.state === 'string' ? values.state : 'UNKNOWN';
+      var labels = TEXT.cash.last;
+      var label = Object.prototype.hasOwnProperty.call(labels, stateValue) ?
+        labels[stateValue] : labels.UNKNOWN;
+      var text = labels.prefix + label;
+      var times = [];
+      if (values.startedAt) times.push('開始 ' + formatDate(values.startedAt, true));
+      if (values.finishedAt) times.push('終了 ' + formatDate(values.finishedAt, true));
+      if (times.length) text += '（' + times.join('・') + '）';
+      if (values.summary) text += ' ' + String(values.summary);
+      el['cash-last'].textContent = text;
+    }
+
+    function renderCashPanel() {
+      var customer = selectedCustomer();
+      if (state.cashMode !== 'cash' || !customer) {
+        el['cash-start'].disabled = true;
+        return;
+      }
+      var customerId = String(customer.customerId);
+      el['cash-customer-name'].textContent = String(customer.customerName || '');
+      renderCashOverview();
+      renderCashLast();
+      var run = state.cashRuns[customerId];
+      var running = cashRunActive(run);
+      el['cash-start'].disabled = !state.isOwner || !cashInfo(customer).registered ||
+        state.cashStartBusy || state.cashOverviewLoading || running;
+      el['cash-refresh'].disabled = state.cashOverviewLoading;
+      var reason = '';
+      if (!state.isOwner) reason = TEXT.cash.startReasonOwner;
+      else if (running) reason = TEXT.cash.startReasonRunning;
+      else if (state.cashStartBusy) reason = TEXT.cash.startReasonBusy;
+      el['cash-start-reason'].textContent = reason;
+    }
+
+    async function loadCashOverview(customerId) {
+      var wanted = String(customerId);
+      var generation = ++state.cashGeneration;
+      state.cashOverviewLoading = true;
+      state.cashOverview = null;
+      state.cashOverviewProblem = '';
+      renderCashPanel();
+      try {
+        var result = await gasCall('webAppCashOverview', [wanted]);
+        if (generation !== state.cashGeneration || state.cashMode !== 'cash' ||
+            String(state.selectedCustomerId) !== wanted) return;
+        if (result && result.ok === true) {
+          state.cashOverview = result;
+          if (typeof result.cashbookUrl === 'string' &&
+              result.cashbookUrl.indexOf(CASH_BOOK_URL_PREFIX) === 0) {
+            state.cashbookUrls[wanted] = result.cashbookUrl;
+          }
+          var last = result.last;
+          if (last && (last.state === 'RUNNING' || last.state === 'STARTING')) {
+            var run = state.cashRuns[wanted];
+            if (!run || !cashRunActive(run)) cashTrackRun(wanted, last.state, last.startedAt || '');
+          }
+        } else {
+          state.cashOverviewProblem = cashCodeText(result && result.code, result || {});
+        }
+      } catch (error) {
+        if (generation !== state.cashGeneration || state.cashMode !== 'cash' ||
+            String(state.selectedCustomerId) !== wanted) return;
+        state.cashOverviewProblem = failureMessage(error);
+      } finally {
+        if (generation === state.cashGeneration) {
+          state.cashOverviewLoading = false;
+          renderCashPanel();
+        }
+      }
+    }
+
+    async function startCashRunFromPanel() {
+      var customer = selectedCustomer();
+      if (!customer || state.cashMode !== 'cash' || !state.isOwner ||
+          state.cashStartBusy || cashRunActive(state.cashRuns[String(customer.customerId)]) ||
+          state.formatConfirmResolve) return;
+      var customerId = String(customer.customerId);
+      var customerName = String(customer.customerName || customerId);
+      var confirmed = await formatConfirm(TEXT.cash.confirmTitle,
+        TEXT.cash.confirmText(customerName, state.cashOverview));
+      if (!confirmed) return;
+      if (state.cashStartBusy || cashRunActive(state.cashRuns[customerId])) return;
+      state.cashStartBusy = true;
+      renderCashPanel();
+      try {
+        var result = await gasCall('webAppStartCashRun', [customerId]);
+        if (result && result.ok === true) {
+          cashTrackRun(customerId, result.state === 'STARTING' ? 'STARTING' : 'RUNNING',
+            result.startedAt || '');
+          showNotice(TEXT.cash.started(customerName), 'success');
+        } else if (result && result.code === 'CASH_ALREADY_RUNNING') {
+          cashTrackRun(customerId, 'UNKNOWN', '');
+          showNotice(cashCodeText(result.code, result), 'warning');
+        } else if (result && result.code === 'CASH_START_UNCONFIRMED') {
+          cashTrackRun(customerId, 'STARTING', '');
+          showNotice(cashCodeText(result.code, result), 'warning');
+        } else {
+          showNotice(cashCodeText(result && result.code, result || {}), 'error');
+          if (state.cashMode === 'cash' &&
+              String(state.selectedCustomerId) === customerId) loadCashOverview(customerId);
+        }
+      } catch (error) {
+        showNotice(failureMessage(error), 'error');
+        if (state.cashMode === 'cash' &&
+            String(state.selectedCustomerId) === customerId) loadCashOverview(customerId);
+      } finally {
+        state.cashStartBusy = false;
+        renderCashPanel();
+      }
+    }
+
     function categoryLabel(value) {
       if (value === 'CORPORATE') return '法人';
       if (value === 'INDIVIDUAL') return '個人事業主';
@@ -1560,6 +2252,16 @@
           warning.className = 'tag warning';
           warning.textContent = '記帳不可';
           meta.appendChild(warning);
+        }
+        var info = cashInfo(customer);
+        if (info.registered) {
+          var run = state.cashRuns[String(customer.customerId)];
+          var active = run ? cashRunActive(run) :
+            (info.state === 'RUNNING' || info.state === 'STARTING');
+          var cashTag = document.createElement('span');
+          cashTag.className = 'tag cash';
+          cashTag.textContent = active ? '現金 記帳中' : '現金';
+          meta.appendChild(cashTag);
         }
         button.appendChild(name);
         button.appendChild(meta);
@@ -2474,6 +3176,9 @@
       if (state.formatPanelBusySignature !== String(isMutationBusy())) renderFormatPanel();
       updateActionButtons();
       setStep();
+      applyViewMode();
+      renderModeSwitch();
+      renderCashPanel();
     }
 
     function updateActionButtons() {
@@ -2523,6 +3228,11 @@
       closeWaitDialog();
       state.viewGeneration += 1;
       invalidateOperations();
+      // 顧客を選び直すと既定のクレカ明細に戻す。見張りと帯には触らない（§7 の 5）。
+      state.cashMode = 'card';
+      state.cashGeneration += 1;
+      state.cashOverview = null;
+      state.cashOverviewProblem = '';
       state.selectedCustomerId = String(customerId);
       state.partnerNames = null;
       state.selectedFolderId = null;
@@ -5351,20 +6061,27 @@
     }
 
     function renderSettingsChrome() {
-      var locked = registrationLocked() || state.freeeCardBusy > 0;
-      var registrationView = state.settingsView !== 'freee-card';
-      el['settings-heading'].textContent = registrationView ? '顧客一覧への登録' : 'freee のカード名';
+      var locked = registrationLocked() || state.freeeCardBusy > 0 ||
+        state.cashRegRegistering === true;
+      var view = state.settingsView === 'freee-card' ? 'freee-card' :
+        (state.settingsView === 'cash' ? 'cash' : 'registration');
+      el['settings-heading'].textContent = view === 'freee-card' ? 'freee のカード名' :
+        (view === 'cash' ? '現金レシートの登録' : '顧客一覧への登録');
       el['settings-view-registration'].setAttribute('aria-pressed',
-        registrationView ? 'true' : 'false');
+        view === 'registration' ? 'true' : 'false');
       el['settings-view-freee-card'].setAttribute('aria-pressed',
-        registrationView ? 'false' : 'true');
+        view === 'freee-card' ? 'true' : 'false');
+      el['settings-view-cash'].setAttribute('aria-pressed',
+        view === 'cash' ? 'true' : 'false');
       el['settings-view-registration'].disabled = locked;
       el['settings-view-freee-card'].disabled = locked;
+      el['settings-view-cash'].disabled = locked;
       el['settings-back'].disabled = locked;
       el['nav-import'].disabled = locked;
       el['nav-settings'].disabled = locked;
-      el['registration-view'].hidden = !registrationView;
-      el['freee-card-view'].hidden = registrationView;
+      el['registration-view'].hidden = view !== 'registration';
+      el['freee-card-view'].hidden = view !== 'freee-card';
+      el['cash-registration-view'].hidden = view !== 'cash';
     }
 
     function renderFreeeCardCustomerSelect() {
@@ -5530,10 +6247,12 @@
     }
 
     function switchSettingsView(view) {
-      if (registrationLocked() || state.freeeCardBusy > 0) return;
-      state.settingsView = view === 'freee-card' ? 'freee-card' : 'registration';
+      if (registrationLocked() || state.freeeCardBusy > 0 || state.cashRegRegistering === true) return;
+      state.settingsView = view === 'freee-card' ? 'freee-card' :
+        (view === 'cash' ? 'cash' : 'registration');
       renderRegistration();
       renderFreeeCard();
+      renderCashRegistration();
     }
 
     function resetFreeeCardState() {
@@ -5545,6 +6264,193 @@
       state.freeeCardMutating = false;
       freeeCardClearFileSelection();
       state.freeeCardGeneration += 1;
+    }
+
+    // -----------------------------------------------------------------
+    // 設定「現金レシートの登録」（仕様 §7.1 の 14）
+    // -----------------------------------------------------------------
+
+    function cashRegAppend(parent, text) {
+      var node = document.createElement('div');
+      node.textContent = String(text === null || text === undefined ? '' : text);
+      parent.appendChild(node);
+      return node;
+    }
+
+    function resetCashRegistrationState() {
+      state.cashRegGeneration += 1;
+      state.cashRegCustomerId = '';
+      state.cashRegInspecting = null;
+      state.cashRegResult = null;
+    }
+
+    function openCashRegistration(customerId) {
+      switchSettingsView('cash');
+      var wanted = String(customerId);
+      if ((state.customers || []).some(function(customer) {
+        return String(customer.customerId) === wanted;
+      })) {
+        state.cashRegCustomerId = wanted;
+      }
+      inspectCashRegistration(null);
+    }
+
+    function onCashRegCustomerChanged() {
+      if (state.cashRegRegistering === true) return;
+      state.cashRegCustomerId = el['cash-reg-customer'].value;
+      state.cashRegGeneration += 1;
+      state.cashRegResult = null;
+      if (state.cashRegCustomerId) inspectCashRegistration(null);
+      else renderCashRegistration();
+    }
+
+    async function inspectCashRegistration(pick) {
+      var generation = ++state.cashRegGeneration;
+      state.cashRegInspecting = generation;
+      state.cashRegResult = null;
+      renderCashRegistration();
+      try {
+        var result = await gasCall('webAppCashRegistrationInspect',
+          [state.cashRegCustomerId, pick || null]);
+        if (generation !== state.cashRegGeneration) return;
+        state.cashRegResult = result;
+      } catch (error) {
+        if (generation !== state.cashRegGeneration) return;
+        state.cashRegResult = {status: 'ERROR', message: failureMessage(error)};
+      } finally {
+        if (state.cashRegInspecting === generation) {
+          state.cashRegInspecting = null;
+          renderCashRegistration();
+        }
+      }
+    }
+
+    function chooseCashRegistrationFolder(choiceId) {
+      if (state.cashRegRegistering === true) return;
+      inspectCashRegistration(choiceId);
+    }
+
+    function renderCashRegistration() {
+      renderSettingsChrome();
+      var select = el['cash-reg-customer'];
+      select.textContent = '';
+      var placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = '（選んでください）';
+      select.appendChild(placeholder);
+      (state.customers || []).forEach(function(customer) {
+        var option = document.createElement('option');
+        option.value = String(customer.customerId);
+        var text = String(customer.customerName) + '（' + String(customer.customerId) + '）';
+        if (cashInfo(customer).registered) text += '・登録済み';
+        var corporate = customer.customerCategory === 'CORPORATE';
+        if (corporate) text += '・法人は登録できません';
+        option.textContent = text;
+        option.disabled = corporate || state.cashRegRegistering === true;
+        select.appendChild(option);
+      });
+      select.value = state.cashRegCustomerId || '';
+      select.disabled = state.cashRegRegistering === true;
+
+      el['cash-reg-folder-section'].hidden = !state.cashRegCustomerId;
+      var status = el['cash-reg-status'];
+      status.textContent = '';
+      el['cash-reg-choices'].textContent = '';
+      var result = state.cashRegResult;
+      var inspecting = state.cashRegInspecting !== null;
+      if (state.cashRegCustomerId) {
+        if (inspecting) {
+          cashRegAppend(status, TEXT.registration.checking);
+        } else if (result && typeof result === 'object') {
+          if (result.status === 'READY') {
+            cashRegAppend(status, TEXT.cash.folder(result.name));
+            var months = Array.isArray(result.monthFolders) ? result.monthFolders : [];
+            cashRegAppend(status, months.length ?
+              '月のフォルダ：' + months.length + ' 個（' + months.map(String).join('・') + '）' :
+              '月のフォルダはまだありません');
+            cashRegAppend(status, '作る出納帳：' + String(result.cashbookName || ''));
+            if (result.alreadyRegistered === true) {
+              cashRegAppend(status, 'この顧客は登録済みです。');
+            }
+          } else if (result.status === 'NEED_CHOICE') {
+            var choices = Array.isArray(result.choices) ? result.choices : [];
+            cashRegAppend(status, '経費のフォルダの中に「現金」を含むフォルダが ' +
+              choices.length + ' 個あります。使うフォルダを選んでください。');
+            choices.forEach(function(choice) {
+              var button = document.createElement('button');
+              button.type = 'button';
+              button.className = 'settings-row';
+              button.textContent = String(choice.name === undefined ? '' : choice.name);
+              button.disabled = state.cashRegRegistering === true;
+              button.addEventListener('click', function() {
+                chooseCashRegistrationFolder(choice.id);
+              });
+              el['cash-reg-choices'].appendChild(button);
+            });
+          } else if (result.status === 'STOPPED') {
+            cashRegAppend(status, cashCodeText(result.code, result));
+            if (Array.isArray(result.childNames) && result.childNames.length) {
+              cashRegAppend(status, '経費のフォルダの中：' +
+                result.childNames.map(String).join('・'));
+            }
+          } else if (result.status === 'ERROR') {
+            cashRegAppend(status, result.message);
+          }
+        }
+      }
+      var canSubmit = Boolean(result && result.status === 'READY' &&
+        result.alreadyRegistered !== true && !inspecting &&
+        state.cashRegRegistering !== true && state.cashRegCustomerId !== '');
+      el['cash-reg-submit'].disabled = !canSubmit;
+    }
+
+    async function submitCashRegistration() {
+      if (state.cashRegRegistering === true) return;
+      var result = state.cashRegResult;
+      if (!result || result.status !== 'READY' || result.alreadyRegistered === true ||
+          state.cashRegInspecting !== null || !state.cashRegCustomerId) return;
+      var customerId = String(state.cashRegCustomerId);
+      var cashFolderId = String(result.cashFolderId);
+      var customerName = cashCustomerName(customerId);
+      var folderName = String(result.name || '');
+      var cashbookName = String(result.cashbookName || '');
+      var confirmed = await formatConfirm('現金レシートの登録', customerName +
+        ' に現金レシートを登録します。フォルダ「' + folderName + '」を使い、出納帳「' +
+        cashbookName + '」を雛形から作ります。');
+      if (!confirmed) return;
+      if (state.cashRegRegistering === true) return;
+      state.cashRegRegistering = true;
+      renderCashRegistration();
+      try {
+        var reply = await gasCall('webAppRegisterCashReceipts',
+          [{customerId: customerId, cashFolderId: cashFolderId}]);
+        if (reply && reply.ok === true) {
+          var message = '現金レシートを登録しました（' + customerName + '）。';
+          if (result.alreadyRegistered === true || reply.alreadyRegistered === true) {
+            message += '前に登録済みでした。';
+          }
+          showNotice(message, 'success');
+          await bootstrap();
+          await inspectCashRegistration(null);
+        } else {
+          showNotice(cashCodeText(reply && reply.code, reply || {}), 'error');
+        }
+      } catch (error) {
+        showNotice(failureMessage(error), 'error');
+      } finally {
+        state.cashRegRegistering = false;
+        renderCashRegistration();
+      }
+    }
+
+    function openCashRegistrationForRegisteredCustomer() {
+      var customerId = state.registrationNextCustomerId;
+      if (customerId === null || customerId === undefined) return;
+      var wanted = String(customerId);
+      var exists = (state.customers || []).some(function(customer) {
+        return String(customer.customerId) === wanted;
+      });
+      if (exists) openCashRegistration(wanted);
     }
 
     async function loadFreeeCardStart(customerId) {
@@ -5779,6 +6685,7 @@
       el['settings-panel'].hidden = !open;
       el['nav-import'].className = open ? '' : 'active';
       el['nav-settings'].className = open ? 'active' : '';
+      applyViewMode();
     }
 
     function resetRegistrationSelection() {
@@ -5808,14 +6715,16 @@
       state.settingsView = 'registration';
       resetRegistrationSelection();
       resetFreeeCardState();
+      resetCashRegistrationState();
       setSettingsVisible(true);
       renderRegistration();
       renderFreeeCard();
+      renderCashRegistration();
       loadRegistrationStart();
     }
 
     function closeSettings() {
-      if (registrationLocked()) return;
+      if (registrationLocked() || state.cashRegRegistering === true) return;
       if (state.freeeCardBusy > 0) return;
       if (!state.settingsOpen) return;
       state.settingsOpen = false;
@@ -5965,6 +6874,7 @@
       renderSettingsChrome();
       el['registration-next'].hidden = !state.registrationNextCustomerId;
       el['registration-next-freee-card'].disabled = locked || state.freeeCardBusy > 0;
+      el['registration-next-cash'].disabled = locked || state.freeeCardBusy > 0;
       el['registration-category-individual'].checked = true;
       el['registration-category-individual'].disabled = locked;
       // 一覧の返事を待つ間は「調べています…」だけ（前に開いた一覧も出さない。§3.11 の 1）。
@@ -6248,6 +7158,7 @@
         el.actor.textContent = '実行者: ' + state.actor;
         el.version.textContent = state.version ? 'バージョン ' + state.version : '';
         renderSelection();
+        cashResumeFromBootstrap();
       } catch (error) {
         if (generation !== state.viewGeneration) return;
         el['customer-count'].textContent = '0 件';
@@ -6349,6 +7260,19 @@
     el['freee-card-csv-file'].addEventListener('change', renderFreeeCard);
     el['freee-card-csv-upload'].addEventListener('click', uploadFreeeCardCsv);
     el['freee-card-save'].addEventListener('click', saveFreeeCardMappings);
+    el['mode-card'].addEventListener('click', function() { chooseCashMode('card'); });
+    el['mode-cash'].addEventListener('click', function() { chooseCashMode('cash'); });
+    el['cash-refresh'].addEventListener('click', function() {
+      if (!state.selectedCustomerId || state.cashOverviewLoading) return;
+      loadCashOverview(String(state.selectedCustomerId));
+    });
+    el['cash-start'].addEventListener('click', function() { return startCashRunFromPanel(); });
+    el['settings-view-cash'].addEventListener('click', function() {
+      switchSettingsView('cash');
+    });
+    el['cash-reg-customer'].addEventListener('change', onCashRegCustomerChanged);
+    el['cash-reg-submit'].addEventListener('click', function() { return submitCashRegistration(); });
+    el['registration-next-cash'].addEventListener('click', openCashRegistrationForRegisteredCustomer);
     document.querySelectorAll('[data-coming-soon]').forEach(function(button) {
       button.addEventListener('click', function() { showNotice(TEXT.comingSoon, 'info'); });
     });

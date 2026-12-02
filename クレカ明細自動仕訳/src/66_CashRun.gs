@@ -38,6 +38,9 @@ var CASH_OVERVIEW_MAX_FILES_ = 3000;
 var CASH_OVERVIEW_MIMES_ = Object.freeze(['image/jpeg', 'image/png', 'application/pdf']);
 var CASH_OVERVIEW_DONE_PREFIXES_ = Object.freeze(['[済]', '【済】', '【重複】']);
 var CASH_OVERVIEW_SHORTCUT_MIME_ = 'application/vnd.google-apps.shortcut';
+var CASH_OVERVIEW_LOG_TAB_ = '処理管理';
+var CASH_OVERVIEW_LOG_MAX_ROWS_ = 20000;
+var CASH_OVERVIEW_REVIEW_STATUS_ = 'manual_entry';
 
 var CASH_RUN_OPERATION_ = Object.freeze({
   START: 'WEBAPP:現金レシートの記帳',
@@ -788,11 +791,50 @@ function cashOverviewCountFile_(file) {
 }
 
 /**
+ * 出納帳の「処理管理」を 1 回だけ読み、要確認（`manual_entry`）が残る
+ * ファイル ID を集める（§7.1 の 12）。読めない・タブが無い・行が多すぎる
+ * ときは `available: false`。Sheets API は使わない。出納帳には書かない。
+ */
+function cashOverviewReviewIds_(cashbookId) {
+  var unavailable = {available: false, ids: {}};
+  var id = registrationTrim_(registrationNfkc_(cashbookId));
+  if (!CASH_ID_PATTERN_.test(id)) return unavailable;
+  try {
+    var sheet = SpreadsheetApp.openById(id).getSheetByName(CASH_OVERVIEW_LOG_TAB_);
+    if (!sheet) return unavailable;
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return {available: true, ids: {}};
+    if (lastRow - 1 > CASH_OVERVIEW_LOG_MAX_ROWS_) return unavailable;
+    var values = sheet.getRange(2, 1, lastRow - 1, 6).getValues();
+    var ids = {};
+    for (var index = 0; index < values.length; index += 1) {
+      var row = values[index] || [];
+      var fileId = String(row[0] === null || row[0] === undefined ? '' : row[0]).trim();
+      var status = String(row[5] === null || row[5] === undefined ? '' : row[5]).trim();
+      if (fileId !== '' && status === CASH_OVERVIEW_REVIEW_STATUS_) ids[fileId] = true;
+    }
+    return {available: true, ids: ids};
+  } catch (error) {
+    return unavailable;
+  }
+}
+
+/** 1 ファイルの ID（取れなければ空）。数えの内訳にだけ使う。 */
+function cashOverviewFileId_(file) {
+  try {
+    return String(file.getId() || '');
+  } catch (error) {
+    return '';
+  }
+}
+
+/**
  * フォルダを幅優先でたどって数える。`budget` はたどったフォルダ数と見た
  * ファイル数の上限（超えたら `tooMany`）。ショートカットはたどらない。
+ * `reviewIds` があれば、未記帳を「まだ読んでいない」「要確認が残る」に分ける。
  */
-function cashOverviewWalk_(root, budget) {
-  var counts = {pending: 0, excluded: 0};
+function cashOverviewWalk_(root, budget, reviewIds) {
+  var counts = {pending: 0, excluded: 0, untouched: 0, remaining: 0};
   var queue = [root];
   while (queue.length) {
     var folder = queue.shift();
@@ -809,9 +851,18 @@ function cashOverviewWalk_(root, budget) {
           budget.tooMany = true;
           return counts;
         }
-        var kind = cashOverviewCountFile_(files.next());
-        if (kind === 'pending') counts.pending += 1;
-        else if (kind === 'excluded') counts.excluded += 1;
+        var file = files.next();
+        var kind = cashOverviewCountFile_(file);
+        if (kind === 'pending') {
+          counts.pending += 1;
+          if (reviewIds) {
+            var fileId = cashOverviewFileId_(file);
+            if (fileId !== '' && reviewIds.ids[fileId]) counts.remaining += 1;
+            else counts.untouched += 1;
+          }
+        } else if (kind === 'excluded') {
+          counts.excluded += 1;
+        }
       }
       var folders = folder.getFolders();
       while (folders.hasNext()) queue.push(folders.next());
@@ -847,9 +898,11 @@ function cashOverview_(customerId) {
   var cashbookId = registrationTrim_(registrationNfkc_(row.values[3]));
   var cashbookUrl = CASH_ID_PATTERN_.test(cashbookId) ?
     'https://docs.google.com/spreadsheets/d/' + cashbookId + '/edit' : '';
+  var reviewIds = cashOverviewReviewIds_(cashbookId);
   var budget = {folders: 0, files: 0, tooMany: false};
   var months = [];
-  var direct = {name: '', pending: 0, excluded: 0};
+  var reviewMonths = [];
+  var direct = {name: '', pending: 0, excluded: 0, untouched: 0, remaining: 0};
   var childFolders = [];
 
   budget.folders += 1;
@@ -861,9 +914,18 @@ function cashOverview_(customerId) {
         budget.tooMany = true;
         break;
       }
-      var kind = cashOverviewCountFile_(files.next());
-      if (kind === 'pending') direct.pending += 1;
-      else if (kind === 'excluded') direct.excluded += 1;
+      var file = files.next();
+      var kind = cashOverviewCountFile_(file);
+      if (kind === 'pending') {
+        direct.pending += 1;
+        if (reviewIds.available) {
+          var fileId = cashOverviewFileId_(file);
+          if (fileId !== '' && reviewIds.ids[fileId]) direct.remaining += 1;
+          else direct.untouched += 1;
+        }
+      } else if (kind === 'excluded') {
+        direct.excluded += 1;
+      }
     }
   } catch (error) {
     // 直下のファイルが読めないときは数えない。
@@ -884,18 +946,29 @@ function cashOverview_(customerId) {
 
   var pending = direct.pending;
   var excluded = direct.excluded;
+  var untouched = direct.untouched;
+  var remaining = direct.remaining;
   if (!budget.tooMany) {
     for (var index = 0; index < childFolders.length; index += 1) {
-      var counted = cashOverviewWalk_(childFolders[index], budget);
+      var counted = cashOverviewWalk_(childFolders[index], budget,
+        reviewIds.available ? reviewIds : null);
       pending += counted.pending;
       excluded += counted.excluded;
+      untouched += counted.untouched;
+      remaining += counted.remaining;
       months.push({name: cashOverviewFolderName_(childFolders[index]),
         pending: counted.pending, excluded: counted.excluded});
+      reviewMonths.push({name: cashOverviewFolderName_(childFolders[index]),
+        untouched: counted.untouched, remaining: counted.remaining});
       if (budget.tooMany) break;
     }
   }
-  if (!budget.tooMany && (direct.pending > 0 || direct.excluded > 0)) months.push(direct);
+  if (!budget.tooMany && (direct.pending > 0 || direct.excluded > 0)) {
+    months.push({name: '', pending: direct.pending, excluded: direct.excluded});
+    reviewMonths.push({name: '', untouched: direct.untouched, remaining: direct.remaining});
+  }
 
+  var reviewAvailable = reviewIds.available && !budget.tooMany;
   var lastState = registrationTrim_(registrationNfkc_(row.values[10]));
   return {
     ok: true,
@@ -905,6 +978,12 @@ function cashOverview_(customerId) {
     months: budget.tooMany ? [] : months,
     tooMany: budget.tooMany,
     cashbookUrl: cashbookUrl,
+    review: {
+      available: reviewAvailable,
+      untouched: reviewAvailable ? untouched : null,
+      remaining: reviewAvailable ? remaining : null,
+      months: reviewAvailable ? reviewMonths : []
+    },
     last: {
       state: lastState === '' ? 'NONE' : lastState,
       summary: String(row.values[11] === null || row.values[11] === undefined ? '' :

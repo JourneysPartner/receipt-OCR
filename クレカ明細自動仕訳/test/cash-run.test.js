@@ -1291,4 +1291,146 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(cashValues()[1][10], 'STARTING');
     restoreClock();
   });
+
+  function addReviewLog(rows) {
+    return gas.stubs.getSpreadsheet(BOOK).insertSheet('処理管理', {
+      values: [['fileId', 'claimId', 'execution', 'startedAt', 'heartbeatAt', 'status']]
+        .concat(rows),
+      maxRows: 40000, maxColumns: 8
+    });
+  }
+
+  // cashrun 51: 未記帳を「まだ読んでいない」「要確認が残る」に分ける（§7.1 の 12）
+  test('cashrun 51: overview splits pending into untouched and remaining by 処理管理', () => {
+    const world = setup();
+    const jan = addMonth('month-jan', '1月', []);
+    addFile('file-review-a', 'A.jpg', 'image/jpeg', jan);
+    addFile('file-untouched-b', 'B.jpg', 'image/jpeg', jan);
+    addFile('file-error-c', 'C.jpg', 'image/jpeg', jan);
+    gas.stubs.createFile('file-direct-a', {name: 'D.jpg', contentType: 'image/jpeg', data: 'x'});
+    world.cashFolder.fileIds.push('file-direct-a');
+    addReviewLog([
+      ['file-review-a', 'claim-1', 'job-1:0', '', '', 'manual_entry'],
+      ['file-review-a', 'claim-2', 'job-2:0', '', '', 'manual_entry'],
+      ['file-untouched-b', 'claim-3', 'job-3:0', '', '', 'success'],
+      ['file-error-c', 'claim-4', 'job-4:0', '', '', 'error'],
+      ['file-direct-a', 'claim-5', 'job-5:0', '', '', 'manual_entry']
+    ]);
+
+    const result = plainCall('cashOverview_', [CUSTOMER]);
+    assert.equal(result.ok, true);
+    assert.equal(result.pending, 4);
+    assert.equal(result.excluded, 0);
+    assert.equal(result.review.available, true);
+    assert.equal(result.review.untouched, 2);
+    assert.equal(result.review.remaining, 2);
+    assert.deepEqual(result.months, [
+      {name: '1月', pending: 3, excluded: 0},
+      {name: '', pending: 1, excluded: 0}
+    ]);
+    assert.deepEqual(result.review.months, [
+      {name: '1月', untouched: 2, remaining: 1},
+      {name: '', untouched: 0, remaining: 1}
+    ]);
+    assert.equal(result.review.months.length, result.months.length);
+  });
+
+  // cashrun 52: 処理管理が読めないときの 3 通り（§7.1 の 12）
+  test('cashrun 52: an unreadable 処理管理 makes the split unavailable', () => {
+    setup();
+    const jan = addMonth('month-jan', '1月', []);
+    addFile('file-a', 'a.jpg', 'image/jpeg', jan);
+    let result = plainCall('cashOverview_', [CUSTOMER]);
+    assert.equal(result.review.available, false);
+    assert.equal(result.review.untouched, null);
+    assert.equal(result.review.remaining, null);
+    assert.deepEqual(result.review.months, []);
+    assert.equal(result.pending, 1);
+
+    setup({cashRows: [rowValues({3: 'missing-book-0001', 8: '', 10: ''})]});
+    const missing = addMonth('month-jan', '1月', []);
+    addFile('file-b', 'b.jpg', 'image/jpeg', missing);
+    result = plainCall('cashOverview_', [CUSTOMER]);
+    assert.equal(result.review.available, false);
+    assert.equal(result.pending, 1);
+
+    const limit = gas.evaluate('CASH_OVERVIEW_LOG_MAX_ROWS_');
+    try {
+      setup();
+      const month = addMonth('month-jan', '1月', []);
+      addFile('file-c', 'c.jpg', 'image/jpeg', month);
+      addReviewLog([
+        ['file-c', 'claim-1', 'job-1:0', '', '', 'manual_entry'],
+        ['file-c', 'claim-2', 'job-2:0', '', '', 'manual_entry']
+      ]);
+      gas.context.CASH_OVERVIEW_LOG_MAX_ROWS_ = 1;
+      result = plainCall('cashOverview_', [CUSTOMER]);
+      assert.equal(result.review.available, false);
+      assert.equal(result.pending, 1);
+      assert.deepEqual(result.review.months, []);
+    } finally {
+      gas.context.CASH_OVERVIEW_LOG_MAX_ROWS_ = limit;
+    }
+  });
+
+  // cashrun 53: tooMany のときは内訳も返さない（§7.1 の 12）
+  test('cashrun 53: tooMany makes the split unavailable', () => {
+    setup();
+    const jan = addMonth('month-jan', '1月', []);
+    addFile('file-a', 'a.jpg', 'image/jpeg', jan);
+    addReviewLog([['file-a', 'claim-1', 'job-1:0', '', '', 'manual_entry']]);
+    addMonth('month-feb', '2月', []);
+    addMonth('month-mar', '3月', []);
+    const folderLimit = gas.evaluate('CASH_OVERVIEW_MAX_FOLDERS_');
+    try {
+      gas.context.CASH_OVERVIEW_MAX_FOLDERS_ = 2;
+      const result = plainCall('cashOverview_', [CUSTOMER]);
+      assert.equal(result.tooMany, true);
+      assert.equal(result.review.available, false);
+      assert.equal(result.review.untouched, null);
+      assert.equal(result.review.remaining, null);
+      assert.deepEqual(result.review.months, []);
+    } finally {
+      gas.context.CASH_OVERVIEW_MAX_FOLDERS_ = folderLimit;
+    }
+  });
+
+  // cashrun 54: 数えは Sheets API 0 回・処理管理の範囲の読みは 1 回（§7.1 の 12・C11）
+  test('cashrun 54: overview uses no Sheets API and reads the log range once', () => {
+    setup();
+    const jan = addMonth('month-jan', '1月', []);
+    addFile('file-a', 'a.jpg', 'image/jpeg', jan);
+    const log = addReviewLog([['file-a', 'claim-1', 'job-1:0', '', '', 'manual_entry']]);
+    let rangeReads = 0;
+    const realGetRange = log.getRange.bind(log);
+    log.getRange = function(rowOrA1, column, numRows, numColumns) {
+      if (rowOrA1 === 2 && column === 1) rangeReads += 1;
+      return realGetRange(rowOrA1, column, numRows, numColumns);
+    };
+    gas.stubs.resetApiCallCounts();
+    gas.stubs.resetRoundTrips();
+    const result = plainCall('cashOverview_', [CUSTOMER]);
+    assert.equal(result.review.available, true);
+    const api = gas.stubs.getApiCallCounts();
+    assert.equal(api.get, 0);
+    assert.equal(api.batchGet, 0);
+    assert.equal(api.batchUpdate, 0);
+    assert.equal(api.rangesWritten, 0);
+    assert.equal(rangeReads, 1, '処理管理の範囲の読みが 1 回でない');
+  });
+
+  // cashrun 55: 返す値にファイルの名前と処理管理の中身を入れない（§7.1 の 12）
+  test('cashrun 55: overview never returns file names or log contents', () => {
+    setup();
+    const jan = addMonth('month-jan', '1月', []);
+    addFile('file-secret-a', '秘密のレシートA.jpg', 'image/jpeg', jan);
+    addReviewLog([['file-secret-a', 'claim-secret', 'job-secret:0', '', '', 'manual_entry']]);
+    const result = plainCall('cashOverview_', [CUSTOMER]);
+    const text = JSON.stringify(result);
+    assert.equal(text.indexOf('秘密のレシートA'), -1);
+    assert.equal(text.indexOf('file-secret-a'), -1);
+    assert.equal(text.indexOf('claim-secret'), -1);
+    assert.equal(text.indexOf('job-secret'), -1);
+    assert.equal(text.indexOf('manual_entry'), -1);
+  });
 };

@@ -16,6 +16,7 @@ const vm = require('node:vm');
       static now() { return nowValue; }
     }
     const intervals = new Map();
+    const intervalDelays = new Map();
     let nextIntervalId = 1;
     class ObservedPromise extends Promise {
       static all(values) {
@@ -170,7 +171,9 @@ const vm = require('node:vm');
       'webAppPrepareImport', 'webAppWithdrawFormat', 'webAppRunImport', 'webAppResolveReviews',
       'webAppRecheckCustomerFixFile', 'webAppRegistrationStart', 'webAppRegistrationInspect',
       'webAppRegisterCustomer', 'webAppCreateFreeeExport', 'webAppFreeeCardNamesStart',
-      'webAppFreeeCardNamesUploadCsv', 'webAppFreeeCardNamesSave']) {
+      'webAppFreeeCardNamesUploadCsv', 'webAppFreeeCardNamesSave',
+      'webAppCashOverview', 'webAppCashStatus', 'webAppStartCashRun',
+      'webAppCashRegistrationInspect', 'webAppRegisterCashReceipts']) {
       runner[name] = (...args) => {
         calls.push({name, args});
         const success = runner.success, failure = runner.failure;
@@ -187,15 +190,20 @@ const vm = require('node:vm');
     const source = fs.readFileSync(path.join(__dirname, '..', 'src', '81_WebAppUi.html'), 'utf8');
     const script = /<script>([\s\S]*?)<\/script>/.exec(source)[1].replace(
       '    bootstrap();',
-      '    globalThis.__ui = {state, el, startImport, startProgressTimer, TEXT, bootstrap, renderSelection, renderFiles, renderFormatPanel, previewFormat, saveFormat, returnFormatToCustomer, openFormat, chooseFolder, chooseCustomer, loadFinalReview, formatSetBusy, recheckCustomerFix: typeof recheckCustomerFix === "function" ? recheckCustomerFix : null, openSettings, closeSettings, loadRegistrationStart, inspectRegistration, chooseRegistrationFolder, chooseRegistrationStage, chooseRegistrationCustomer, submitRegistration, renderRegistration, registrationCanSubmit, registrationNameProblem, registrationCodeText, createFreeeExport, downloadFreeeExport, resetFreeeExport, chooseDestination, forgetFinalReview, markFinalReviewStale, switchSettingsView, loadFreeeCardStart, onFreeeCardCustomerChanged, renderFreeeCard, freeeCardChanges, freeeCardGroups, freeeCardStatusFor, uploadFreeeCardCsv, saveFreeeCardMappings, openFreeeCardForRegisteredCustomer, freeeCardFailureText, freeeStopText};');
+      '    globalThis.__ui = {state, el, startImport, startProgressTimer, TEXT, bootstrap, renderSelection, renderFiles, renderFormatPanel, previewFormat, saveFormat, returnFormatToCustomer, openFormat, chooseFolder, chooseCustomer, loadFinalReview, formatSetBusy, recheckCustomerFix: typeof recheckCustomerFix === "function" ? recheckCustomerFix : null, openSettings, closeSettings, loadRegistrationStart, inspectRegistration, chooseRegistrationFolder, chooseRegistrationStage, chooseRegistrationCustomer, submitRegistration, renderRegistration, registrationCanSubmit, registrationNameProblem, registrationCodeText, createFreeeExport, downloadFreeeExport, resetFreeeExport, chooseDestination, forgetFinalReview, markFinalReviewStale, switchSettingsView, loadFreeeCardStart, onFreeeCardCustomerChanged, renderFreeeCard, freeeCardChanges, freeeCardGroups, freeeCardStatusFor, uploadFreeeCardCsv, saveFreeeCardMappings, openFreeeCardForRegisteredCustomer, freeeCardFailureText, freeeStopText, chooseCashMode, applyViewMode, renderModeSwitch, loadCashOverview, renderCashPanel, startCashRunFromPanel, cashTrackRun, cashPollTick, pollCashStatus, applyCashStatus, renderCashBanner, dismissCashRun, cashResumeFromBootstrap, cashCodeText, cashClock, isMutationBusy, openCashRegistration, onCashRegCustomerChanged, inspectCashRegistration, chooseCashRegistrationFolder, submitCashRegistration, renderCashRegistration, openCashRegistrationForRegisteredCustomer};');
     const sandbox = {document, Promise: ObservedPromise, google: {script: {run: runner}},
       window: {open(...args) {
         openedWindows.push(args);
         return typeof windowOpenResult === 'function' ? windowOpenResult(...args) : windowOpenResult;
       }},
       FileReader: FakeFileReader,
-      setTimeout, clearTimeout, setInterval(fn) { const id = nextIntervalId++; intervals.set(id, fn); return id; },
-      clearInterval(id) { intervals.delete(id); }, console,
+      setTimeout, clearTimeout, setInterval(fn, ms) {
+        const id = nextIntervalId++;
+        intervals.set(id, fn);
+        intervalDelays.set(id, ms);
+        return id;
+      },
+      clearInterval(id) { intervals.delete(id); intervalDelays.delete(id); }, console,
       Date: options.clock === true ? FakeDate : RealDate};
     vm.runInNewContext(script, sandbox);
     // `confirmModal: false` のときは、確かめの窓が画面を塞がない道（showModal が無い）にする。
@@ -205,7 +213,7 @@ const vm = require('node:vm');
       Array.from(intervals.values()).forEach((fn) => fn());
     }
     return {ui: sandbox.__ui, document, calls, pending, ids, root, Node, promiseGroups,
-      intervals, advance, setNow(ms) { nowValue = Number(ms); }, openedWindows,
+      intervals, intervalDelays, advance, setNow(ms) { nowValue = Number(ms); }, openedWindows,
       setWindowOpenResult(value) { windowOpenResult = value; },
       setFileReaderFailure(value) { fileReaderFailure = value === true; }};
   }
