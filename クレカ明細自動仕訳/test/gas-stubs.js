@@ -609,7 +609,7 @@ function createGasStubs() {
   //   renameFile   … ファイル・スプレッドシートの setName
   //   copyFile     … スプレッドシートの makeCopy
   //   createFolder … フォルダの createFolder
-  const DRIVE_WRITE_OPS_ = ['renameFile', 'copyFile', 'createFolder'];
+  const DRIVE_WRITE_OPS_ = ['renameFile', 'copyFile', 'createFolder', 'updateFile'];
   const isDriveWrite = (operation) => DRIVE_WRITE_OPS_.indexOf(String(operation.op)) >= 0;
   let folderCounter = 0;
   let spreadsheetCopyCounter = 0;
@@ -1336,6 +1336,8 @@ function createGasStubs() {
   // Drive Advanced Service（v3）。copy はXLSX→Googleシート変換だけを模す。
   let driveCopyCounter = 0;
   let driveListFailures = [];
+  let driveUpdateFailures = [];
+  let driveGetHook = null;
   const parentIdsOf = (id) => Array.from(folders.values())
     .filter((folder) => (folder.fileIds || []).map(String).indexOf(String(id)) >= 0)
     .map((folder) => folder.id);
@@ -1427,14 +1429,59 @@ function createGasStubs() {
       return {files: page, nextPageToken: nextStart < items.length ? String(nextStart) : undefined};
     },
     get(fileId) {
-      const file = files.get(String(fileId));
-      if (!file) { const error = new Error('Fake file not found'); error.code = 404; throw error; }
-      const meta = Object.assign(driveFileMeta(file), {trashed: file.isTrashed()});
-      if (file.contentType === 'application/vnd.google-apps.spreadsheet') delete meta.headRevisionId;
-      if (file.contentType === 'application/vnd.google-apps.shortcut') {
-        meta.shortcutDetails = {targetId: file.targetId, targetMimeType: file.targetMimeType};
+      if (driveGetHook) {
+        const override = driveGetHook(String(fileId));
+        if (override !== undefined && override !== null) {
+          if (override.throw) {
+            const error = new Error('Drive get failure');
+            error.code = Number(override.code || 500);
+            throw error;
+          }
+          return override;
+        }
       }
+      const file = files.get(String(fileId));
+      if (file) {
+        const meta = Object.assign(driveFileMeta(file), {trashed: file.isTrashed()});
+        if (file.contentType === 'application/vnd.google-apps.spreadsheet') delete meta.headRevisionId;
+        if (file.contentType === 'application/vnd.google-apps.shortcut') {
+          meta.shortcutDetails = {targetId: file.targetId, targetMimeType: file.targetMimeType};
+        }
+        return meta;
+      }
+      // 高度な Drive API の `get` は Google スプレッドシートも返す（出納帳の印。）
+      const spreadsheet = spreadsheets.get(String(fileId));
+      if (!spreadsheet) {
+        const error = new Error('Fake file not found');
+        error.code = 404;
+        throw error;
+      }
+      const meta = Object.assign(spreadsheetFileMeta(spreadsheet),
+        {trashed: spreadsheet.trashed === true});
       return meta;
+    },
+    update(resource, fileId, media, options) {
+      if (driveUpdateFailures.length) {
+        const failure = driveUpdateFailures.shift();
+        const error = new Error(`Drive update failure ${failure}`);
+        error.code = Number(failure); throw error;
+      }
+      const id = String(fileId);
+      const request = resource || {};
+      const merge = (target) => {
+        const next = Object.assign({}, target.appProperties || {});
+        Object.assign(next, request.appProperties || {});
+        target.appProperties = next;
+        recordDrive('updateFile', id, {keys: Object.keys(request.appProperties || {})});
+        return {id: id, appProperties: Object.assign({}, next)};
+      };
+      const spreadsheet = spreadsheets.get(id);
+      if (spreadsheet) return merge(spreadsheet);
+      const file = files.get(id);
+      if (file) return merge(file);
+      const error = new Error('Fake file not found');
+      error.code = 404;
+      throw error;
     },
     copy(resource, fileId) {
       // Google スプレッドシートどうしの写し（雛形→出納帳）。実 v3 の
@@ -1680,6 +1727,8 @@ function createGasStubs() {
     },
     createFolder(id, options = {}) { return newFolder(id, options); },
     setDriveListFailures(failures) { driveListFailures = failures.slice(); },
+    setDriveUpdateFailures(failures) { driveUpdateFailures = (failures || []).slice(); },
+    setDriveGetHook(fn) { driveGetHook = typeof fn === 'function' ? fn : null; },
     setDriveRemoveFailures(failures) { driveRemoveFailures = (failures || []).slice(); },
     setClock(value) { stubClock = value === null || value === undefined ? null : new Date(value); },
     getDriveCreateCount: () => driveCreateCounter,
@@ -1835,7 +1884,7 @@ function createGasStubs() {
     roundTrips() { return {rangeReads: roundTrips.rangeReads, rangeWrites: roundTrips.rangeWrites, flushes: roundTrips.flushes}; },
     resetRoundTrips() { roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; },
     resetApiCallCounts() { apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; },
-    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; }
+    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; driveUpdateFailures = []; driveGetHook = null; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; }
   };
   return {Utilities, SpreadsheetApp, Sheets, DriveApp, Drive, Logger, LockService, Session,
     PropertiesService, CacheService, ScriptApp, MailApp, HtmlService, UrlFetchApp, control};

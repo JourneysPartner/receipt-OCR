@@ -103,9 +103,11 @@ module.exports = function registerPhase0Tests({test, assert, gas}) {
       'CASH_TEMPLATE_TAB_MISSING', 'CASH_CORPORATE_UNSUPPORTED',
       'CASHBOOK_AMBIGUOUS', 'CASHBOOK_SHARE_FAILED', 'CASHBOOK_COPY_FAILED',
       'CASH_NOT_REGISTERED', 'CASH_ALREADY_RUNNING', 'CASH_START_FAILED',
-      'CASH_START_UNCONFIRMED'
+      'CASH_START_UNCONFIRMED',
+      'CASH_ONLY_IN_MASTER', 'CASH_ONLY_HAS_CARD_FOLDER', 'CASH_ONLY_ALREADY_REGISTERED',
+      'CASH_CUSTOMER_CONFLICT', 'CASHBOOK_LINK_MISMATCH', 'CASHBOOK_LINK_UNVERIFIED'
     ];
-    assert.equal(errorCodes.length, 78);
+    assert.equal(errorCodes.length, 84);
     assert.deepEqual(gas.json('Object.keys(ERROR_CATALOG).sort()'), errorCodes.sort());
     assert.equal(
       gas.evaluate('Object.values(ERROR_CATALOG).every(function(e) { return typeof e.message === "string" && typeof e.retryable === "boolean" && Object.prototype.hasOwnProperty.call(e, "handler") && Object.prototype.hasOwnProperty.call(e, "reviewType") && typeof e.guidance === "string"; })'),

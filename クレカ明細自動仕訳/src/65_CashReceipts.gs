@@ -114,11 +114,14 @@ function cashRows_() {
   if (!values.length || !cashHeaderMatches_(values[0])) {
     throw cashError_('CASH_TAB_INVALID');
   }
+  var columnsReady = cashOnlyColumnsReady_(values[0]);
   var rows = [];
   for (var index = 1; index < values.length; index += 1) {
-    var padded = padRowValues_(values[index], CASH_HEADERS_.length);
+    var padded = padRowValues_(values[index], CASH_ROW_WIDTH_);
     if (registrationTrim_(registrationNfkc_(padded[0])) === '') continue;
-    rows.push({rowNumber: index + 1, values: padded});
+    rows.push({rowNumber: index + 1, values: padded,
+      cashOnly: columnsReady &&
+        registrationTrim_(registrationNfkc_(padded[13])) === CASH_ONLY_KIND_});
   }
   return rows;
 }
@@ -132,7 +135,7 @@ function cashRowsFresh_() {
   var sheet = requireSheet_(masterSpreadsheet_(), CASH_SHEET_NAME_);
   var response = sheetsReadWithRetry_(function() {
     return registrationValuesGet_(sheet.getParent().getId(),
-      quoteSheetName_(sheet.getName()) + '!A:M',
+      quoteSheetName_(sheet.getName()) + '!A:Q',
       {valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'SERIAL_NUMBER',
         majorDimension: 'ROWS'});
   });
@@ -140,11 +143,14 @@ function cashRowsFresh_() {
   if (!values.length || !cashHeaderMatches_(values[0])) {
     throw cashError_('CASH_TAB_INVALID');
   }
+  var columnsReady = cashOnlyColumnsReady_(values[0]);
   var rows = [];
   for (var index = 1; index < values.length; index += 1) {
-    var padded = padRowValues_(values[index], CASH_HEADERS_.length);
+    var padded = padRowValues_(values[index], CASH_ROW_WIDTH_);
     if (registrationTrim_(registrationNfkc_(padded[0])) === '') continue;
-    rows.push({rowNumber: index + 1, values: padded});
+    rows.push({rowNumber: index + 1, values: padded,
+      cashOnly: columnsReady &&
+        registrationTrim_(registrationNfkc_(padded[13])) === CASH_ONLY_KIND_});
   }
   return {rows: rows, rowCount: values.length};
 }
@@ -160,6 +166,7 @@ function cashRowFor_(customerId) {
 
 /** 顧客マスター D の親（経費の段）。親がちょうど 1 つでなければ止める（C14）。 */
 function cashAccountingFolder_(customer) {
+  if (customer && customer.cashOnly === true) return cashOnlyAccountingFolder_(customer);
   var folder;
   try {
     folder = DriveApp.getFolderById(String(customer.sourceFolderId));
@@ -225,7 +232,7 @@ function cashResolveFolder_(customer, pick) {
   } catch (error) {
     return {status: 'STOPPED', code: 'FOLDER_STRUCTURE'};
   }
-  var usedIds = [String(customer.sourceFolderId)];
+  var usedIds = customer.sourceFolderId ? [String(customer.sourceFolderId)] : [];
   try {
     usedIds = usedIds.concat(cashOtherCashFolderIds_(customer.customerId));
   } catch (error) {
@@ -276,12 +283,9 @@ function cashVerifyRequest_(request) {
   if (typeof request.cashFolderId !== 'string' || !CASH_ID_PATTERN_.test(request.cashFolderId)) {
     return {ok: false, code: 'CASH_FOLDER_OUTSIDE'};
   }
-  var customer;
-  try {
-    customer = getCustomerById(request.customerId);
-  } catch (error) {
-    return {ok: false, code: 'CASH_NOT_READY'};
-  }
+  var resolvedCustomer = cashCustomerFor_(request.customerId);
+  if (!resolvedCustomer.ok) return {ok: false, code: resolvedCustomer.code};
+  var customer = resolvedCustomer.customer;
   if (!customer.isActive) return {ok: false, code: 'CASH_NOT_READY'};
   if (customer.customerCategory !== CUSTOMER_CATEGORY.INDIVIDUAL) {
     return {ok: false, code: 'CASH_CORPORATE_UNSUPPORTED'};
@@ -302,7 +306,8 @@ function cashVerifyRequest_(request) {
     return String(child.getId()) === request.cashFolderId;
   })[0] || null;
   if (!chosen) return {ok: false, code: 'CASH_FOLDER_OUTSIDE'};
-  if (request.cashFolderId === String(customer.sourceFolderId)) {
+  if (String(customer.sourceFolderId) !== '' &&
+      request.cashFolderId === String(customer.sourceFolderId)) {
     return {ok: false, code: 'CASH_FOLDER_IN_USE'};
   }
   var used;
@@ -610,7 +615,8 @@ function registerCashReceipts_(request) {
   });
 }
 
-function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId, inputSheetName) {
+function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId, inputSheetName,
+    cashOnly) {
   var master = masterSpreadsheet_();
   var spreadsheetId = String(master.getId());
   var fresh;
@@ -628,6 +634,20 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
   var existingRow = matches.length ? matches[0] : null;
   var existingC = existingRow ? registrationTrim_(registrationNfkc_(existingRow.values[2])) : '';
   var existingD = existingRow ? registrationTrim_(registrationNfkc_(existingRow.values[3])) : '';
+  // **「現金だけ」の登録は、今ある行の種類と O・P・Q を先に見る**（§4.3 の 5）。
+  // クレカの顧客の行を「現金だけ」で登録済みと返さない。今の確かめより前に置く。
+  if (cashOnly && existingRow) {
+    // O は打った字のまま（前後の空白だけ）。N・P・Q は今までどおり NFKC・trim。
+    var onlyName = registrationTrim_(existingRow.values[14]);
+    var onlyAccounting = registrationTrim_(registrationNfkc_(existingRow.values[15]));
+    var onlyFolder = registrationTrim_(registrationNfkc_(existingRow.values[16]));
+    if (existingRow.cashOnly !== true ||
+        onlyName !== String(cashOnly.name) ||
+        onlyAccounting !== String(cashOnly.accountingFolderId) ||
+        onlyFolder !== String(cashOnly.customerFolderId)) {
+      return {ok: false, code: 'CASH_ALREADY_REGISTERED'};
+    }
+  }
   if (existingRow) {
     if (existingC !== '' && existingC !== cashFolderId) {
       return {ok: false, code: 'CASH_ALREADY_REGISTERED'};
@@ -649,7 +669,8 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
   }
 
   var year = customer.fiscalYear;
-  var cashbookName = cashbookName_(customer);
+  var cashbookName = cashOnly ?
+    cashbookName_({customerName: cashOnly.name, fiscalYear: year}) : cashbookName_(customer);
   function failed(code) {
     cashAuditFailure_(auth, customer, code);
     return {ok: false, code: code};
@@ -671,6 +692,13 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
   }
 
   // **監査を先に書く。** 書けなければ 1 マスも書かない（C8）。
+  var auditAfter = {cashFolderId: cashFolderId, fiscalYear: year};
+  if (cashOnly) {
+    auditAfter.kind = 'CASH_ONLY';
+    auditAfter.customerName = String(cashOnly.name);
+    auditAfter.accountingFolderId = String(cashOnly.accountingFolderId);
+    auditAfter.customerFolderId = String(cashOnly.customerFolderId);
+  }
   try {
     appendAuditRowsUnlocked_([{
       type: 'CASH_REGISTER',
@@ -679,7 +707,7 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
       targetId: customer.customerId,
       customerId: customer.customerId,
       before: '',
-      after: {cashFolderId: cashFolderId, fiscalYear: year},
+      after: auditAfter,
       reason: 'WEBAPP'
     }]);
     SpreadsheetApp.flush();
@@ -692,7 +720,7 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
     if (!existingRow) {
       rowNumber = fresh.rowCount + 1;
       ensureRowExists_(requireSheet_(master, CASH_SHEET_NAME_), rowNumber);
-      var newRow = padRowValues_([], CASH_HEADERS_.length);
+      var newRow = padRowValues_([], cashOnly ? CASH_ROW_WIDTH_ : CASH_HEADERS_.length);
       newRow[0] = customer.customerId;
       newRow[1] = false;
       newRow[2] = cashFolderId;
@@ -700,13 +728,21 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
       newRow[4] = year;
       newRow[5] = auth.userEmail;
       newRow[6] = nowIso_();
+      if (cashOnly) {
+        newRow[13] = CASH_ONLY_KIND_;
+        newRow[14] = String(cashOnly.name);
+        newRow[15] = String(cashOnly.accountingFolderId);
+        newRow[16] = String(cashOnly.customerFolderId);
+      }
+      // 新しい行は 1 回で書く（現金だけは A〜Q の 17 個、カードは今までどおり A〜M）。
       cashWriteValues_(spreadsheetId, rowNumber, 1, newRow);
       var verify;
       try {
         verify = sheetsReadWithRetry_(function() {
           return sheetsBatchGetPaced_(spreadsheetId, {
             ranges: [quoteSheetName_(CASH_SHEET_NAME_) + '!A:A',
-              quoteSheetName_(CASH_SHEET_NAME_) + '!A' + rowNumber + ':M' + rowNumber],
+              quoteSheetName_(CASH_SHEET_NAME_) + '!A' + rowNumber + ':' +
+                (cashOnly ? 'Q' : 'M') + rowNumber],
             valueRenderOption: 'UNFORMATTED_VALUE',
             dateTimeRenderOption: 'SERIAL_NUMBER',
             majorDimension: 'ROWS'
@@ -727,10 +763,18 @@ function cashRegisterLocked_(auth, customer, cashFolderId, templateId, folderId,
       var created = padRowValues_(
         (verify && verify.valueRanges && verify.valueRanges[1] &&
           verify.valueRanges[1].values && verify.valueRanges[1].values[0]) || [],
-        CASH_HEADERS_.length);
-      if (hits.length !== 1 || hits[0] !== rowNumber ||
-          String(created[0]) !== String(customer.customerId) ||
-          String(created[2]) !== String(cashFolderId)) {
+        CASH_ROW_WIDTH_);
+      var createdOk = hits.length === 1 && hits[0] === rowNumber &&
+        String(created[0]) === String(customer.customerId) &&
+        String(created[2]) === String(cashFolderId);
+      if (cashOnly) {
+        createdOk = createdOk &&
+          registrationTrim_(registrationNfkc_(created[13])) === CASH_ONLY_KIND_ &&
+          registrationTrim_(created[14]) === String(cashOnly.name) &&
+          registrationTrim_(registrationNfkc_(created[15])) === String(cashOnly.accountingFolderId) &&
+          registrationTrim_(registrationNfkc_(created[16])) === String(cashOnly.customerFolderId);
+      }
+      if (!createdOk) {
         return failed('WRITE_VERIFY_FAILED');
       }
     } else {

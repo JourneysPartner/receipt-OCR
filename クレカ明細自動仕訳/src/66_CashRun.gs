@@ -248,19 +248,20 @@ function startCashRun_(customerId, operation) {
   if (!CASH_JOB_RESOURCE_PATTERN_.test(jobResource)) {
     return {ok: false, code: 'CASH_NOT_READY'};
   }
-  var customer;
-  try {
-    customer = getCustomerById(String(customerId));
-  } catch (error) {
-    return {ok: false, code: 'CASH_NOT_REGISTERED'};
+  var customerResult = cashCustomerFor_(String(customerId));
+  if (!customerResult.ok) {
+    return {ok: false, code: customerResult.code === 'CASH_NOT_READY' ?
+      'CASH_NOT_REGISTERED' : customerResult.code};
   }
+  var customer = customerResult.customer;
   if (customer.isActive !== true) return {ok: false, code: 'CASH_NOT_REGISTERED'};
   if (customer.customerCategory !== CUSTOMER_CATEGORY.INDIVIDUAL) {
     return {ok: false, code: 'CASH_CORPORATE_UNSUPPORTED'};
   }
 
+  var reason = operation === CASH_RUN_OPERATION_.START_OPS ? 'OPS' : 'WEBAPP';
   var locked = withScriptLock_(function() {
-    return cashStartLocked_(auth, customer, jobResource);
+    return cashStartLocked_(auth, customer, jobResource, reason);
   });
   if (locked && locked.ok === true) {
     cashRunCachePut_(String(customer.customerId), {
@@ -276,7 +277,7 @@ function startCashRun_(customerId, operation) {
   return result;
 }
 
-function cashStartLocked_(auth, customer, jobResource) {
+function cashStartLocked_(auth, customer, jobResource, reason) {
   var master = masterSpreadsheet_();
   var spreadsheetId = String(master.getId());
   var fresh;
@@ -360,11 +361,26 @@ function cashStartLocked_(auth, customer, jobResource) {
     }
   }
 
+  // **出納帳がこの顧客のものか確かめる**（D7・D8）。K の状態を全部通った後・
+  // `requestId` を作る前。印が無く名前と置き場が合えば、監査を先に書いて付ける。
+  // 数え（`cashOverview_`）と同じく、O まで見える 17 幅の行を渡す（§4.4 の 2）。
+  var link = cashCashbookLink_(customer, fresh.rows,
+    padRowValues_(matches[0].values, CASH_ROW_WIDTH_), cashbookId);
+  if (link.state === CASH_LINK_STATE_.OK) {
+    // そのまま進む。
+  } else if (link.state === CASH_LINK_STATE_.UNMARKED) {
+    var marked = cashMarkCashbook_(auth, customer, cashbookId, reason);
+    if (!marked.ok) return {ok: false, code: marked.code};
+  } else if (link.state === CASH_LINK_STATE_.UNREADABLE) {
+    return {ok: false, code: 'CASHBOOK_AMBIGUOUS'};
+  } else {
+    return {ok: false, code: 'CASHBOOK_LINK_MISMATCH'};
+  }
+
   var requestId = String(Utilities.getUuid()).toLowerCase();
   if (!CASH_RUN_REQUEST_ID_PATTERN_.test(requestId)) {
     return {ok: false, code: 'CASH_START_FAILED'};
   }
-
   // **監査を先に書く。** 書けなければ行も書かず、`fetch` も呼ばない（C8）。
   try {
     appendAuditRowsUnlocked_([{
@@ -969,10 +985,13 @@ function cashOverview_(customerId) {
   }
 
   var reviewAvailable = reviewIds.available && !budget.tooMany;
+  var linkResult = cashOverviewLink_(wanted);
+  if (linkResult.conflict) return {ok: false, code: linkResult.conflict};
   var lastState = registrationTrim_(registrationNfkc_(row.values[10]));
   return {
     ok: true,
     folderName: cashOverviewFolderName_(folder),
+    link: linkResult.link,
     pending: budget.tooMany ? null : pending,
     excluded: budget.tooMany ? null : excluded,
     months: budget.tooMany ? [] : months,

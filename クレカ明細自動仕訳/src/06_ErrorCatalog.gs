@@ -117,7 +117,19 @@ const ERROR_CATALOG = Object.freeze({
   CASH_START_FAILED: errorCatalogEntry_('現金レシートの記帳の起動が拒まれた', false,
     'システム管理者', null, 'オーナーのアカウントの権限と、Cloud Run Admin API が有効かを確かめる'),
   CASH_START_UNCONFIRMED: errorCatalogEntry_('現金レシートの記帳の起動の返事が受け取れなかった、または読めなかった', false,
-    'システム管理者', null, '出納帳の「実行状況」と状態を確かめる。二重に起動しない（送り直さない）')
+    'システム管理者', null, '出納帳の「実行状況」と状態を確かめる。二重に起動しない（送り直さない）'),
+  CASH_ONLY_IN_MASTER: errorCatalogEntry_('この顧客 ID はクレカの顧客として顧客一覧にある', false,
+    'システム管理者', null, '顧客一覧への登録で、クレカの顧客として登録する'),
+  CASH_ONLY_HAS_CARD_FOLDER: errorCatalogEntry_('この経費のフォルダ（または顧客フォルダ）は、クレカの顧客の明細フォルダと重なる', false,
+    'システム管理者', null, 'クレカの明細フォルダと重ならない顧客フォルダを選ぶ'),
+  CASH_ONLY_ALREADY_REGISTERED: errorCatalogEntry_('この顧客フォルダ・経費のフォルダは、別の現金だけの顧客として登録済み（または登録の途中）', false,
+    'システム管理者', null, '登録済みの現金だけの顧客を確かめ、変えるときは利用者の指示を受ける'),
+  CASH_CUSTOMER_CONFLICT: errorCatalogEntry_('現金だけの顧客の行と、後から登録したクレカの顧客で、経費のフォルダが違う', false,
+    'システム管理者', null, '現金だけの顧客の行の経費フォルダと、クレカの顧客の明細フォルダの親を揃える'),
+  CASHBOOK_LINK_MISMATCH: errorCatalogEntry_('出納帳がこの顧客のものと確かめられない（印が別の顧客・名前が違う・ほかの顧客と同じ出納帳）', false,
+    'システム管理者', null, '出納帳の印と名前を確かめ、この顧客の出納帳を直す'),
+  CASHBOOK_LINK_UNVERIFIED: errorCatalogEntry_('出納帳に印を付けられなかった（付けた後に読み直して合わなかった）', false,
+    'システム管理者', null, '出納帳への書き込みの権限を確かめ、もう一度実行する')
 });
 
 /** エラーカタログのコードを正本として保持する基底例外。 */

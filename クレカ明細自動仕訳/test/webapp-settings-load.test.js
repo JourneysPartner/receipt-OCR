@@ -343,9 +343,9 @@ module.exports = ({test, assert, gas}) => {
     return entries;
   }
 
-  test('wsl 5: 画面の入口 32 個はすべて webAppInvoke_ を通る', () => {
+  test('wsl 5: 画面の入口 33 個はすべて webAppInvoke_ を通る', () => {
     const entries = entryFunctions();
-    assert.equal(entries.length, 32, '入口の数が変わった: ' +
+    assert.equal(entries.length, 33, '入口の数が変わった: ' +
       entries.map((entry) => entry.name).join(', '));
     const exceptions = ['webAppRunImport', 'webAppPrepareImport'];
     const direct = entries.filter((entry) => entry.first.indexOf('return webAppInvoke_(') === 0)
@@ -356,7 +356,7 @@ module.exports = ({test, assert, gas}) => {
       assert.equal(entry.first.indexOf('return webAppImportCall_('), 0,
         entry.name + ' が webAppImportCall_ を通っていない');
     });
-    assert.equal(direct.length, 30, 'webAppInvoke_ を直に呼ばない入口がある: ' +
+    assert.equal(direct.length, 31, 'webAppInvoke_ を直に呼ばない入口がある: ' +
       entries.filter((entry) => direct.indexOf(entry.name) < 0 &&
         exceptions.indexOf(entry.name) < 0).map((entry) => entry.name).join(', '));
 

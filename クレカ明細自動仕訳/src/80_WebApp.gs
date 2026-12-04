@@ -276,8 +276,12 @@ function webAppBootstrap() {
     // 2 つ以上あれば、その顧客は登録なしとして扱う。
     var cashById = Object.create(null);
     var cashDuplicateById = Object.create(null);
+    var cashRowList = [];
+    var cashReadOk = false;
     try {
-      cashRows_().forEach(function(row) {
+      cashRowList = cashRows_();
+      cashReadOk = true;
+      cashRowList.forEach(function(row) {
         var key = registrationTrim_(registrationNfkc_(row.values[0])).toLowerCase();
         if (!key) return;
         if (cashById[key]) {
@@ -297,6 +301,8 @@ function webAppBootstrap() {
     } catch (ignored) {
       cashById = Object.create(null);
       cashDuplicateById = Object.create(null);
+      cashRowList = [];
+      cashReadOk = false;
     }
     var customers = scope.customers.map(function(customer) {
       var cashKey = registrationTrim_(registrationNfkc_(customer.customerId)).toLowerCase();
@@ -309,6 +315,51 @@ function webAppBootstrap() {
           (cashById[cashKey] || {registered: false, state: ''})
       };
     });
+    // **現金だけの顧客はオーナーにだけ出す**（D10・D11）。顧客マスターに同じ
+    // ID があれば出さない（クレカの顧客が勝つ＝D6）。同じ ID の行が 2 つ以上
+    // なら出さない。顧客マスターが読めなければ 1 人も足さない。
+    if (scope.isOwner === true && cashReadOk) {
+      var masterKeys = null;
+      try {
+        masterKeys = cashMasterIdKeys_();
+      } catch (ignored) {
+        masterKeys = null;
+      }
+      if (masterKeys) {
+        var cashOnlyById = Object.create(null);
+        cashRowList.forEach(function(row) {
+          if (row.cashOnly !== true) return;
+          if (!cashTruthy_(row.values[1])) return;
+          var cashFolder = String(row.values[2] === null || row.values[2] === undefined ? '' :
+            row.values[2]).trim();
+          var cashbookId = String(row.values[3] === null || row.values[3] === undefined ? '' :
+            row.values[3]).trim();
+          if (!cashFolder || !cashbookId) return;
+          var key = registrationTrim_(registrationNfkc_(row.values[0])).toLowerCase();
+          if (!key) return;
+          if (!cashOnlyById[key]) cashOnlyById[key] = [];
+          cashOnlyById[key].push(row);
+        });
+        Object.keys(cashOnlyById).forEach(function(key) {
+          if (masterKeys[key]) return;
+          // 同じ ID の行が 2 つ以上あれば出さない（クレカの側と同じ考え）。
+          if (cashDuplicateById[key]) return;
+          if (cashOnlyById[key].length !== 1) return;
+          var row = cashOnlyById[key][0];
+          customers.push({
+            customerId: registrationTrim_(registrationNfkc_(row.values[0])),
+            // 名前は打った字のまま（前後の空白だけ）。クレカの顧客の B と同じ。
+            customerName: registrationTrim_(row.values[14]),
+            customerCategory: 'INDIVIDUAL',
+            canImport: false,
+            cashOnly: true,
+            cash: {registered: true,
+              state: String(row.values[10] === null || row.values[10] === undefined ? '' :
+                row.values[10])}
+          });
+        });
+      }
+    }
     customers.sort(function(a, b) {
       if (a.customerName !== b.customerName) return a.customerName < b.customerName ? -1 : 1;
       return a.customerId < b.customerId ? -1 : (a.customerId > b.customerId ? 1 : 0);
@@ -333,6 +384,20 @@ function webAppRegistrationStart() {
     authorizeOwner('WEBAPP:顧客登録の一覧');
     loadSettingsFromProperties();
     var readiness = registrationReadiness_();
+    var folders = readiness.ready ? registrationCustomerFolders_() : [];
+    var registeredFolders = Object.create(null);
+    try {
+      cashRows_().forEach(function(row) {
+        if (row.cashOnly !== true || !cashTruthy_(row.values[1])) return;
+        var folderId = registrationTrim_(registrationNfkc_(row.values[16]));
+        if (folderId) registeredFolders[folderId] = true;
+      });
+    } catch (ignored) {
+      registeredFolders = Object.create(null);
+    }
+    folders.forEach(function(item) {
+      item.cashOnlyRegistered = registeredFolders[String(item.folderId)] === true;
+    });
     return {
       ready: readiness.ready,
       missing: readiness.missing,
@@ -340,7 +405,7 @@ function webAppRegistrationStart() {
         {key: 'INDIVIDUAL', label: '個人', enabled: true},
         {key: 'CORPORATE', label: '法人', enabled: false}
       ],
-      customerFolders: readiness.ready ? registrationCustomerFolders_() : []
+      customerFolders: folders
     };
   });
 }
@@ -361,7 +426,25 @@ function webAppRegistrationInspect(customerFolderId, picks) {
       return {status: 'STOPPED', code: 'FOLDER_STRUCTURE'};
     }
     var resolved = registrationResolveStatementFolder_(customerFolder, picks || {});
-    if (resolved.status !== 'READY') return resolved;
+    if (resolved.status !== 'READY') {
+      // 明細の段で止まり、明細をまだ選んでいないとき、「現金だけ」の顧客か見る。
+      if (resolved.status === 'NEED_CHOICE' && resolved.stage === 'statement' &&
+          !(picks && String(picks.statement || '') !== '')) {
+        var cashOnly;
+        try {
+          cashOnly = cashOnlyRegistrationInspect_(customerFolder, picks || {});
+        } catch (ignored) {
+          cashOnly = null;
+        }
+        // **登録できる形（READY）か、現金のフォルダを選ぶ段（NEED_CHOICE）のときだけ**
+        // 現金だけの結果を使う。準備不足（STOPPED）などでは今の返す値のまま（§4.5 の 5）。
+        if (cashOnly !== null &&
+            (cashOnly.status === 'READY' || cashOnly.status === 'NEED_CHOICE')) {
+          return cashOnly;
+        }
+      }
+      return resolved;
+    }
     var masterRows = registrationMasterRows_();
     var proposedName = registrationDisplayName_(customerFolder.getName());
     var nameProblem = registrationNameProblem_(proposedName, masterRows);
@@ -380,6 +463,15 @@ function webAppRegistrationInspect(customerFolderId, picks) {
     resolved.folderProblem = folderProblem;
     resolved.contract = registrationContractEntries_(resolved.reiwaYear,
       registrationNameKey_(customerFolder.getName()));
+    // **現金の部分は、失敗してもクレカの結果を変えない**（D14）。中で投げない
+    // つくりだが、万一投げても `cash` を付けて今の値をそのまま返す。
+    try {
+      resolved.cash = cashRegistrationCash_(customerFolder,
+        {statementFolderId: resolved.statementFolderId}, picks || {});
+    } catch (error) {
+      resolved.cash = {status: 'STOPPED',
+        code: error && error.code ? String(error.code) : 'CASH_TAB_INVALID'};
+    }
     return resolved;
   });
 }
@@ -407,12 +499,9 @@ function webAppCashRegistrationInspect(customerId, pick) {
     if (!readiness.ready) {
       return {status: 'STOPPED', code: 'CASH_NOT_READY', missing: readiness.missing};
     }
-    var customer;
-    try {
-      customer = getCustomerById(String(customerId));
-    } catch (error) {
-      return {status: 'STOPPED', code: 'CASH_NOT_READY'};
-    }
+    var customerResult = cashCustomerFor_(String(customerId));
+    if (!customerResult.ok) return {status: 'STOPPED', code: customerResult.code};
+    var customer = customerResult.customer;
     if (customer.isActive !== true) {
       return {status: 'STOPPED', code: 'CASH_NOT_READY'};
     }
@@ -453,10 +542,17 @@ function webAppRegisterCashReceipts(request) {
   });
 }
 
-/** 現金レシートの一覧（数え）。担当の顧客だけ。 */
+/** 現金だけの顧客の登録。中で `authorizeOwner` を通る（§4.5 の 6）。 */
+function webAppRegisterCashOnly(request) {
+  return webAppInvoke_(function() {
+    return registerCashOnlyCustomer_(request, CASH_ONLY_OPERATION_.REGISTER);
+  });
+}
+
+/** 現金レシートの一覧（数え）。現金の入口はオーナーだけ（§4.5 の 2）。 */
 function webAppCashOverview(customerId) {
   return webAppInvoke_(function() {
-    webAppAuthorizeCustomer_(customerId, CASH_RUN_OPERATION_.OVERVIEW);
+    authorizeOwner(CASH_RUN_OPERATION_.OVERVIEW);
     return cashOverview_(String(customerId));
   });
 }
