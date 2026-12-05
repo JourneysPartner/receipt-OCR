@@ -262,7 +262,9 @@ module.exports = ({test, assert}) => {
   asyncTest('cashonlyui 2: 現金だけの顧客は現金の画面でクレカの入口を呼ばない', async () => {
     const w = world();
     await tick();
+    const before = w.calls.length;
     await w.select('C9001');
+    assert.deepEqual(w.calls.slice(before).map((call) => call.name), ['webAppCashOverview']);
     assert.equal(w.ui.state.cashMode, 'cash');
     assert.equal(w.ui.state.selectedCashOnly, true);
     assert.equal(w.workspaceNode.className, 'workspace cash-mode');
@@ -794,6 +796,145 @@ module.exports = ({test, assert}) => {
     await tick();
     await running;
     assert.equal(w.callsOf('webAppStartCashRun').length, 0);
+  });
+
+  // cashonlyui 19
+  asyncTest('cashonlyui 19: 現金の呼出しが例外でもクレカは残り、続ける案内を出す', async () => {
+    const w = world({responses: {
+      webAppRegistrationInspect: plain(readyNoCash({cash: cashFound()})),
+      webAppRegisterCashReceipts: () => { throw new Error('現金のサーバーが落ちました'); }
+    }});
+    await w.open();
+    await w.pickFolder('架空 太郎');
+    const bootstrapBefore = w.callsOf('webAppBootstrap').length;
+    await w.submit();
+    assert.equal(w.callsOf('webAppRegisterCustomer').length, 1);
+    assert.equal(w.callsOf('webAppRegisterCashReceipts').length, 1);
+    assert.ok(w.notice().indexOf('現金レシートは登録できませんでした') >= 0, w.notice());
+    assert.ok(w.notice().indexOf('［続けて現金レシートを登録］から続けられます。') >= 0,
+      w.notice());
+    assert.ok(w.callsOf('webAppBootstrap').length > bootstrapBefore,
+      'bootstrap: ' + bootstrapBefore + ' -> ' + w.callsOf('webAppBootstrap').length);
+    assert.equal(w.ids['registration-next'].hidden, false);
+    assert.equal(w.ids['registration-next-cash'].hidden, false);
+    assert.equal(w.ui.state.registrationRegistering, false);
+  });
+
+  // cashonlyui 20
+  asyncTest('cashonlyui 20: 登録中の錠はクレカと現金の両方の呼出しを覆う', async () => {
+    const w = world({responses: {
+      webAppRegistrationInspect: plain(readyNoCash({cash: cashFound()})),
+      webAppRegisterCashReceipts: () => ({defer: true})
+    }});
+    await w.open();
+    await w.pickFolder('架空 太郎');
+    w.ids['registration-submit'].fire('click');
+    await tick();
+    w.ids['confirm-submit'].fire('click');
+    await tick();
+    await tick();
+    assert.equal(w.ui.state.registrationRegistering, true);
+    assert.equal(w.ids['registration-submit'].disabled, true);
+    assert.equal(w.button('registration-folder-list', '架空 太郎').disabled, true);
+    assert.equal(checkboxIn(w.ui.el['registration-cash']).disabled, true);
+    const pendingCash = w.pending.filter((item) =>
+      item.name === 'webAppRegisterCashReceipts')[0];
+    assert.ok(pendingCash, 'webAppRegisterCashReceipts を待っている');
+    pendingCash.reply({ok: true});
+    await tick();
+    await tick();
+    assert.equal(w.ui.state.registrationRegistering, false);
+    assert.ok(w.notice().indexOf('現金レシートも登録しました。') >= 0, w.notice());
+  });
+
+  // cashonlyui 21
+  asyncTest('cashonlyui 21: 現金が FOUND でなければチェックも現金の呼出しも出さない', async () => {
+    const cases = [
+      {name: 'NEED_CHOICE',
+        cash: {status: 'NEED_CHOICE', choices: [{id: 'cash-a', name: '現金A'},
+          {id: 'cash-b', name: '現金B'}]},
+        texts: ['現金のフォルダが 2 個あります。使うフォルダを選んでください（選ばなければクレカだけ登録します）']},
+      {name: 'NONE', cash: {status: 'NONE'},
+        texts: ['現金のフォルダはありません（クレカだけ登録します）']},
+      {name: 'NOT_READY', cash: {status: 'NOT_READY', missing: ['CASH_TEMPLATE_ID']},
+        texts: ['クレカだけ登録します', 'CASH_TEMPLATE_ID']},
+      {name: 'STOPPED', cash: {status: 'STOPPED', code: 'CASH_TAB_INVALID'},
+        texts: ['クレカだけ登録します'], absent: ['undefined']}
+    ];
+    for (const item of cases) {
+      const w = world({responses: {
+        webAppRegistrationInspect: plain(readyNoCash({cash: item.cash}))
+      }});
+      await w.open();
+      await w.pickFolder('架空 太郎');
+      assert.equal(w.ui.el['registration-cash'].hidden, false, item.name);
+      assert.equal(checkboxIn(w.ui.el['registration-cash']), null, item.name);
+      item.texts.forEach((text) => {
+        assert.ok(w.ui.el['registration-cash'].textContent.indexOf(text) >= 0,
+          item.name + ': ' + w.ui.el['registration-cash'].textContent);
+      });
+      (item.absent || []).forEach((text) => {
+        assert.equal(w.ui.el['registration-cash'].textContent.indexOf(text), -1, item.name);
+      });
+      w.ids['registration-submit'].fire('click');
+      await tick();
+      assert.equal(w.ids['confirm-intro'].textContent.indexOf('続けて現金レシート'), -1,
+        item.name);
+      w.ids['confirm-submit'].fire('click');
+      await tick();
+      await tick();
+      await tick();
+      assert.equal(w.callsOf('webAppRegisterCustomer').length, 1, item.name);
+      assert.equal(w.callsOf('webAppRegisterCashReceipts').length, 0, item.name);
+      assert.equal(w.ids['registration-next-cash'].hidden, false, item.name);
+    }
+  });
+
+  // cashonlyui 22
+  asyncTest('cashonlyui 22: 現金の候補を選ぶと cash を渡して調べ直し、登録中は押せない', async () => {
+    const cashChoice = {status: 'NEED_CHOICE', choices: [{id: 'cash-a', name: '現金A'},
+      {id: 'cash-b', name: '現金B'}]};
+    const w = world({responses: {
+      webAppRegistrationInspect: plain(readyNoCash({cash: cashChoice}))
+    }});
+    await w.open();
+    await w.pickFolder('架空 太郎');
+    const choice = w.button('registration-cash', '現金B');
+    assert.ok(choice);
+    choice.fire('click');
+    await tick();
+    await tick();
+    const calls = w.callsOf('webAppRegistrationInspect');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(plain(calls[1].args[1]), {cash: 'cash-b'});
+
+    const locked = world({responses: {
+      webAppRegistrationInspect: plain(readyNoCash({cash: cashChoice})),
+      webAppRegisterCustomer: () => ({defer: true})
+    }});
+    await locked.open();
+    await locked.pickFolder('架空 太郎');
+    locked.ids['registration-submit'].fire('click');
+    await tick();
+    locked.ids['confirm-submit'].fire('click');
+    await tick();
+    const buttons = locked.buttons('registration-cash');
+    assert.equal(buttons.length, 2);
+    assert.deepEqual(buttons.map((button) => button.disabled), [true, true]);
+  });
+
+  // cashonlyui 23
+  asyncTest('cashonlyui 23: クレカの呼出しが例外なら現金を呼ばず、失敗を出す', async () => {
+    const w = world({responses: {
+      webAppRegistrationInspect: plain(readyNoCash({cash: cashFound()})),
+      webAppRegisterCustomer: () => { throw new Error('クレカのサーバーが落ちました'); }
+    }});
+    await w.open();
+    await w.pickFolder('架空 太郎');
+    await w.submit();
+    assert.equal(w.callsOf('webAppRegisterCashReceipts').length, 0);
+    assert.ok(w.ids.notice.className.indexOf('error') >= 0, w.ids.notice.className);
+    assert.ok(w.notice().indexOf('クレカのサーバーが落ちました') >= 0, w.notice());
   });
 };
 
