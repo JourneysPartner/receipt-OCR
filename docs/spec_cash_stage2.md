@@ -1,6 +1,6 @@
 # 現金レシート 第 2 段（現金だけの顧客・登録でクレカと現金を両方見つける・出納帳の印） 仕様・設計
 
-版 1.2（2026-12-04。**利用者が了解した**＝§11 の 5。1.2 は顧客一覧の札を「あるものを出す」にした）。1.1 の 1.0 からの変更: 利用者の答え（§11）で、現金だけの顧客の登録の入口を「現金レシートの登録」から「顧客一覧への登録」に移し、登録のときにクレカの明細フォルダと現金のフォルダを両方見つけて、見つかったものを登録する形にした。
+版 1.3（2026-12-05。§5.6＝第 2 歩の細部を足した。利用者の決定は 1.2 のまま変えていない）。版 1.2（2026-12-04。**利用者が了解した**＝§11 の 5。1.2 は顧客一覧の札を「あるものを出す」にした）。1.1 の 1.0 からの変更: 利用者の答え（§11）で、現金だけの顧客の登録の入口を「現金レシートの登録」から「顧客一覧への登録」に移し、登録のときにクレカの明細フォルダと現金のフォルダを両方見つけて、見つかったものを登録する形にした。
 
 第 1 段は `docs/spec_cash_integration.md`（2.4、12-04 受入合格で区切り）。この文書は第 1 段の仕様を前提にし、第 1 段の番号（C1〜C15・§5〜§7）をそのまま引く。顧客登録は `work/spec_customer_registration.md` の形（`59_CustomerRegistration.gs`）。
 
@@ -531,6 +531,126 @@ CASH_LINK_STATE_ = {OK:'OK', UNMARKED:'UNMARKED', MISMATCH:'MISMATCH', NAME_MISM
 13. 登録中はボタン・顧客フォルダ・段のボタン・チェックが押せない。
 
 変異 `W1`〜`W9`（1 の「クレカ」の札を現金だけの顧客にも出す／2 の呼び出しの止めを外す／［クレカ明細］の止めを外す／`MISMATCH` で押せなくするのを外す／クレカの失敗でも現金を呼ぶ／チェックを見ない／`REGISTERED` の ID の確かめを外す／世代の確かめを外す／`cash` なしで現金の行を出す）。**今あるテストの期待値は変えない**（`cashui 1〜29`・`lay 1〜5`・`kw26`・顧客登録の画面のテストを含む）。
+
+### 5.6 第 2 歩の細部（2026-12-05。関数と処理の順。§5.2〜§5.5 を具体にしたもの。食い違えば §12.1 → この節 → §5.2〜§5.5 の順に勝つ）
+
+前提（§12.1 の 5）: 画面は、現金だけの道の `STOPPED` を受け取らない（サーバーは今の明細の段の `NEED_CHOICE` を返す）。現金だけの道で画面が受け取るのは `READY`（`cashOnly: true`）と `NEED_CHOICE`（`stage: 'cash'`）だけ。
+
+#### 5.6.1 足す状態（`state`）
+
+- `registrationCashChecked`（真偽。既定 `true`）: ［現金レシートも登録する］のチェック。`resetRegistrationSelection` と `chooseRegistrationFolder` で `true` に戻す。`chooseRegistrationStage` では戻さない。
+- `registrationNextCashOffer`（真偽。既定 `true`）: 「次へ」の欄に［続けて現金レシートを登録］を出すか。
+- `selectedCashOnly`（真偽。既定 `false`）: 今選んでいる顧客を、現金だけの顧客として開いたか。
+
+#### 5.6.2 小さい関数（新しい）
+
+- `customerIsCashOnly(customer)` = `Boolean(customer) && customer.cashOnly === true`。
+- `registrationCash()`: `state.registrationStage` が `READY` で、その `cash` が物ならそれ。ほかは `null`。
+- `registrationIsCashOnly()`: `state.registrationStage` があり `cashOnly === true`。
+- `registrationCashbookName()`: 名前の欄（`state.registrationName`）の前後の空白を除いたもの＋`'_現金出納帳_'`＋`String(stage.fiscalYear)`。空白の除き方は、今の画面の名前の確かめ（`registrationNameProblem`）が使うものと同じにする。
+- `registrationCashWillRegister()`: `registrationIsCashOnly()` でなく、`registrationCash()` の `status === 'FOUND'` で、`state.registrationCashChecked === true`。
+- `registrationRegisteredIdMatches()`: `registrationCash()` の `status` が `REGISTERED` でなければ `true`。`REGISTERED` のときは、選んだ別表の行（`registrationContractEntry()`）の `customerId` と `cash.registeredCustomerId` を、どちらも `String(…).trim().toLowerCase()` にして同じなら `true`。
+- `registrationMixedCodeText(code, context)`: `TEXT.cash.codes` が自分の鍵として `code` を持てば `cashCodeText(code, context)`、持たなければ `registrationCodeText(code, context)`。**現金だけの道（`registrationIsCashOnly()` が真）の `folderProblem`・別表の行の `problem`・`webAppRegisterCashOnly` の失敗のコード、にだけ使う。** クレカの道の文は今の `registrationCodeText` のまま。
+- `cashLinkState()`: `state.cashOverview` があり `link` が文字列ならそれ、ほかは `''`。`cashLinkBlocks()` = `cashLinkState()` が `'MISMATCH'` か `'UNREADABLE'`。
+
+#### 5.6.3 顧客一覧と切り替え（§5.2）
+
+1. `renderCustomers`: 種別の札の後、`!customerIsCashOnly(customer)` なら札「クレカ」（`tag card`）。「記帳不可」は `!customerIsCashOnly(customer) && !customer.canImport` のとき（今の `tag warning`）。「現金」の札は今のまま。CSS は `.tag.card` を足すだけ。
+2. `chooseCustomer`: 今の片付け（`clearNotice()`・`renderFormatPanel()` まで）は同じ。その後、選んだ顧客（`state.customers` から ID で引く）が現金だけなら:
+   `state.selectedCashOnly = true` → `state.cashMode = 'cash'` → `renderSelection()` → `cashModeAvailable(customer)` なら `loadCashOverview(顧客 ID)` → **`return`（`loadFolders`・`loadReviews` を呼ばない）**。
+   現金だけでなければ `state.selectedCashOnly = false` にして、今と全く同じ（`renderSelection()` → `loadFolders` → `loadReviews`）。
+3. `renderSelection`: 現金だけの顧客では `import-disabled-reason` を空にする（「担当ではありません」を出さない）。ほかは今のまま。
+4. `renderModeSwitch`: `el['mode-card'].disabled = customerIsCashOnly(customer)`。注（`mode-cash-note`）は、現金だけの顧客なら「クレカの登録がありません（顧客一覧への登録で足せます）」。ほかは今の規則。
+5. `chooseCashMode`: `mode === 'card' && customerIsCashOnly(customer)` なら何もしない（今の確かめの並びに 1 行）。
+6. `bootstrap`（後でクレカを足した顧客）: `state.customers` を入れ替えた後、`state.selectedCashOnly === true` で、今選んでいる顧客が一覧にいて現金だけで**なくなって**いたら、`state.selectedCashOnly = false` にして `loadFolders(state.selectedCustomerId, state.viewGeneration)` と `loadReviews(state.selectedCustomerId, 0, state.viewGeneration)` を呼ぶ（`renderSelection()` の後）。画面は現金のまま（［クレカ明細］が押せるようになる）。それ以外のときの `bootstrap` は今と同じ。
+7. `renderFreeeCardCustomerSelect`: 現金だけの顧客を飛ばす。`renderCashRegistration` の選択は今のまま。**ほかに `state.customers` を並べてクレカの入口を呼ぶ所があれば、変えずに報告する。**
+
+#### 5.6.4 出納帳の 1 行（§5.3）
+
+- HTML: `cash-overview` のすぐ後に `<div id="cash-link" class="muted" hidden></div>` を足す（`el` の一覧にも足す）。
+- `renderCashPanel`: `cash-link` の文は `cashLinkState()` が `'UNMARKED'`・`'MISMATCH'`・`'UNREADABLE'` のとき §5.3 の文、ほかは空で `hidden = true`。現金の画面でないとき・数えの最中・数えが失敗したとき（`state.cashOverview` が無い）も `hidden = true`。
+- ［記帳を実行］の押せない条件に `cashLinkBlocks()` を足す。理由の欄は今の順（オーナーでない → 記帳中 → 起動中）の**後**に、`cashLinkBlocks()` なら `cash-link` と同じ文。
+- `startCashRunFromPanel` の頭の確かめに `cashLinkBlocks()` を足す（押せないボタンを飛ばした呼び出しも止める）。
+- `TEXT.cash.codes` に 6 つ: `CASH_ONLY_IN_MASTER`「この顧客 ID はクレカの顧客として顧客一覧にあります。」／`CASH_ONLY_HAS_CARD_FOLDER`「このフォルダはクレカの顧客の明細フォルダと重なっています。」／`CASH_ONLY_ALREADY_REGISTERED`「この顧客フォルダ（または経費のフォルダ）は、別の現金だけの顧客として登録済みか、登録の途中です。」／`CASH_CUSTOMER_CONFLICT`「現金だけで登録したときの経費のフォルダと、クレカの明細フォルダの場所が合いません。記帳はできません。」／`CASHBOOK_LINK_MISMATCH`「出納帳がこの顧客のものと確かめられません。記帳はできません。」／`CASHBOOK_LINK_UNVERIFIED`「出納帳に顧客の印を付けられませんでした。もう一度お試しください。」
+
+#### 5.6.5 顧客一覧への登録の見せ方（§5.4 の 1〜4）
+
+- HTML: `registration-statement-choices` のすぐ後に `<div id="registration-cash" class="settings-list" hidden></div>` を足す（`el` の一覧にも足す）。中身は毎回 `textContent = ''` で消して作り直す。全部 `textContent`。
+- `renderRegistrationFolders`: `folder.cashOnlyRegistered === true` なら、右の字に「・現金で登録済み（クレカを足せます）」を足す。押せる・押せないは今の規則のまま（`registered` だけ）。
+- `renderRegistrationStatement`:
+  - 頭で `registration-cash` を空にして `hidden = true`。「調べています…」・`STOPPED`・`NEED_CHOICE` では出さない。
+  - `NEED_CHOICE` で `stage.stage === 'statement'` のとき、候補の名前（NFKC）に「現金」を含むものが 1 つでもあれば、候補の後に注 1 行（`muted`）:「「現金」を含むフォルダは現金レシート用です。クレカの明細フォルダを選んでください。」（§12.1 の申し送り）。候補に無ければ今と同じ。
+  - `NEED_CHOICE` で `stage.stage === 'cash'`（現金だけの道）は、今の `NEED_CHOICE` の描き方のまま通る（`stageLabel`・`chooseRegistrationStage(stage.stage, id)`）。直さない。
+  - `READY` で `registrationIsCashOnly()`: カードの欄（`registration-statement-cards`）は空（「カードのフォルダがありません」を出さない）。`registration-statement-message` は、`folderProblem` があれば `registrationMixedCodeText(folderProblem)`、無ければ「クレカの明細フォルダはありません。現金だけの顧客として登録します」。`registration-cash` に上から: 「現金のフォルダ：<名前>（月のフォルダ N 個）」／「作る出納帳：<`registrationCashbookName()`>」／`alreadyRegistered === true` なら「登録済みです」／`statementChoices` が 1 つ以上あれば「クレカの明細フォルダがあれば選んでください」と、その数のボタン（`settings-row`。押すと `chooseRegistrationStage('statement', id)`。登録中は押せない）。
+  - `READY` で現金だけでなく、`registrationCash()` があるとき、`registration-cash` に `status` ごと:
+    - `FOUND`: フォルダの行・出納帳の行（上と同じ文）と、チェック（`input type="checkbox"`、`checked = state.registrationCashChecked`、登録中は `disabled`、変えたら状態に入れて `renderRegistration()`）＋字「現金レシートも登録する」。
+    - `NEED_CHOICE`: 「現金のフォルダが N 個あります。使うフォルダを選んでください（選ばなければクレカだけ登録します）」と選ぶボタン（`chooseRegistrationStage('cash', id)`）。
+    - `NONE`: 「現金のフォルダはありません（クレカだけ登録します）」。
+    - `REGISTERED`: 「現金レシートは現金だけの顧客として登録済みです。このままクレカを足します」。別表の行を選んでいて `registrationRegisteredIdMatches()` が偽なら、続けて「現金だけで登録した顧客 ID と違います」（`settings-warning`）。
+    - `NOT_READY`: `cashCodeText('CASH_NOT_READY', {missing: cash.missing})` と「クレカだけ登録します」。`STOPPED`: `cashCodeText(cash.code, cash)` と「クレカだけ登録します」。
+    - 知らない `status` → 何も出さない。
+  - `cash` が無く現金だけでもない → `registration-cash` は `hidden` のまま（今の画面と同じ）。
+- `renderRegistrationContractList`: 現金だけの道では、使えない行の理由を `registrationMixedCodeText(entry.problem)` で出す。クレカの道は今のまま。
+- `renderRegistrationName`: `stage.alreadyRegistered === true`（現金だけの登録済み）のときも今の描き方のまま（名前の欄は出る。［登録する］が押せないだけ）。
+- `registrationCanSubmit`: 今の条件に足す — 現金だけの道では `registrationCash()` の `status === 'FOUND'` かつ `stage.alreadyRegistered !== true`／`registrationRegisteredIdMatches()` が真。
+
+#### 5.6.6 ［登録する］（§5.4 の 5）
+
+`submitRegistration` の頭（`registrationCanSubmit()` と `registrationSubmitPending` の確かめ）の後、`registrationIsCashOnly()` なら `submitCashOnlyRegistration()` へ（下）。そうでなければ今の流れに次を足す。
+
+**クレカ（＋現金）:**
+
+```
+1. 確かめの窓の前に控える: willCash = registrationCashWillRegister()
+   cashFolderId = String(cash.cashFolderId)、cashFolderName = String(cash.name)、cashbookName = registrationCashbookName()
+2. 確かめの窓の文: 今の TEXT.registration.confirmText(…) の後ろに、willCash のときだけ
+   「続けて現金レシート（フォルダ「<cashFolderName>」、出納帳「<cashbookName>」）も登録します。」を足す。willCash でなければ今と同じ文。
+3. webAppRegisterCustomer（今のまま。要求の 5 つの鍵も今のまま）。ok でない・投げた → 今と同じ知らせ。現金は呼ばない（D16）。
+4. ok のとき:
+   registeredId = String(result.customerId === undefined ? entry.customerId : result.customerId)
+   cashOutcome = 'SKIPPED'
+   willCash なら:
+     try { reply = await gasCall('webAppRegisterCashReceipts', [{customerId: registeredId, cashFolderId: cashFolderId}])
+           reply.ok === true → cashOutcome = 'DONE'、それ以外 → 'FAILED'、理由 = cashCodeText(reply && reply.code, reply || {}) }
+     catch → cashOutcome = 'FAILED'、理由 = failureMessage(error)
+   知らせ:
+     'SKIPPED' → 今と同じ文・'success'
+     'DONE'    → 今の文 +「現金レシートも登録しました。」・'success'
+     'FAILED'  → 今の文 +「現金レシートは登録できませんでした（<理由>）。［続けて現金レシートを登録］から続けられます。」・'warning'
+   その後は今と同じ（bootstrap → resetRegistrationSelection → renderRegistration → loadRegistrationStart → registrationNextCustomerId）。
+   state.registrationNextCashOffer = !(cashOutcome === 'DONE' || 下調べの cash.status が 'REGISTERED' だった)
+5. 2 つの呼び出しの間ずっと registrationRegistering は true（1 つの try の中）。
+```
+
+- `renderRegistration`: `el['registration-next-cash'].hidden = !state.registrationNextCashOffer`（「次へ」の欄そのものの出し方は今のまま）。`resetRegistrationSelection` では `registrationNextCashOffer` を戻さない（`registrationNextCustomerId` を入れる所で決める）。`chooseRegistrationFolder` で `true` に戻す。
+- `REGISTERED`（現金だけの顧客にクレカを足した）の後も［続けて現金レシートを登録］を出さない（もう登録済みのため。Claude の判断）。
+
+**現金だけ `submitCashOnlyRegistration()`:**
+
+```
+1. request = {customerFolderId: String(state.registrationFolderId), accountingFolderId: String(stage.accountingFolderId),
+              cashFolderId: String(cash.cashFolderId), customerId: String(entry.customerId),
+              customerName: String(el['registration-name'].value)}        // この 5 つの鍵ちょうど
+2. 確かめの窓（題は今の TEXT.registration.confirmTitle）:
+   「<名前> を現金だけの顧客として登録します。フォルダ「<cash.name>」を使い、出納帳「<registrationCashbookName()>」を雛形から作ります。」
+   registrationSubmitPending の扱い・取り消しは今の submitRegistration と同じ。
+3. registrationRegistering = true・registrationSetBusy(1) → gasCall('webAppRegisterCashOnly', [request])
+   ok → 知らせ「現金だけの顧客として登録しました（<名前>・<ID>）。」（alreadyRegistered なら今の TEXT.registration.alreadyRegistered を足す）・'success'
+        → bootstrap → resetRegistrationSelection → renderRegistration → loadRegistrationStart。
+        registrationNextCustomerId は入れない（「次へ」の欄は出ない）。
+   ok でない → registrationMixedCodeText(result && result.code, result || {})・'error'
+   投げた → failureMessage(error)・'error'。世代の確かめ・finally は今の submitRegistration と同じ。
+```
+
+#### 5.6.7 テストで足すもの（§5.5 の `cashonlyui 1〜13` に続けて）
+
+14. 後でクレカを足した顧客: 現金だけの顧客を選んだまま、次の `bootstrap` でその顧客が `cashOnly` でなくなる → `webAppListFolder`・`webAppListReviews` がその顧客 ID で 1 回ずつ呼ばれ、［クレカ明細］が押せる。現金だけのままなら呼ばれない。
+15. 明細の段の `NEED_CHOICE` の候補に「現金」を含む名前がある → 注が 1 行出る／無い → 出ない。
+16. 現金だけの登録の失敗: `cashCodeText` にあるコード（`CASH_ONLY_ALREADY_REGISTERED`）と、無いコード（`ID_NOT_IN_CONTRACT`）の両方で文が出る（「コード: 」の生の形にならない）。
+17. `REGISTERED` でクレカを登録した後、「次へ」の欄に［続けて現金レシートを登録］が出ない。`cash` なしの登録の後は今と同じく出る。
+18. `link` が `MISMATCH` のとき、ボタンを飛ばして `startCashRunFromPanel` に当たる操作（`cash-start` の click を発火）をしても `webAppStartCashRun` は呼ばれない。
+
+変異は §5.5 の `W1`〜`W9` に `W10`（5.6.3 の 6 の読み込みを外す）・`W11`（5.6.4 の `startCashRunFromPanel` の止めを外す）を足す。
 
 ## 6. 実装の順と、入れるまでの手順
 
