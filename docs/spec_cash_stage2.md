@@ -755,6 +755,8 @@ worktree `receipt-20261205-cash-stage2-ui`・ブランチ `go/cash-stage2-ui`（
 
 **本番（2026-12-05 夜）:** 利用者の了解で main へ取り込み（ブランチへ main を merge `bee37e3` → ff）。main で全テスト 1 回目 2670/2671（`gt 8` が「12000 must not appear in audits」で落ちた＝不安定なテスト。画面の変更と無関係）、2 回目 2671/2671。利用者の了解で `clasp push`＝**gas-push-170**（19:06。反映の前の本番＝gas-push-169 で 67/67 一致、後の本番＝HEAD で 67/67 一致）。反映の後の見るだけ: `opsCashLinkCheck('TEST01')` → `{link:'OK'}`／`opsPrepareCashOnlyColumns()` → `{plan:'ADD', applied:false}`。
 
-**まだ:** `opsPrepareCashOnlyColumns(true)`（N1:Q1 の見出しを書く）は未実行（Claude からの実行は自動判定に拒まれた。利用者の「書いてよい」の言葉を待つか、利用者がエディタのプルダウンから実行する）。それまで現金だけの顧客の登録はできない（今ある動きは変わらない）。その後に受入（§7）。
+**列の準備（2026-12-05 夜）:** 利用者の「列を書いてよい」で `opsPrepareCashOnlyColumns(true)` → `{plan:'ADD', applied:true}`（マスターの「現金レシート」タブの N1:Q1 に見出し 4 つ）。後の見るだけ: `opsPrepareCashOnlyColumns()` → `{plan:'EXISTS', applied:false}`／`opsCashLinkCheck('TEST01')` → `{link:'OK'}`。
+
+**まだ:** 受入（§7）。GitHub へは未 push（main とタグ gas-push-170）。
 
 **第 1 歩の監査から第 2 歩への申し送り（§12.1 の続き。§5.6.5 の注で対応した）:** 経費の直下に「現金」の子だけがあり現金だけの道が `STOPPED` のとき、画面は理由の無い明細フォルダの選択（「現金」のフォルダも選べる）になる。第 1 段より前と同じで後退ではないが、第 2 歩で、選ぶ候補に `/現金/` の名前があれば 1 行の注を出すとよい。
