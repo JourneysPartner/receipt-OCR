@@ -606,4 +606,6 @@ worktree `receipt-20261204-cash-stage2`・ブランチ `go/cash-stage2`（`8b740
 
 **本番の手順の変更（§6 の 2 を変える）:** `opsPrepareCashOnlyColumns(true)`（N1:Q1 を書く）は、第 1 歩の後でなく **第 2 歩（画面）を入れるとき**に回す。第 1 歩の本番での確かめは `opsPrepareCashOnlyColumns()`（見るだけ）と `opsCashLinkCheck('TEST01')` だけ。
 
+**本番（2026-12-05）:** 利用者の了解で main へ取り込み（ブランチへ main を merge `1a8feca` → ff）、main で全テスト 2642/2642。利用者の了解で `clasp push`＝**gas-push-169**（反映の前の本番＝gas-push-168 で 66/66 一致、後の本番＝HEAD で 67/67 一致）。見るだけの確かめ: `opsPrepareCashOnlyColumns()` → `{plan:'ADD', applied:false}`（N〜Q は空。書くのは第 2 歩のとき）／`opsCashLinkCheck('TEST01')` → `{link:'OK'}`（clasp からは第 1 段の登録で付けた印が見える。Web アプリから見えるかは §7 の 1 の受入で監査の行から分かる）。
+
 **第 2 歩への申し送り（監査の Low）:** 経費の直下に「現金」の子だけがあり現金だけの道が `STOPPED` のとき、画面は理由の無い明細フォルダの選択（「現金」のフォルダも選べる）になる。第 1 段より前と同じで後退ではないが、第 2 歩で、選ぶ候補に `/現金/` の名前があれば 1 行の注を出すとよい。
