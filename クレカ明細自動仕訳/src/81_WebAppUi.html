@@ -142,6 +142,7 @@
     .settings-step { margin: 0 0 18px; padding: 0 0 14px; border-bottom: 1px solid var(--line); }
     .settings-step:last-of-type { border-bottom: 0; }
     .settings-list { display: grid; gap: 6px; }
+    .settings-list[hidden] { display: none; }
     .settings-row {
       width: 100%;
       border: 1px solid var(--line);
@@ -177,6 +178,7 @@
     .tag { display: inline-block; border-radius: 999px; padding: 1px 7px; background: #eef2f6; font-size: 11px; }
     .tag.warning { color: #8a4b00; background: #fff1d6; }
     .tag.blocking { color: #a12622; background: #ffebea; }
+    .tag.card { color: #123d79; background: #dbe8ff; }
     .format-message { display: block; padding: 7px 10px; margin: 7px 0;
       border-radius: 6px; overflow-wrap: anywhere; white-space: pre-line; }
     .format-message.warning { color: #8a4b00; background: #fff1d6; }
@@ -453,6 +455,7 @@
       <div class="panel-header"><h2 id="cash-heading">現金レシート</h2><span id="cash-customer-name" class="muted"></span></div>
       <div class="panel-body">
         <div id="cash-overview" aria-live="polite"></div>
+        <div id="cash-link" class="muted" hidden></div>
         <div id="cash-last" class="muted"></div>
         <div id="cash-start-reason" class="muted"></div>
         <div class="action-row">
@@ -520,6 +523,7 @@
         <div id="registration-statement-cards" class="settings-cards"></div>
         <div id="registration-statement-message" class="muted"></div>
         <div id="registration-statement-choices" class="settings-list"></div>
+        <div id="registration-cash" class="settings-list" hidden></div>
       </section>
       <section id="registration-contract-section" class="settings-step" aria-labelledby="registration-contract-heading" hidden>
         <h3 id="registration-contract-heading" class="subheading">4. 顧客 ID</h3>
@@ -909,7 +913,18 @@
           CASH_START_FAILED: '記帳を起動できませんでした（HTTP {status}）。',
           CASH_START_UNCONFIRMED: '起動の返事が受け取れませんでした。記帳が動いているかもしれないので、状態を確かめています。',
           WRITE_VERIFY_FAILED: '書き込みを確かめられませんでした。もう一度押してください。',
-          FOLDER_STRUCTURE: '顧客のフォルダの形が想定と違います。'
+          FOLDER_STRUCTURE: '顧客のフォルダの形が想定と違います。',
+          CASH_ONLY_IN_MASTER: 'この顧客 ID はクレカの顧客として顧客一覧にあります。',
+          CASH_ONLY_HAS_CARD_FOLDER: 'このフォルダはクレカの顧客の明細フォルダと重なっています。',
+          CASH_ONLY_ALREADY_REGISTERED: 'この顧客フォルダ（または経費のフォルダ）は、別の現金だけの顧客として登録済みか、登録の途中です。',
+          CASH_CUSTOMER_CONFLICT: '現金だけで登録したときの経費のフォルダと、クレカの明細フォルダの場所が合いません。記帳はできません。',
+          CASHBOOK_LINK_MISMATCH: '出納帳がこの顧客のものと確かめられません。記帳はできません。',
+          CASHBOOK_LINK_UNVERIFIED: '出納帳に顧客の印を付けられませんでした。もう一度お試しください。'
+        }),
+        link: Object.freeze({
+          UNMARKED: '出納帳にこの顧客の印がまだありません。次の［記帳を実行］のときに付けます。',
+          MISMATCH: '出納帳がこの顧客のものと確かめられません。記帳はできません。',
+          UNREADABLE: '出納帳を開けませんでした。'
         })
       }),
       // freee のカード名（仕様 §4.6・§4.8）。本文は仕様の表のとおり。
@@ -1211,6 +1226,11 @@
       registrationNameChanged: false,
       registrationRegistering: false,
       registrationSubmitPending: false,
+      // ［現金レシートも登録する］と「次へ」の［続けて現金レシートを登録］（仕様 §5.6.1）。
+      registrationCashChecked: true,
+      registrationNextCashOffer: true,
+      // 今選んでいる顧客を現金だけの顧客として開いたか（仕様 §5.6.1）。
+      selectedCashOnly: false,
       // 登録が終わった顧客。次の「freee のカード名」のボタンに使う（§4.7）。
       registrationNextCustomerId: null,
       // 現金レシート（§7.1 の 4）。既定はクレカ明細。数えは世代で古い返事を捨てる。
@@ -1269,7 +1289,7 @@
       , 'registration-folder-count', 'registration-folder-list'
       , 'registration-statement-section', 'registration-statement-path'
       , 'registration-statement-year', 'registration-statement-cards'
-      , 'registration-statement-message', 'registration-statement-choices'
+      , 'registration-statement-message', 'registration-statement-choices', 'registration-cash'
       , 'registration-contract-section', 'registration-contract-summary'
       , 'registration-contract-message', 'registration-contract-reselect'
       , 'registration-contract-search', 'registration-contract-list'
@@ -1282,7 +1302,7 @@
       , 'freee-card-map-section', 'freee-card-map'
       , 'freee-card-orphans', 'freee-card-orphans-list', 'freee-card-save'
       , 'cash-banner', 'mode-switch', 'mode-customer-name', 'mode-card', 'mode-cash', 'mode-cash-note'
-      , 'cash-panel', 'cash-heading', 'cash-customer-name', 'cash-overview', 'cash-last',
+      , 'cash-panel', 'cash-heading', 'cash-customer-name', 'cash-overview', 'cash-link', 'cash-last',
       'cash-start-reason', 'cash-refresh', 'cash-start', 'final-wrap'
       , 'settings-view-cash', 'cash-registration-view', 'cash-reg-customer'
       , 'cash-reg-folder-section', 'cash-reg-status', 'cash-reg-choices', 'cash-reg-submit'
@@ -1324,6 +1344,7 @@
         else if (name === 'webAppStartCashRun') runner.webAppStartCashRun(args[0]);
         else if (name === 'webAppCashRegistrationInspect') runner.webAppCashRegistrationInspect(args[0], args[1]);
         else if (name === 'webAppRegisterCashReceipts') runner.webAppRegisterCashReceipts(args[0]);
+        else if (name === 'webAppRegisterCashOnly') runner.webAppRegisterCashOnly(args[0]);
         else reject(new Error('Unknown server function'));
       });
     }
@@ -1663,6 +1684,10 @@
       }) || null;
     }
 
+    function customerIsCashOnly(customer) {
+      return Boolean(customer) && customer.cashOnly === true;
+    }
+
     function isMutationBusy() {
       return state.importBusy || state.resolveBusy || state.formatBusy || state.registrationBusy;
     }
@@ -1713,6 +1738,23 @@
       return 'できませんでした（コード: ' + (key || 'UNKNOWN') + '）';
     }
 
+    function cashLinkState() {
+      var overview = state.cashOverview;
+      if (overview && typeof overview.link === 'string') return overview.link;
+      return '';
+    }
+
+    function cashLinkBlocks() {
+      var link = cashLinkState();
+      return link === 'MISMATCH' || link === 'UNREADABLE';
+    }
+
+    function cashLinkMessage() {
+      var link = cashLinkState();
+      var table = TEXT.cash.link;
+      return Object.prototype.hasOwnProperty.call(table, link) ? table[link] : '';
+    }
+
     function cashClock(value) {
       if (!value) return '';
       var date = new Date(value);
@@ -1741,11 +1783,13 @@
       el['mode-customer-name'].textContent = customer ? String(customer.customerName || '') : '';
       el['mode-card'].setAttribute('aria-pressed', state.cashMode === 'card' ? 'true' : 'false');
       el['mode-cash'].setAttribute('aria-pressed', state.cashMode === 'cash' ? 'true' : 'false');
-      el['mode-card'].disabled = false;
+      el['mode-card'].disabled = customerIsCashOnly(customer);
       el['mode-cash'].disabled = !cashModeAvailable(customer);
       var note = '';
       if (customer) {
-        if (!state.isOwner) note = '現金レシートはオーナーだけが使えます';
+        if (customerIsCashOnly(customer)) {
+          note = 'クレカの登録がありません（顧客一覧への登録で足せます）';
+        } else if (!state.isOwner) note = '現金レシートはオーナーだけが使えます';
         else if (!cashInfo(customer).registered) note = '設定で登録できます';
       }
       el['mode-cash-note'].textContent = note;
@@ -1755,6 +1799,7 @@
       var customer = selectedCustomer();
       if (!customer) return;
       if (mode !== 'card' && mode !== 'cash') return;
+      if (mode === 'card' && customerIsCashOnly(customer)) return;
       if (mode === 'cash' && !cashModeAvailable(customer)) return;
       if (state.cashMode === mode) return;
       state.cashMode = mode;
@@ -2120,6 +2165,8 @@
       var customer = selectedCustomer();
       if (state.cashMode !== 'cash' || !customer) {
         el['cash-start'].disabled = true;
+        el['cash-link'].textContent = '';
+        el['cash-link'].hidden = true;
         return;
       }
       var customerId = String(customer.customerId);
@@ -2129,12 +2176,21 @@
       var run = state.cashRuns[customerId];
       var running = cashRunActive(run);
       el['cash-start'].disabled = !state.isOwner || !cashInfo(customer).registered ||
-        state.cashStartBusy || state.cashOverviewLoading || running;
+        state.cashStartBusy || state.cashOverviewLoading || running || cashLinkBlocks();
       el['cash-refresh'].disabled = state.cashOverviewLoading;
+      var linkMessage = cashLinkMessage();
+      if (state.cashOverview && linkMessage && !state.cashOverviewLoading && !state.cashOverviewProblem) {
+        el['cash-link'].textContent = linkMessage;
+        el['cash-link'].hidden = false;
+      } else {
+        el['cash-link'].textContent = '';
+        el['cash-link'].hidden = true;
+      }
       var reason = '';
       if (!state.isOwner) reason = TEXT.cash.startReasonOwner;
       else if (running) reason = TEXT.cash.startReasonRunning;
       else if (state.cashStartBusy) reason = TEXT.cash.startReasonBusy;
+      else if (cashLinkBlocks()) reason = linkMessage;
       el['cash-start-reason'].textContent = reason;
     }
 
@@ -2179,7 +2235,7 @@
       var customer = selectedCustomer();
       if (!customer || state.cashMode !== 'cash' || !state.isOwner ||
           state.cashStartBusy || cashRunActive(state.cashRuns[String(customer.customerId)]) ||
-          state.formatConfirmResolve) return;
+          state.formatConfirmResolve || cashLinkBlocks()) return;
       var customerId = String(customer.customerId);
       var customerName = String(customer.customerName || customerId);
       var confirmed = await formatConfirm(TEXT.cash.confirmTitle,
@@ -2289,7 +2345,13 @@
         category.className = 'tag';
         category.textContent = categoryLabel(customer.customerCategory);
         meta.appendChild(category);
-        if (!customer.canImport) {
+        if (!customerIsCashOnly(customer)) {
+          var cardTag = document.createElement('span');
+          cardTag.className = 'tag card';
+          cardTag.textContent = 'クレカ';
+          meta.appendChild(cardTag);
+        }
+        if (!customerIsCashOnly(customer) && !customer.canImport) {
           var warning = document.createElement('span');
           warning.className = 'tag warning';
           warning.textContent = '記帳不可';
@@ -3206,7 +3268,7 @@
       el['review-empty'].hidden = hasCustomer;
       el['review-content'].hidden = !hasCustomer;
       el['final-area'].hidden = !hasCustomer;
-      if (hasCustomer && !customer.canImport) {
+      if (hasCustomer && !customerIsCashOnly(customer) && !customer.canImport) {
         el['import-disabled-reason'].textContent = TEXT.notAssignee;
       } else {
         el['import-disabled-reason'].textContent = '';
@@ -3311,6 +3373,16 @@
       clearProgressDisplay('resolve-progress');
       clearNotice();
       renderFormatPanel();
+      var chosen = cashCustomerById(state.selectedCustomerId);
+      if (customerIsCashOnly(chosen)) {
+        // 現金だけの顧客はクレカの入口（loadFolders・loadReviews）を呼ばない（仕様 §5.6.3 の 2）。
+        state.selectedCashOnly = true;
+        state.cashMode = 'cash';
+        renderSelection();
+        if (cashModeAvailable(chosen)) loadCashOverview(String(chosen.customerId));
+        return;
+      }
+      state.selectedCashOnly = false;
       renderSelection();
       loadFolders(state.selectedCustomerId, state.viewGeneration);
       loadReviews(state.selectedCustomerId, 0, state.viewGeneration);
@@ -5996,6 +6068,50 @@
       return TEXT.registration.codeText(code, context);
     }
 
+    /** 現金だけの顧客・登録の現金の部分の小さな関数（仕様 §5.6.2）。 */
+    function registrationCash() {
+      var stage = state.registrationStage;
+      if (!stage || stage.status !== 'READY') return null;
+      return stage.cash && typeof stage.cash === 'object' ? stage.cash : null;
+    }
+
+    function registrationIsCashOnly() {
+      return Boolean(state.registrationStage) && state.registrationStage.cashOnly === true;
+    }
+
+    function registrationCashbookName() {
+      var stage = state.registrationStage;
+      var name = String(state.registrationName === null || state.registrationName === undefined ?
+        '' : state.registrationName).trim();
+      return name + '_現金出納帳_' + String(stage ? stage.fiscalYear : '');
+    }
+
+    function registrationCashWillRegister() {
+      if (registrationIsCashOnly()) return false;
+      var cash = registrationCash();
+      return Boolean(cash) && cash.status === 'FOUND' && state.registrationCashChecked === true;
+    }
+
+    function registrationRegisteredIdMatches() {
+      var cash = registrationCash();
+      if (!cash || cash.status !== 'REGISTERED') return true;
+      var entry = registrationContractEntry();
+      if (!entry) return false;
+      var selected = String(entry.customerId === null || entry.customerId === undefined ?
+        '' : entry.customerId).trim().toLowerCase();
+      var registered = String(cash.registeredCustomerId === null ||
+        cash.registeredCustomerId === undefined ? '' : cash.registeredCustomerId).trim().toLowerCase();
+      return selected === registered;
+    }
+
+    function registrationMixedCodeText(code, context) {
+      var key = String(code === null || code === undefined ? '' : code);
+      if (Object.prototype.hasOwnProperty.call(TEXT.cash.codes, key)) {
+        return cashCodeText(key, context);
+      }
+      return registrationCodeText(key, context);
+    }
+
     // -----------------------------------------------------------------------
     // 設定「freee のカード名」（§4.1〜§4.9）
     // 文字はすべて textContent。古い返事は freeeCardGeneration で捨てる。
@@ -6134,6 +6250,7 @@
       placeholder.textContent = '（選んでください）';
       select.appendChild(placeholder);
       (state.customers || []).forEach(function(customer) {
+        if (customerIsCashOnly(customer)) return;
         var option = document.createElement('option');
         option.value = String(customer.customerId);
         option.textContent = String(customer.customerName) + '（' + String(customer.customerId) + '）';
@@ -6743,6 +6860,7 @@
       state.registrationNameChanged = false;
       state.registrationSubmitPending = false;
       state.registrationNextCustomerId = null;
+      state.registrationCashChecked = true;
       el['registration-folder-search'].value = '';
       el['registration-contract-search'].value = '';
       el['registration-name'].value = '';
@@ -6817,6 +6935,8 @@
       state.registrationName = '';
       state.registrationNameChanged = false;
       state.registrationSubmitPending = false;
+      state.registrationCashChecked = true;
+      state.registrationNextCashOffer = true;
       renderRegistration();
       inspectRegistration();
     }
@@ -6901,6 +7021,12 @@
       if (!registrationStatementReady()) return false;
       if (!registrationContractEntry()) return false;
       if (registrationNameProblem(state.registrationName)) return false;
+      if (registrationIsCashOnly()) {
+        var cash = registrationCash();
+        if (!cash || cash.status !== 'FOUND') return false;
+        if (state.registrationStage.alreadyRegistered === true) return false;
+      }
+      if (!registrationRegisteredIdMatches()) return false;
       return true;
     }
 
@@ -6918,6 +7044,7 @@
       renderSettingsChrome();
       el['registration-next'].hidden = !state.registrationNextCustomerId;
       el['registration-next-freee-card'].disabled = locked || state.freeeCardBusy > 0;
+      el['registration-next-cash'].hidden = !state.registrationNextCashOffer;
       el['registration-next-cash'].disabled = locked || state.freeeCardBusy > 0;
       el['registration-category-individual'].checked = true;
       el['registration-category-individual'].disabled = locked;
@@ -6983,11 +7110,29 @@
         var meta = document.createElement('span');
         meta.className = 'settings-row-meta muted';
         meta.textContent = String(folder.folderName === undefined ? '' : folder.folderName) +
-          (folder.registered === true ? '・' + TEXT.registration.registered : '');
+          (folder.registered === true ? '・' + TEXT.registration.registered : '') +
+          (folder.cashOnlyRegistered === true ? '・現金で登録済み（クレカを足せます）' : '');
         button.appendChild(name);
         button.appendChild(meta);
         button.addEventListener('click', function() { chooseRegistrationFolder(folder.folderId); });
         el['registration-folder-list'].appendChild(button);
+      });
+    }
+
+    function registrationCashFolderLines(cash) {
+      var months = Array.isArray(cash.monthFolders) ? cash.monthFolders : [];
+      registrationAppendText(el['registration-cash'], '',
+        '現金のフォルダ：' + String(cash.name === undefined ? '' : cash.name) +
+        '（月のフォルダ ' + months.length + ' 個）');
+      registrationAppendText(el['registration-cash'], '',
+        '作る出納帳：' + registrationCashbookName());
+    }
+
+    function registrationCashChoiceButtons(choiceIdKey, choices) {
+      (choices || []).forEach(function(choice) {
+        var button = registrationAppendButton(el['registration-cash'], 'settings-row', choice.name,
+          function() { chooseRegistrationStage(choiceIdKey, choice.id); });
+        button.disabled = registrationLocked();
       });
     }
 
@@ -7002,6 +7147,8 @@
       el['registration-statement-message'].className = 'muted';
       el['registration-statement-message'].textContent = '';
       el['registration-statement-choices'].textContent = '';
+      el['registration-cash'].textContent = '';
+      el['registration-cash'].hidden = true;
       if (inspecting) {
         el['registration-statement-message'].textContent = TEXT.registration.checking;
         return;
@@ -7037,11 +7184,40 @@
             });
           button.disabled = registrationLocked();
         });
+        if (stage.stage === 'statement') {
+          var cashNamed = (stage.choices || []).some(function(choice) {
+            return registrationNameKey(choice.name).indexOf('現金') >= 0;
+          });
+          if (cashNamed) {
+            registrationAppendText(el['registration-statement-choices'], 'muted',
+              '「現金」を含むフォルダは現金レシート用です。クレカの明細フォルダを選んでください。');
+          }
+        }
         return;
       }
       if (stage.status !== 'READY') return;
       el['registration-statement-year'].textContent =
         TEXT.registration.yearLabel(stage.reiwaYear, stage.fiscalYear);
+      if (registrationIsCashOnly()) {
+        el['registration-statement-message'].textContent = stage.folderProblem ?
+          registrationMixedCodeText(stage.folderProblem) :
+          'クレカの明細フォルダはありません。現金だけの顧客として登録します';
+        var onlyCash = registrationCash();
+        if (onlyCash && onlyCash.status === 'FOUND') {
+          el['registration-cash'].hidden = false;
+          registrationCashFolderLines(onlyCash);
+          if (stage.alreadyRegistered === true) {
+            registrationAppendText(el['registration-cash'], '', '登録済みです');
+          }
+          var statementChoices = Array.isArray(stage.statementChoices) ? stage.statementChoices : [];
+          if (statementChoices.length) {
+            registrationAppendText(el['registration-cash'], 'muted',
+              'クレカの明細フォルダがあれば選んでください');
+            registrationCashChoiceButtons('statement', statementChoices);
+          }
+        }
+        return;
+      }
       var cards = stage.cardFolders || [];
       if (!cards.length) {
         el['registration-statement-cards'].textContent = TEXT.registration.noCards;
@@ -7053,6 +7229,54 @@
       if (stage.folderProblem) {
         el['registration-statement-message'].textContent =
           registrationCodeText(stage.folderProblem);
+      }
+      var cash = registrationCash();
+      if (!cash) return;
+      if (cash.status === 'FOUND') {
+        el['registration-cash'].hidden = false;
+        registrationCashFolderLines(cash);
+        var label = document.createElement('label');
+        var check = document.createElement('input');
+        check.type = 'checkbox';
+        check.checked = state.registrationCashChecked === true;
+        check.disabled = registrationLocked();
+        check.addEventListener('change', function() {
+          if (registrationLocked()) return;
+          state.registrationCashChecked = check.checked === true;
+          renderRegistration();
+        });
+        var labelText = document.createElement('span');
+        labelText.textContent = '現金レシートも登録する';
+        label.appendChild(check);
+        label.appendChild(labelText);
+        el['registration-cash'].appendChild(label);
+      } else if (cash.status === 'NEED_CHOICE') {
+        el['registration-cash'].hidden = false;
+        var cashChoices = Array.isArray(cash.choices) ? cash.choices : [];
+        registrationAppendText(el['registration-cash'], '',
+          '現金のフォルダが ' + cashChoices.length +
+          ' 個あります。使うフォルダを選んでください（選ばなければクレカだけ登録します）');
+        registrationCashChoiceButtons('cash', cashChoices);
+      } else if (cash.status === 'NONE') {
+        el['registration-cash'].hidden = false;
+        registrationAppendText(el['registration-cash'], '', '現金のフォルダはありません（クレカだけ登録します）');
+      } else if (cash.status === 'REGISTERED') {
+        el['registration-cash'].hidden = false;
+        registrationAppendText(el['registration-cash'], '',
+          '現金レシートは現金だけの顧客として登録済みです。このままクレカを足します');
+        if (registrationContractEntry() && !registrationRegisteredIdMatches()) {
+          registrationAppendText(el['registration-cash'], 'settings-warning',
+            '現金だけで登録した顧客 ID と違います');
+        }
+      } else if (cash.status === 'NOT_READY') {
+        el['registration-cash'].hidden = false;
+        registrationAppendText(el['registration-cash'], '',
+          cashCodeText('CASH_NOT_READY', {missing: cash.missing}));
+        registrationAppendText(el['registration-cash'], '', 'クレカだけ登録します');
+      } else if (cash.status === 'STOPPED') {
+        el['registration-cash'].hidden = false;
+        registrationAppendText(el['registration-cash'], '', cashCodeText(cash.code, cash));
+        registrationAppendText(el['registration-cash'], '', 'クレカだけ登録します');
       }
     }
 
@@ -7101,7 +7325,10 @@
       el['registration-contract-list'].textContent = '';
       entries.forEach(function(entry) {
         var label = String(entry.customerId) + '　' + String(entry.name);
-        if (!entry.usable) label += '（' + registrationCodeText(entry.problem) + '）';
+        if (!entry.usable) {
+          label += '（' + (registrationIsCashOnly() ?
+            registrationMixedCodeText(entry.problem) : registrationCodeText(entry.problem)) + '）';
+        }
         var button = registrationAppendButton(el['registration-contract-list'],
           'settings-row' + (String(entry.customerId) === String(state.registrationContractChoice) ?
             ' selected' : ''), label, function() {
@@ -7130,9 +7357,18 @@
 
     async function submitRegistration() {
       if (!registrationCanSubmit() || state.registrationSubmitPending) return;
+      if (registrationIsCashOnly()) {
+        await submitCashOnlyRegistration();
+        return;
+      }
       var stage = state.registrationStage;
       var entry = registrationContractEntry();
       var customerName = el['registration-name'].value;
+      var cash = registrationCash();
+      var willCash = registrationCashWillRegister();
+      var cashFolderId = cash ? String(cash.cashFolderId) : '';
+      var cashFolderName = cash ? String(cash.name === undefined ? '' : cash.name) : '';
+      var cashbookName = registrationCashbookName();
       var request = {
         category: 'INDIVIDUAL',
         customerFolderId: String(state.registrationFolderId),
@@ -7143,9 +7379,14 @@
       state.registrationSubmitPending = true;
       var confirmed = false;
       try {
-        confirmed = await formatConfirm(TEXT.registration.confirmTitle,
-          TEXT.registration.confirmText({customerName: customerName, customerId: entry.customerId,
-            reiwaYear: stage.reiwaYear, fiscalYear: stage.fiscalYear, path: stage.path || []}));
+        var confirmText = TEXT.registration.confirmText({customerName: customerName,
+          customerId: entry.customerId, reiwaYear: stage.reiwaYear, fiscalYear: stage.fiscalYear,
+          path: stage.path || []});
+        if (willCash) {
+          confirmText += '続けて現金レシート（フォルダ「' + cashFolderName +
+            '」、出納帳「' + cashbookName + '」）も登録します。';
+        }
+        confirmed = await formatConfirm(TEXT.registration.confirmTitle, confirmText);
       } finally {
         if (!confirmed) {
           state.registrationSubmitPending = false;
@@ -7161,21 +7402,104 @@
         var result = await gasCall('webAppRegisterCustomer', [request]);
         if (generation !== state.registrationGeneration) return;
         if (result && result.ok === true) {
+          var registeredId = String(result.customerId === undefined ? entry.customerId : result.customerId);
+          var cashOutcome = 'SKIPPED';
+          var cashFailure = '';
+          // D16: クレカの登録が通ったときだけ現金を呼ぶ。現金が失敗してもクレカは取り消さない。
+          if (willCash) {
+            try {
+              var cashReply = await gasCall('webAppRegisterCashReceipts',
+                [{customerId: registeredId, cashFolderId: cashFolderId}]);
+              if (cashReply && cashReply.ok === true) {
+                cashOutcome = 'DONE';
+              } else {
+                cashOutcome = 'FAILED';
+                cashFailure = cashCodeText(cashReply && cashReply.code, cashReply || {});
+              }
+            } catch (cashError) {
+              cashOutcome = 'FAILED';
+              cashFailure = failureMessage(cashError);
+            }
+          }
           var message = TEXT.registration.success(
-            result.customerName === undefined ? customerName : result.customerName,
-            result.customerId === undefined ? entry.customerId : result.customerId);
+            result.customerName === undefined ? customerName : result.customerName, registeredId);
+          if (result.alreadyRegistered) message += TEXT.registration.alreadyRegistered;
+          if (cashOutcome === 'DONE') {
+            message += '現金レシートも登録しました。';
+          } else if (cashOutcome === 'FAILED') {
+            message += '現金レシートは登録できませんでした（' + cashFailure +
+              '）。［続けて現金レシートを登録］から続けられます。';
+          }
+          showNotice(message, cashOutcome === 'FAILED' ? 'warning' : 'success');
+          await bootstrap();
+          resetRegistrationSelection();
+          renderRegistration();
+          await loadRegistrationStart();
+          state.registrationNextCustomerId = registeredId;
+          state.registrationNextCashOffer = !(cashOutcome === 'DONE' ||
+            Boolean(cash) && cash.status === 'REGISTERED');
+          renderRegistration();
+        } else {
+          showNotice(registrationCodeText(result && result.code,
+            {rowNumber: result && result.rowNumber}), 'error');
+        }
+      } catch (error) {
+        if (generation === state.registrationGeneration) showNotice(failureMessage(error), 'error');
+      } finally {
+        state.registrationSubmitPending = false;
+        state.registrationRegistering = false;
+        registrationSetBusy(-1);
+        renderRegistration();
+      }
+    }
+
+    /** 現金だけの顧客の登録（仕様 §5.6.6）。5 つの鍵ちょうどを送る。 */
+    async function submitCashOnlyRegistration() {
+      if (!registrationCanSubmit() || state.registrationSubmitPending) return;
+      var stage = state.registrationStage;
+      var entry = registrationContractEntry();
+      var cash = registrationCash();
+      var customerName = String(el['registration-name'].value);
+      var request = {
+        customerFolderId: String(state.registrationFolderId),
+        accountingFolderId: String(stage.accountingFolderId),
+        cashFolderId: String(cash.cashFolderId),
+        customerId: String(entry.customerId),
+        customerName: customerName
+      };
+      state.registrationSubmitPending = true;
+      var confirmed = false;
+      try {
+        confirmed = await formatConfirm(TEXT.registration.confirmTitle,
+          customerName + ' を現金だけの顧客として登録します。フォルダ「' +
+          String(cash.name === undefined ? '' : cash.name) + '」を使い、出納帳「' +
+          registrationCashbookName() + '」を雛形から作ります。');
+      } finally {
+        if (!confirmed) {
+          state.registrationSubmitPending = false;
+          renderRegistration();
+        }
+      }
+      if (!confirmed) return;
+      var generation = state.registrationGeneration;
+      state.registrationRegistering = true;
+      registrationSetBusy(1);
+      renderRegistration();
+      try {
+        var result = await gasCall('webAppRegisterCashOnly', [request]);
+        if (generation !== state.registrationGeneration) return;
+        if (result && result.ok === true) {
+          var message = '現金だけの顧客として登録しました（' +
+            String(result.customerName === undefined ? customerName : result.customerName) + '・' +
+            String(result.customerId === undefined ? entry.customerId : result.customerId) + '）。';
           if (result.alreadyRegistered) message += TEXT.registration.alreadyRegistered;
           showNotice(message, 'success');
           await bootstrap();
           resetRegistrationSelection();
           renderRegistration();
           await loadRegistrationStart();
-          state.registrationNextCustomerId = String(result.customerId === undefined ?
-            entry.customerId : result.customerId);
-          renderRegistration();
         } else {
-          showNotice(registrationCodeText(result && result.code,
-            {rowNumber: result && result.rowNumber}), 'error');
+          showNotice(registrationMixedCodeText(result && result.code, result || {}), 'error');
         }
       } catch (error) {
         if (generation === state.registrationGeneration) showNotice(failureMessage(error), 'error');
@@ -7210,9 +7534,17 @@
           }
           customer.cash.state = touched.state;
         });
+        // 現金だけの顧客に後でクレカが付いたら、クレカの入口を読み直す（仕様 §5.6.3 の 6）。
+        var gainedCard = state.selectedCashOnly === true && Boolean(selectedCustomer()) &&
+          !customerIsCashOnly(selectedCustomer());
+        if (gainedCard) state.selectedCashOnly = false;
         el.actor.textContent = '実行者: ' + state.actor;
         el.version.textContent = state.version ? 'バージョン ' + state.version : '';
         renderSelection();
+        if (gainedCard) {
+          loadFolders(state.selectedCustomerId, state.viewGeneration);
+          loadReviews(state.selectedCustomerId, 0, state.viewGeneration);
+        }
         cashResumeFromBootstrap(cashSeqAtStart);
       } catch (error) {
         if (generation !== state.viewGeneration) return;

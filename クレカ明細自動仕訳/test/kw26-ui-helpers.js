@@ -173,7 +173,7 @@ const vm = require('node:vm');
       'webAppRegisterCustomer', 'webAppCreateFreeeExport', 'webAppFreeeCardNamesStart',
       'webAppFreeeCardNamesUploadCsv', 'webAppFreeeCardNamesSave',
       'webAppCashOverview', 'webAppCashStatus', 'webAppStartCashRun',
-      'webAppCashRegistrationInspect', 'webAppRegisterCashReceipts']) {
+      'webAppCashRegistrationInspect', 'webAppRegisterCashReceipts', 'webAppRegisterCashOnly']) {
       runner[name] = (...args) => {
         calls.push({name, args});
         const success = runner.success, failure = runner.failure;
