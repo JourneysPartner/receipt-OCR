@@ -587,4 +587,23 @@ CASH_LINK_STATE_ = {OK:'OK', UNMARKED:'UNMARKED', MISMATCH:'MISMATCH', NAME_MISM
 
 ## 12. 記録
 
-（まだなし）
+### 12.1 第 1 歩（サーバー）の実装と監査（2026-12-04）
+
+worktree `receipt-20261204-cash-stage2`・ブランチ `go/cash-stage2`（`8b740b6` から）。go-job 2 回（実装・直し）、Opus 5.5 xhigh 監査 2 回。最後 `25098b4` で C/H/M 0。worktree で 2545/2642（落ちる 97 は fixtures が無いための ENOENT。始める前 2499/2596）。新しいテストは `cashonly 1〜31`・`cashlink 1〜15`。変異 V1〜V18 は全部赤を確かめて戻した。今あるテストで変えたのは §4.10 の 2 本だけ。
+
+**仕様と変えたもの（この節が §4 に勝つ。第 2 歩はこの形を前提にする）:**
+
+1. `CASH_LINK_MARK` の監査の `after` は `{cashbook: 'MARKED'}`（§4.8.2 の `{cashbookId}` でない）。今ある `cashrun 24` が監査に出納帳の ID を出さないことを求めるため。
+2. **現金だけの顧客の名前（O）は、打った字のまま前後の空白だけ除いて持ち、比べる（NFKC しない）**。§4.6.1 の `customerName = trim(NFKC(O))` は使わない。クレカの登録（59 は B を `registrationTrim_` だけで持つ）・`getCustomerById`・第 1 段の `cashbookName_` と揃えるため。NFKC のままだと、全角の空白（「山田　太郎」）・半角カナ・全角の英数字を含む名前の登録が、書いた後の読み返しで必ず `WRITE_VERIFY_FAILED` になり、押し直しも `CASH_ALREADY_REGISTERED` で止まっていた（監査 H1）。名前の重なりの確かめは今までどおり `registrationNameKey_`。
+3. 数え（`cashOverview_`）の `link` は `cashCustomerFor_` でなく別の道（`cashOverviewLink_`・`cashLinkCustomer_`・`cashMasterRowForLink_`。顧客マスターを `SpreadsheetApp` で読む）。数えで Sheets API を使わないため（`cashrun 54`）。D6 で P が違えば数えは `{ok:false, code:'CASH_CUSTOMER_CONFLICT'}`。起動と数えは同じ名前の決まりで出納帳の名前を比べる（起動は O まで見える 17 幅の行を渡す。クレカの顧客の B は `getCustomerById` と同じ生の値）。
+4. 現金だけの新しい行は A〜Q を 1 回で書く（クレカの顧客の行は今までどおり A〜M）。
+5. **§4.5 の 5 (b): `webAppRegistrationInspect` は、現金だけの結果が `READY` か `NEED_CHOICE`（`stage 'cash'`）のときだけそれを返す。`STOPPED`（準備ができていない・フォルダの形・現金のフォルダが使われている など）のときは今の返す値（明細の段の `NEED_CHOICE`）のまま**（監査 M3）。第 1 歩だけを本番に入れた間に、今の画面が知らない形を返さないため。`cashOnlyRegistrationInspect_` と `opsCashOnlyInspect` は `STOPPED` とコードを返す（理由は `clasp run-function` で見られる）。→ **§5.4 の画面は、現金だけの `STOPPED` を受け取らない前提で作る**。
+6. 登録の途中の行（B が false）を下調べし直すと、`proposedName` はその行の O（前に打った名前）。
+7. `cashRegistrationCash_` は、明細フォルダの親が「現金だけ」の行の P と違う（読めない）とき、`REGISTERED` の前に `STOPPED` `CASH_CUSTOMER_CONFLICT` を返す。
+8. bootstrap は、同じ ID の行が「現金レシート」タブに 2 つ以上あれば（種類・状態を問わず）その現金だけの顧客を出さない。
+
+**テストの道具:** 偽の `Drive.Files.get` が表計算（`createSpreadsheet`）の情報も返すようになった（本物に近づく変更。前は 404）。`Drive.Files.update`・`setDriveUpdateFailures`・`setDriveGetHook` を足した。今あるテストは全部そのまま通る。
+
+**本番の手順の変更（§6 の 2 を変える）:** `opsPrepareCashOnlyColumns(true)`（N1:Q1 を書く）は、第 1 歩の後でなく **第 2 歩（画面）を入れるとき**に回す。第 1 歩の本番での確かめは `opsPrepareCashOnlyColumns()`（見るだけ）と `opsCashLinkCheck('TEST01')` だけ。
+
+**第 2 歩への申し送り（監査の Low）:** 経費の直下に「現金」の子だけがあり現金だけの道が `STOPPED` のとき、画面は理由の無い明細フォルダの選択（「現金」のフォルダも選べる）になる。第 1 段より前と同じで後退ではないが、第 2 歩で、選ぶ候補に `/現金/` の名前があれば 1 行の注を出すとよい。
