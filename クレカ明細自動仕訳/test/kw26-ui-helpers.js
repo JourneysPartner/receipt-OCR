@@ -173,7 +173,8 @@ const vm = require('node:vm');
       'webAppRegisterCustomer', 'webAppCreateFreeeExport', 'webAppFreeeCardNamesStart',
       'webAppFreeeCardNamesUploadCsv', 'webAppFreeeCardNamesSave',
       'webAppCashOverview', 'webAppCashStatus', 'webAppStartCashRun',
-      'webAppCashRegistrationInspect', 'webAppRegisterCashReceipts', 'webAppRegisterCashOnly']) {
+      'webAppCashRegistrationInspect', 'webAppRegisterCashReceipts', 'webAppRegisterCashOnly',
+      'webAppFreeeBankOverview', 'webAppFreeeBankStart', 'webAppFreeeBankStatus']) {
       runner[name] = (...args) => {
         calls.push({name, args});
         const success = runner.success, failure = runner.failure;
@@ -190,7 +191,7 @@ const vm = require('node:vm');
     const source = fs.readFileSync(path.join(__dirname, '..', 'src', '81_WebAppUi.html'), 'utf8');
     const script = /<script>([\s\S]*?)<\/script>/.exec(source)[1].replace(
       '    bootstrap();',
-      '    globalThis.__ui = {state, el, startImport, startProgressTimer, TEXT, bootstrap, renderSelection, renderFiles, renderFormatPanel, previewFormat, saveFormat, returnFormatToCustomer, openFormat, chooseFolder, chooseCustomer, loadFinalReview, formatSetBusy, recheckCustomerFix: typeof recheckCustomerFix === "function" ? recheckCustomerFix : null, openSettings, closeSettings, loadRegistrationStart, inspectRegistration, chooseRegistrationFolder, chooseRegistrationStage, chooseRegistrationCustomer, submitRegistration, renderRegistration, registrationCanSubmit, registrationNameProblem, registrationCodeText, createFreeeExport, downloadFreeeExport, resetFreeeExport, chooseDestination, forgetFinalReview, markFinalReviewStale, switchSettingsView, loadFreeeCardStart, onFreeeCardCustomerChanged, renderFreeeCard, freeeCardChanges, freeeCardGroups, freeeCardStatusFor, uploadFreeeCardCsv, saveFreeeCardMappings, openFreeeCardForRegisteredCustomer, freeeCardFailureText, freeeStopText, chooseCashMode, applyViewMode, renderModeSwitch, loadCashOverview, renderCashPanel, startCashRunFromPanel, cashTrackRun, cashPollTick, pollCashStatus, applyCashStatus, renderCashBanner, dismissCashRun, cashResumeFromBootstrap, cashCodeText, cashClock, isMutationBusy, openCashRegistration, onCashRegCustomerChanged, inspectCashRegistration, chooseCashRegistrationFolder, submitCashRegistration, renderCashRegistration, openCashRegistrationForRegisteredCustomer};');
+      '    globalThis.__ui = {state, el, startImport, startProgressTimer, TEXT, bootstrap, renderSelection, renderFiles, renderFormatPanel, previewFormat, saveFormat, returnFormatToCustomer, openFormat, chooseFolder, chooseCustomer, loadFinalReview, formatSetBusy, recheckCustomerFix: typeof recheckCustomerFix === "function" ? recheckCustomerFix : null, openSettings, closeSettings, loadRegistrationStart, inspectRegistration, chooseRegistrationFolder, chooseRegistrationStage, chooseRegistrationCustomer, submitRegistration, renderRegistration, registrationCanSubmit, registrationNameProblem, registrationCodeText, createFreeeExport, downloadFreeeExport, resetFreeeExport, chooseDestination, forgetFinalReview, markFinalReviewStale, switchSettingsView, loadFreeeCardStart, onFreeeCardCustomerChanged, renderFreeeCard, freeeCardChanges, freeeCardGroups, freeeCardStatusFor, uploadFreeeCardCsv, saveFreeeCardMappings, openFreeeCardForRegisteredCustomer, freeeCardFailureText, freeeStopText, chooseCashMode, applyViewMode, renderModeSwitch, loadCashOverview, renderCashPanel, startCashRunFromPanel, cashTrackRun, cashPollTick, pollCashStatus, applyCashStatus, renderCashBanner, dismissCashRun, cashResumeFromBootstrap, cashCodeText, cashClock, isMutationBusy, openCashRegistration, onCashRegCustomerChanged, inspectCashRegistration, chooseCashRegistrationFolder, submitCashRegistration, renderCashRegistration, openCashRegistrationForRegisteredCustomer, freeeConfigured, renderFreeeNav, openFreee, closeFreee, loadFreeeOverview, freeeScheduleRefresh, stopFreeeRefresh, renderFreeePanel, freeeCanPlan, freeeCanRun, freeeNewToken, openFreeeDialog, renderFreeeDialog, freeeDialogCount, submitFreeeDialog, closeFreeeDialog, freeeTrack, freeePollTick, applyFreeeStatus, freeeFinish, renderFreeeBanner, dismissFreeeResult, freeeCodeText, freeePhaseText, freeeCustomerLabel, freeeDateTime, freeeClock};');
     const sandbox = {document, Promise: ObservedPromise, google: {script: {run: runner}},
       window: {open(...args) {
         openedWindows.push(args);
@@ -204,6 +205,7 @@ const vm = require('node:vm');
         return id;
       },
       clearInterval(id) { intervals.delete(id); intervalDelays.delete(id); }, console,
+      crypto: options.crypto === undefined ? require('node:crypto').webcrypto : options.crypto,
       Date: options.clock === true ? FakeDate : RealDate};
     vm.runInNewContext(script, sandbox);
     // `confirmModal: false` のときは、確かめの窓が画面を塞がない道（showModal が無い）にする。

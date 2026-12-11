@@ -306,6 +306,22 @@
       .panel.reviews { grid-column: 1 / -1; grid-row: 3; }
       .panel.cash { grid-column: 2; grid-row: 1 / span 3; }
     }
+    .freee-banner { display: flex; flex-direction: column; gap: 6px; margin: 8px 22px 0; }
+    .freee-banner[hidden] { display: none; }
+    .freee-banner-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: var(--brand-soft); flex-wrap: wrap; }
+    .freee-banner-item.done { background: #e8f5ee; }
+    .freee-banner-item.failed { background: #fdecea; }
+    .freee-banner-close { margin-left: auto; }
+    .freee-panel { margin: 0 22px 22px; }
+    .freee-table { width: 100%; border-collapse: collapse; display: block; overflow-x: auto; }
+    .freee-table[hidden] { display: none; }
+    .freee-table th, .freee-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; white-space: nowrap; }
+    .freee-row-selected { background: var(--brand-soft); }
+    .freee-open-warning { background: #fdecea; color: var(--danger); }
+    .freee-tag { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 10px; background: var(--brand-soft); color: var(--brand); font-size: 11px; }
+    .freee-problem { color: var(--danger); }
+    .freee-worker { margin-bottom: 6px; }
+    .freee-notes { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
   </style>
 </head>
 <body>
@@ -316,6 +332,7 @@
 
   <nav class="utility-nav" aria-label="機能">
     <button type="button" id="nav-import" class="active">取込・記帳</button>
+    <button type="button" id="nav-freee" hidden>口座明細(freee)</button>
     <button type="button" data-coming-soon>取引一覧</button>
     <button type="button" data-coming-soon>レポート</button>
     <button type="button" data-coming-soon>マスタ管理</button>
@@ -323,6 +340,7 @@
   </nav>
 
   <section id="cash-banner" class="cash-banner" role="status" aria-live="polite" hidden></section>
+  <section id="freee-banner" class="freee-banner" role="status" aria-live="polite" hidden></section>
 
   <div class="steps" aria-label="進捗">
     <div class="step current" data-step="1">1. 顧客選定</div>
@@ -589,6 +607,27 @@
     </div>
   </section>
 
+  <section id="freee-panel" class="panel freee-panel" aria-labelledby="freee-heading" hidden>
+    <div class="panel-header"><h2 id="freee-heading">口座明細（freee）</h2></div>
+    <div class="panel-body">
+      <div id="freee-worker" class="freee-worker"></div>
+      <div id="freee-problem" class="freee-problem" hidden></div>
+      <div id="freee-notes" class="freee-notes"></div>
+      <div class="action-row">
+        <button id="freee-plan-all" type="button" class="button primary">全顧客を下見</button>
+        <span class="muted">1 時間ほどかかります。その間もクレカ・現金の作業はできます</span>
+        <button id="freee-refresh" type="button" class="button">読み直す</button>
+      </div>
+      <div id="freee-plan-all-reason" class="muted"></div>
+      <div id="freee-empty" class="muted" hidden></div>
+      <table id="freee-table" class="freee-table" hidden>
+        <thead><tr><th>顧問先</th><th>下見</th><th>口座</th><th>そのまま登録</th><th>仮払金</th>
+          <th>止める</th><th>残り</th><th>見つからなかった行</th><th>最後の登録</th><th>操作</th></tr></thead>
+        <tbody id="freee-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
   <dialog id="confirm-dialog" aria-labelledby="confirm-title">
     <div class="dialog-header"><h2 id="confirm-title">要確認の確定</h2></div>
     <div class="dialog-body">
@@ -620,6 +659,23 @@
     <div class="dialog-actions">
       <button id="wait-run" type="button" class="button primary" hidden>記帳を実行</button>
       <button id="wait-close" type="button" class="button">閉じる</button>
+    </div>
+  </dialog>
+
+  <dialog id="freee-confirm" aria-labelledby="freee-confirm-title">
+    <div class="dialog-header"><h2 id="freee-confirm-title"></h2></div>
+    <div class="dialog-body">
+      <div id="freee-confirm-lines"></div>
+      <div id="freee-count-row" hidden>
+        <label for="freee-count">押す件数</label>
+        <input id="freee-count" type="number" min="1" step="1">
+        <div id="freee-count-note" class="muted"></div>
+      </div>
+      <div id="freee-confirm-message" class="freee-problem" hidden></div>
+    </div>
+    <div class="dialog-actions">
+      <button id="freee-confirm-cancel" type="button" class="button">やめる</button>
+      <button id="freee-confirm-submit" type="button" class="button danger"></button>
     </div>
   </dialog>
 
@@ -1117,6 +1173,200 @@
             return String(problem.column || '') + ' 列の税額が数ではありません';
           }
         })
+      }),
+
+      // 口座明細（freee、仕様 §5.10）。文は仕様の表のとおり。
+      freeeBank: Object.freeze({
+        worker: Object.freeze({
+          ALIVE: '見張り役: 動いています',
+          CHECKING: '見張り役: 確かめ中です（30 秒ほどかかります）',
+          STOPPED: '見張り役: 止まっています。このパソコンが起動していて、Google ドライブの同期が動いているか確かめてください',
+          CLOCK_SKEW: '見張り役のパソコンの時計がずれています。依頼は出せません',
+          lastSeen: function(clock) { return '（最後の合図 ' + clock + '）'; }
+        }),
+        customers: Object.freeze({
+          MISSING: 'まだ下見がありません。［全顧客を下見］から始めてください',
+          UNREADABLE: '件数のまとめを読めませんでした。しばらくして［読み直す］を押してください',
+          JOURNALS_UNREADABLE: '登録の記録が読めないため、登録はできません（下見はできます）。Claude に知らせてください',
+          notCurrent: '前の依頼の結果を、まとめに反映しているところです…',
+          busy: '見張り役は別の作業中です',
+          loading: '読み込んでいます…',
+          empty: '表に出す顧問先がありません'
+        }),
+        why: Object.freeze({
+          notLoaded: '一覧を読めていません。［読み直す］を押してください',
+          loading: '読み込んでいます…',
+          active: '依頼が動いています。終わるまで待ってください',
+          sending: '依頼を送っています…',
+          busy: '見張り役は別の作業中です',
+          journals: '登録の記録が読めないため、登録はできません',
+          notCurrent: '前の依頼の結果を反映しているところです',
+          notPlanned: '下見が済んでいません',
+          open: '結果が分からない行があります',
+          nothing: '登録する行が残っていません'
+        }),
+        table: Object.freeze({
+          card: 'クレカ',
+          stopNote: '（freee で手で処理）',
+          notFoundNote: '（freee で手で登録した行など）',
+          dash: '—',
+          remaining: function(keep, karibarai) {
+            return '（そのまま ' + keep + '・仮払金 ' + karibarai + '）';
+          },
+          lastRun: function(count) { return '・' + count + ' 件'; },
+          openWarning: function(count) {
+            return '結果が分からない行が ' + count +
+              ' 件あります。freee で確かめてください（確かめた後の片付けは Claude に頼んでください）';
+          }
+        }),
+        dialog: Object.freeze({
+          runTitle: '口座明細の登録',
+          planTitle: '口座明細の下見',
+          planAll: '全顧客を下見します。1 時間ほどかかります。このパソコンに freee の窓が開きます（ログインを求められたら、その窓でログインしてください）',
+          planCustomer: function(name, managementId) {
+            return name + '（' + managementId + '）を下見します（読むだけです）。' +
+              'このパソコンに freee の窓が開きます';
+          },
+          planCustomerOnly: function(managementId) {
+            return managementId + 'を下見します（読むだけです）。このパソコンに freee の窓が開きます';
+          },
+          planAt: function(text) { return '下見の日時: ' + text; },
+          runCounts: function(keep, karibarai, stop) {
+            return 'そのまま登録 残り ' + keep + ' 件・仮払金で登録 残り ' + karibarai +
+              ' 件（止める ' + stop + ' 件は登録しません）';
+          },
+          runWarning: '始めると途中で止められません。終わるまで、このパソコンに開く freee の窓を触らない・閉じないでください',
+          runRule: 'freee でルールを変えた後は、先に下見をやり直してください',
+          countNote: function(count, total) {
+            return '1〜' + total + ' 件。予定表の順で、多くて ' + count +
+              ' 件を登録します。画面に見つからない行は飛ばし、件数に数えません';
+          },
+          submitRun: '登録する',
+          submitPlan: '下見する',
+          uncertain: function(kind) {
+            return '送れたか分かりません。もう一度［' + (kind === 'run' ? '登録する' : '下見する') +
+              '］を押してください（同じ依頼として扱われ、二重にはなりません）';
+          }
+        }),
+        noCrypto: 'このブラウザでは使えません（安全な乱数を作れません）',
+        stale: '表示が古くなっていました。件数を読み直しました。もう一度確かめてください',
+        overviewFailed: '口座明細の一覧を読めませんでした: ',
+        activeUnreadable: '動いている依頼の状態を読めませんでした。［読み直す］を押してください',
+        banner: Object.freeze({
+          prefix: '口座明細: ',
+          waiting: '依頼を送りました。見張り役が受け取るのを待っています…',
+          waitingUnconfirmed: '依頼が書けたかどうか確かめられませんでした。書けていれば見張り役が受け取り、このまま進みます。書けていなければ 12 分ほどで「依頼は届きませんでした」と出ます（それまで次の依頼は出せません）',
+          received: '受け取りました。始めています…',
+          loginWait: 'このパソコンに開いた freee の窓でログインしてください（10 分で時間切れになります）',
+          runningPlan: function(target, progress) {
+            return target + 'を下見しています' + (progress ?
+              '（' + progress.companiesDone + '/' + progress.companiesTotal + ' 社）' : '');
+          },
+          runningRun: function(target, progress) {
+            return target + 'を登録しています' + (progress ?
+              '（' + progress.pressed + '/' + progress.maxRows + ' 件）' : '') +
+              '。freee の窓を触らないでください';
+          },
+          unknown: '状態を確かめています…',
+          overdueSuffix: '。長くかかっています。freee の窓が止まっていないか見てください',
+          workerStoppedSuffix: '。見張り役が止まっています',
+          failedSuffix: '。状態を確かめられませんでした。続けて確かめます',
+          stalled: '長い間、状態が変わりません。［読み直す］を押してください',
+          doneRun: function(target, result) {
+            return target + 'の登録が終わりました' +
+              (result ? '（登録 ' + result.registered + ' 件）' : '');
+          },
+          donePlan: function(target, result) {
+            return target + 'の下見が終わりました' +
+              (result ? '（' + result.companies.done + ' 社）' : '');
+          },
+          partialRun: function(target, result) {
+            return target + 'の登録は一部だけ終わりました' + (result ?
+              '（登録 ' + result.registered + ' 件・見つからなかった行 ' + result.notFound +
+              ' 件・未実行 ' + result.notRun + ' 件）' : '');
+          },
+          partialPlan: function(result) {
+            return '下見が終わりました。読めなかった顧問先があります' + (result ?
+              '（完了 ' + result.companies.done + '・停止 ' + result.companies.stopped +
+              '・失敗 ' + result.companies.failed + '・freee に無い ' +
+              result.companies.notInFreee + '）' : '');
+          },
+          stopped: function(target, result, code) {
+            return target + 'の登録を止めました' +
+              (result ? '（登録 ' + result.registered + ' 件）' : '') +
+              (code ? '（' + code + '）' : '');
+          },
+          stoppedPlan: function(target, code) {
+            return target + 'の下見を止めました' + (code ? '（' + code + '）' : '');
+          },
+          unknownResult: function(target) {
+            return '結果が分からない行があります。freee で確かめてください（確かめて片付けるまで、' +
+              target + 'は登録できません）';
+          },
+          failed: function(code, run) {
+            return 'できませんでした' + (code ? '（' + code + '）' : '') + '。' +
+              (run ? '登録の途中だった場合は、表の「残り」で進みを確かめてください' : '');
+          },
+          rejected: function(code) {
+            return '見張り役が依頼を受けませんでした' + (code ? '（' + code + '）' : '') +
+              '。登録は始まっていません';
+          },
+          notDelivered: '依頼は届きませんでした（登録は始まっていません）。見張り役とドライブの同期を確かめて、やり直してください',
+          closed: 'この依頼は閉じられました'
+        }),
+        codes: Object.freeze({
+          BAD_REQUEST: '依頼の形が正しくありませんでした。画面を開き直してください',
+          FREEE_BANK_NOT_READY: function(detail) {
+            var text = '口座明細の準備が済んでいません。Claude に知らせてください。';
+            var missing = detail && Array.isArray(detail.missing) ? detail.missing : [];
+            if (missing.length) {
+              var table = TEXT.freeeBank.missing;
+              text += '足りないもの: ' + missing.map(function(code) {
+                var key = String(code);
+                return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key;
+              }).join('・');
+            }
+            return text;
+          },
+          FREEE_BANK_STATE_INVALID: '依頼の控えを読めません。Claude に知らせてください',
+          REQUEST_ACTIVE: 'ほかの依頼が動いています。終わるまで待ってください',
+          WORKER_NOT_ALIVE: '見張り役が動いていることを確かめられませんでした。［読み直す］で印を確かめてください',
+          WORKER_BUSY: '見張り役は別の作業中です。終わってから出してください',
+          CUSTOMERS_UNREADABLE: '件数のまとめを読めませんでした。しばらくしてやり直してください',
+          UNKNOWN_CUSTOMER: 'この顧問先は見張り役の一覧にありません。先に全顧客の下見をしてください',
+          JOURNALS_UNREADABLE: '登録の記録が読めないため、登録はできません。Claude に知らせてください',
+          NOT_PLANNED: 'この顧問先は下見が済んでいません。先に［下見］をしてください',
+          OPEN_RECORD: '結果が分からない行があります。freee で確かめてください（確かめた後の片付けは Claude に頼んでください）',
+          FREEE_BANK_WRITE_FAILED: '依頼を書けませんでした（登録は始まっていません）。しばらくしてやり直してください',
+          UNREADABLE: '依頼のファイルを読めませんでした',
+          BAD_FORMAT: '依頼の形が違いました',
+          UNKNOWN_KIND: '依頼の形が違いました',
+          BUSY: '見張り役が別の作業中でした',
+          LOCKED: '前の実行の片付けが要ります。Claude に知らせてください',
+          PROFILE_BUSY: 'freee の専用の窓が開いたままです。閉じてからやり直してください',
+          PLAN_NOT_FOUND: '下見をやり直してください',
+          PLAN_NOT_CURRENT: '下見をやり直してください',
+          PLAN_HASH_MISMATCH: '下見をやり直してください',
+          CUSTOMER_NOT_IN_PLAN: '下見をやり直してください',
+          MAX_ROWS_TOO_LARGE: '下見をやり直してください',
+          PLAN_UNUSABLE: '下見をやり直してください',
+          JOURNAL_UNREADABLE: '登録の記録が読めません。Claude に知らせてください',
+          LOGIN_TIMEOUT: 'ログインが時間切れでした',
+          SPAWN_FAILED: '登録のプログラムを起動できませんでした',
+          NO_SUMMARY: '結果のまとめを確かめられませんでした。Claude に知らせてください',
+          SUMMARY_MISMATCH: '結果のまとめを確かめられませんでした。Claude に知らせてください',
+          CHILD_FATAL: '途中で止まりました',
+          STOP_FILE: '止める合図で止めました'
+        }),
+        missing: Object.freeze({
+          QUEUE_FOLDER: '受け渡しフォルダの設定',
+          WORKER_ID: '見張り役の ID の設定',
+          OWNER: 'オーナーのメールアドレス',
+          QUEUE_NOT_IN_ROOT: '受け渡しフォルダがマイドライブの直下にありません',
+          QUEUE_NOT_PRIVATE: '受け渡しフォルダが共有されています',
+          QUEUE_SUBFOLDERS: '受け渡しフォルダの中のフォルダ',
+          WORKER_FOLDERS: '見張り役がまだ 1 回も動いていません'
+        })
       })
     });
 
@@ -1251,8 +1501,34 @@
       cashRegGeneration: 0,
       cashRegInspecting: null,
       cashRegResult: null,
-      cashRegRegistering: false
+      cashRegRegistering: false,
+      // 口座明細（freee、§5.3）。configured でない間は今までどおり。
+      freeeBank: {configured: false},
+      freeeOpen: false,
+      freee: {
+        generation: 0,
+        loading: false,
+        problem: '',
+        overview: null,
+        bootLoaded: false,
+        active: null,
+        result: null,
+        // 見張りを始め直すたびに足す。古い一覧の返事で新しい見張りを消さない（§5.11 の 3）。
+        trackSeq: 0,
+        pollTimer: null,
+        refreshTimer: null,
+        refreshCount: 0,
+        dialog: null
+      }
     };
+
+    var FREEE_POLL_MS = 15000;
+    var FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;
+    var FREEE_REFRESH_MAX = 20;
+    var FREEE_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    var FREEE_ACTIVE_PHASES = ['WAITING', 'RECEIVED', 'LOGIN_WAIT', 'RUNNING', 'UNKNOWN'];
+    var FREEE_END_PHASES = ['DONE', 'PARTIAL', 'STOPPED', 'UNKNOWN_RESULT', 'FAILED', 'INTERRUPTED',
+      'REJECTED', 'EXPIRED', 'NOT_DELIVERED', 'CLOSED_BY_OPS', 'NONE'];
 
     var CASH_POLL_MS = 15000;
     var CASH_POLL_LIMIT_MS = 7200000;
@@ -1307,6 +1583,10 @@
       , 'settings-view-cash', 'cash-registration-view', 'cash-reg-customer'
       , 'cash-reg-folder-section', 'cash-reg-status', 'cash-reg-choices', 'cash-reg-submit'
       , 'registration-next-cash'
+      , 'nav-freee', 'freee-banner', 'freee-panel', 'freee-worker', 'freee-problem', 'freee-notes'
+      , 'freee-plan-all', 'freee-refresh', 'freee-plan-all-reason', 'freee-empty', 'freee-table', 'freee-rows'
+      , 'freee-confirm', 'freee-confirm-title', 'freee-confirm-lines', 'freee-count-row', 'freee-count'
+      , 'freee-count-note', 'freee-confirm-message', 'freee-confirm-cancel', 'freee-confirm-submit'
     ].forEach(function(id) { el[id] = document.getElementById(id); });
     var activeProgressTimers = Object.create(null);
 
@@ -1345,6 +1625,9 @@
         else if (name === 'webAppCashRegistrationInspect') runner.webAppCashRegistrationInspect(args[0], args[1]);
         else if (name === 'webAppRegisterCashReceipts') runner.webAppRegisterCashReceipts(args[0]);
         else if (name === 'webAppRegisterCashOnly') runner.webAppRegisterCashOnly(args[0]);
+        else if (name === 'webAppFreeeBankOverview') runner.webAppFreeeBankOverview();
+        else if (name === 'webAppFreeeBankStart') runner.webAppFreeeBankStart(args[0]);
+        else if (name === 'webAppFreeeBankStatus') runner.webAppFreeeBankStatus(args[0]);
         else reject(new Error('Unknown server function'));
       });
     }
@@ -1766,16 +2049,18 @@
     function applyViewMode() {
       var customer = selectedCustomer();
       var cash = state.cashMode === 'cash' && Boolean(customer);
+      var freee = state.freeeOpen === true;
       document.querySelectorAll('.steps').forEach(function(node) {
-        node.hidden = state.settingsOpen || cash;
+        node.hidden = state.settingsOpen || cash || freee;
       });
       document.querySelectorAll('.workspace').forEach(function(node) {
-        node.hidden = state.settingsOpen;
+        node.hidden = state.settingsOpen || freee;
         node.className = cash ? 'workspace cash-mode' : 'workspace';
       });
-      el['final-wrap'].hidden = cash;
-      el['cash-panel'].hidden = !cash;
-      el['mode-switch'].hidden = state.settingsOpen || !customer;
+      el['final-wrap'].hidden = cash || freee;
+      el['cash-panel'].hidden = !cash || freee;
+      el['mode-switch'].hidden = state.settingsOpen || !customer || freee;
+      el['freee-panel'].hidden = !freee;
     }
 
     function renderModeSwitch() {
@@ -6237,6 +6522,7 @@
       el['settings-back'].disabled = locked;
       el['nav-import'].disabled = locked;
       el['nav-settings'].disabled = locked;
+      el['nav-freee'].disabled = locked;
       el['registration-view'].hidden = view !== 'registration';
       el['freee-card-view'].hidden = view !== 'freee-card';
       el['cash-registration-view'].hidden = view !== 'cash';
@@ -6841,11 +7127,13 @@
     }
 
     function setSettingsVisible(open) {
+      if (open) { state.freeeOpen = false; stopFreeeRefresh(); }
       document.querySelectorAll('.steps').forEach(function(node) { node.hidden = open; });
       document.querySelectorAll('.workspace').forEach(function(node) { node.hidden = open; });
       el['settings-panel'].hidden = !open;
       el['nav-import'].className = open ? '' : 'active';
       el['nav-settings'].className = open ? 'active' : '';
+      renderFreeeNav();
       applyViewMode();
     }
 
@@ -7512,6 +7800,898 @@
     }
 
 
+    // -----------------------------------------------------------------
+    // 口座明細（freee、仕様 §5）
+    // -----------------------------------------------------------------
+
+    function freeeConfigured() {
+      return state.freeeBank.configured === true;
+    }
+
+    function renderFreeeNav() {
+      el['nav-freee'].hidden = !freeeConfigured();
+      el['nav-freee'].className = state.freeeOpen ? 'active' : '';
+    }
+
+    function openFreee() {
+      if (!freeeConfigured()) return;
+      if (isMutationBusy() || state.freeeCardBusy > 0) return;
+      if (registrationLocked() || state.cashRegRegistering === true) return;
+      if (state.settingsOpen) {
+        closeSettings();
+        if (state.settingsOpen) return;
+      }
+      state.freeeOpen = true;
+      el['nav-import'].className = '';
+      el['nav-settings'].className = '';
+      renderFreeeNav();
+      applyViewMode();
+      renderFreeePanel();
+      loadFreeeOverview();
+    }
+
+    function closeFreee() {
+      if (!state.freeeOpen) return;
+      if (state.freee.dialog && state.freee.dialog.sending) return;
+      state.freeeOpen = false;
+      stopFreeeRefresh();
+      el['nav-import'].className = 'active';
+      renderFreeeNav();
+      applyViewMode();
+    }
+
+    async function loadFreeeOverview() {
+      if (!freeeConfigured()) return;
+      var generation = ++state.freee.generation;
+      // 返事が来るまでに見張りを始め直していたら、この返事の active は使わない（§5.11 の 3）。
+      var trackSeqAtStart = state.freee.trackSeq;
+      state.freee.loading = true;
+      renderFreeePanel();
+      var reply;
+      try {
+        reply = await gasCall('webAppFreeeBankOverview', []);
+      } catch (error) {
+        if (generation !== state.freee.generation) return;
+        state.freee.loading = false;
+        state.freee.problem = TEXT.freeeBank.overviewFailed + failureMessage(error);
+        renderFreeePanel();
+        freeeScheduleRefresh();
+        return;
+      }
+      if (generation !== state.freee.generation) return;
+      state.freee.loading = false;
+      if (!reply || typeof reply !== 'object' || reply.ok !== true) {
+        state.freee.problem = freeeCodeText(reply && reply.code, reply);
+        state.freee.overview = null;
+        renderFreeePanel();
+        freeeScheduleRefresh();
+        return;
+      }
+      state.freee.problem = '';
+      state.freee.overview = reply;
+      if (trackSeqAtStart === state.freee.trackSeq) {
+        var active = reply.active;
+        if (active && typeof active === 'object' &&
+            FREEE_UUID_PATTERN.test(String(active.requestId || ''))) {
+          if (FREEE_END_PHASES.indexOf(active.phase) >= 0) freeeFinish(active, true);
+          else freeeTrack(active);
+        } else if (active) {
+          state.freee.problem = TEXT.freeeBank.activeUnreadable;
+        }
+      }
+      renderFreeePanel();
+      renderFreeeBanner();
+      freeeScheduleRefresh();
+    }
+
+    function freeeScheduleRefresh() {
+      var overview = state.freee.overview;
+      var need = false;
+      if (state.freeeOpen && overview) {
+        if (overview.worker && overview.worker.state === 'CHECKING') need = true;
+        else if (overview.customers &&
+            (overview.customers.state === 'OK' ||
+              overview.customers.state === 'JOURNALS_UNREADABLE') &&
+            overview.customers.current !== true) need = true;
+      }
+      if (!need) {
+        stopFreeeRefresh();
+        return;
+      }
+      if (state.freee.refreshTimer !== null) return;
+      if (state.freee.refreshCount >= FREEE_REFRESH_MAX) return;
+      state.freee.refreshTimer = setInterval(function() {
+        if (!state.freeeOpen) {
+          stopFreeeRefresh();
+          return;
+        }
+        if (state.freee.loading) return;
+        state.freee.refreshCount += 1;
+        loadFreeeOverview();
+        if (state.freee.refreshCount >= FREEE_REFRESH_MAX &&
+            state.freee.refreshTimer !== null) {
+          clearInterval(state.freee.refreshTimer);
+          state.freee.refreshTimer = null;
+        }
+      }, FREEE_POLL_MS);
+    }
+
+    function stopFreeeRefresh() {
+      if (state.freee.refreshTimer !== null) clearInterval(state.freee.refreshTimer);
+      state.freee.refreshTimer = null;
+      state.freee.refreshCount = 0;
+    }
+
+    function freeeAppendDiv(parent, className, text) {
+      var node = document.createElement('div');
+      if (className) node.className = className;
+      node.textContent = text;
+      parent.appendChild(node);
+      return node;
+    }
+
+    function freeeAppendCell(row, text) {
+      var cell = document.createElement('td');
+      cell.textContent = text === null || text === undefined ? '' : String(text);
+      row.appendChild(cell);
+      return cell;
+    }
+
+    function freeeList() {
+      var overview = state.freee.overview;
+      var customers = overview && overview.customers;
+      return customers && Array.isArray(customers.list) ? customers.list : [];
+    }
+
+    function freeeRowById(managementId) {
+      var wanted = String(managementId);
+      var list = freeeList();
+      for (var index = 0; index < list.length; index += 1) {
+        if (String(list[index].managementId) === wanted) return list[index];
+      }
+      return null;
+    }
+
+    function freeeDateTime(iso) {
+      var ms = Date.parse(iso);
+      if (!isFinite(ms)) return '';
+      var date = new Date(ms);
+      return (date.getMonth() + 1) + '/' + date.getDate() + ' ' +
+        String(date.getHours()).padStart(2, '0') + ':' +
+        String(date.getMinutes()).padStart(2, '0');
+    }
+
+    function freeeClock(iso) {
+      var ms = Date.parse(iso);
+      if (!isFinite(ms)) return '';
+      var date = new Date(ms);
+      return String(date.getHours()).padStart(2, '0') + ':' +
+        String(date.getMinutes()).padStart(2, '0');
+    }
+
+    function freeeCustomerLabel(managementId) {
+      if (managementId === null || managementId === undefined) return '全顧客';
+      var row = freeeRowById(managementId);
+      if (row) {
+        var name = row.name === null || row.name === undefined ? '' : String(row.name);
+        if (name) return name;
+      }
+      return String(managementId);
+    }
+
+    function freeeReasonText(code) {
+      if (code === null || code === undefined) return '下見できませんでした';
+      if (code === 'no_bank_accounts') return '口座の連携なし';
+      if (code === 'not_in_freee') return 'freee に見つかりません';
+      return '下見できませんでした（' + String(code) + '）';
+    }
+
+    function freeeCodeText(code, detail) {
+      if (code === null || code === undefined || code === '') return '';
+      var key = String(code);
+      if (key.indexOf('CHILD_') === 0) {
+        return '登録のプログラムが断りました（コード: ' + key + '）';
+      }
+      var table = TEXT.freeeBank.codes;
+      var entry = Object.prototype.hasOwnProperty.call(table, key) ? table[key] : null;
+      if (typeof entry === 'function') return entry(detail && typeof detail === 'object' ? detail : {});
+      if (typeof entry === 'string') return entry;
+      return 'コード: ' + key;
+    }
+
+    function freeePhaseText(item) {
+      var bank = TEXT.freeeBank;
+      var banner = bank.banner;
+      var target = freeeCustomerLabel(item.managementId);
+      var result = item.result || null;
+      var code = freeeCodeText(item.code);
+      var run = item.kind === 'run';
+      var text;
+      if (item.stalled === true) {
+        text = banner.stalled;
+      } else {
+        switch (item.phase) {
+          case 'WAITING':
+            text = item.unconfirmed === true ? banner.waitingUnconfirmed : banner.waiting;
+            break;
+          case 'RECEIVED': text = banner.received; break;
+          case 'LOGIN_WAIT': text = banner.loginWait; break;
+          case 'RUNNING':
+            if (run) {
+              text = banner.runningRun(target, item.progress || null);
+            } else {
+              text = banner.runningPlan(target, item.progress || null);
+            }
+            break;
+          case 'DONE':
+            if (run) {
+              text = banner.doneRun(target, result);
+            } else {
+              text = banner.donePlan(target, result);
+            }
+            break;
+          case 'PARTIAL':
+            text = run ? banner.partialRun(target, result) : banner.partialPlan(result);
+            break;
+          case 'STOPPED':
+            text = run ? banner.stopped(target, result, code) : banner.stoppedPlan(target, code);
+            break;
+          case 'UNKNOWN_RESULT': text = banner.unknownResult(target); break;
+          case 'FAILED':
+          case 'INTERRUPTED': text = banner.failed(code, run); break;
+          case 'REJECTED': text = banner.rejected(code); break;
+          case 'EXPIRED':
+          case 'NOT_DELIVERED': text = banner.notDelivered; break;
+          case 'CLOSED_BY_OPS':
+          case 'NONE': text = banner.closed; break;
+          default: text = banner.unknown; break;
+        }
+        if (FREEE_ACTIVE_PHASES.indexOf(item.phase) >= 0) {
+          if (item.overdue === true) text += banner.overdueSuffix;
+          if (item.worker === 'STOPPED') text += banner.workerStoppedSuffix;
+          if (item.failed === true) text += banner.failedSuffix;
+        }
+      }
+      return banner.prefix + text;
+    }
+
+    function freeeCanPlan() {
+      var why = TEXT.freeeBank.why;
+      if (!freeeConfigured()) return {ok: false, reason: ''};
+      var bank = state.freee;
+      if (!bank.overview || bank.problem !== '') return {ok: false, reason: why.notLoaded};
+      if (bank.loading) return {ok: false, reason: why.loading};
+      if (bank.active) return {ok: false, reason: why.active};
+      if (bank.dialog && bank.dialog.sending) return {ok: false, reason: why.sending};
+      var worker = bank.overview.worker || {};
+      var workerState = typeof worker.state === 'string' ? worker.state : '';
+      if (workerState !== 'ALIVE') {
+        var text = TEXT.freeeBank.worker[workerState];
+        return {ok: false, reason: typeof text === 'string' ? text : TEXT.freeeBank.worker.STOPPED};
+      }
+      if (worker.busy === true) return {ok: false, reason: why.busy};
+      return {ok: true, reason: ''};
+    }
+
+    function freeeCanRun(row) {
+      var base = freeeCanPlan();
+      if (!base.ok) return base;
+      var why = TEXT.freeeBank.why;
+      var customers = state.freee.overview.customers || {};
+      if (customers.state === 'JOURNALS_UNREADABLE') return {ok: false, reason: why.journals};
+      if (customers.state !== 'OK') return {ok: false, reason: why.notLoaded};
+      if (customers.current !== true) return {ok: false, reason: why.notCurrent};
+      var plan = row.plan || {};
+      if (plan.state !== 'done' || plan.planId === null || plan.planId === undefined ||
+          plan.sha256 === null || plan.sha256 === undefined) {
+        return {ok: false, reason: why.notPlanned};
+      }
+      if (row.open !== 0) return {ok: false, reason: why.open};
+      var remaining = row.remaining;
+      // 0 以上の整数で、合計が 1 以上のときだけ（§5.11 の 5）。
+      if (!remaining || !Number.isInteger(remaining.keep) ||
+          !Number.isInteger(remaining.karibarai) || remaining.keep < 0 ||
+          remaining.karibarai < 0 || remaining.keep + remaining.karibarai < 1) {
+        return {ok: false, reason: why.nothing};
+      }
+      return {ok: true, reason: ''};
+    }
+
+    function renderFreeePanel() {
+      if (!freeeConfigured()) return;
+      var bank = state.freee;
+      var overview = bank.overview;
+      var workerText = '';
+      var worker = null;
+      if (overview) {
+        worker = overview.worker || {};
+        var stateText = TEXT.freeeBank.worker[worker.state];
+        workerText = typeof stateText === 'string' ? stateText : TEXT.freeeBank.worker.STOPPED;
+        if (worker.lastSeenAt && isFinite(Date.parse(worker.lastSeenAt))) {
+          workerText += TEXT.freeeBank.worker.lastSeen(freeeClock(worker.lastSeenAt));
+        }
+      }
+      el['freee-worker'].textContent = workerText;
+
+      el['freee-problem'].textContent = bank.problem;
+      el['freee-problem'].hidden = !bank.problem;
+
+      var notes = el['freee-notes'];
+      notes.textContent = '';
+      if (bank.loading) freeeAppendDiv(notes, '', TEXT.freeeBank.customers.loading);
+      var customers = overview ? (overview.customers || {}) : null;
+      if (customers) {
+        if (customers.state === 'MISSING') {
+          freeeAppendDiv(notes, '', TEXT.freeeBank.customers.MISSING);
+        } else if (customers.state === 'UNREADABLE') {
+          freeeAppendDiv(notes, '', TEXT.freeeBank.customers.UNREADABLE);
+        } else if (customers.state === 'JOURNALS_UNREADABLE') {
+          freeeAppendDiv(notes, '', TEXT.freeeBank.customers.JOURNALS_UNREADABLE);
+        }
+        if ((customers.state === 'OK' || customers.state === 'JOURNALS_UNREADABLE') &&
+            customers.current !== true) {
+          freeeAppendDiv(notes, '', TEXT.freeeBank.customers.notCurrent);
+        }
+      }
+      if (worker && worker.busy === true) {
+        freeeAppendDiv(notes, '', TEXT.freeeBank.customers.busy);
+      }
+
+      var planCan = freeeCanPlan();
+      el['freee-plan-all'].disabled = !planCan.ok;
+      el['freee-plan-all'].title = planCan.reason;
+      el['freee-plan-all-reason'].textContent = planCan.reason;
+      el['freee-refresh'].disabled = bank.loading;
+
+      var list = freeeList();
+      var rows = el['freee-rows'];
+      rows.textContent = '';
+      el['freee-empty'].hidden = true;
+      el['freee-empty'].textContent = '';
+      el['freee-table'].hidden = !overview || list.length === 0;
+      if (!overview) return;
+      if (list.length === 0) {
+        if (customers && (customers.state === 'OK' ||
+            customers.state === 'JOURNALS_UNREADABLE')) {
+          el['freee-empty'].hidden = false;
+          el['freee-empty'].textContent = TEXT.freeeBank.customers.empty;
+        }
+        return;
+      }
+
+      var selectedId = state.selectedCustomerId === null || state.selectedCustomerId === undefined ?
+        null : String(state.selectedCustomerId);
+      var ordered = list.slice();
+      if (selectedId !== null) {
+        var at = -1;
+        for (var index = 0; index < ordered.length; index += 1) {
+          if (String(ordered[index].managementId) === selectedId) { at = index; break; }
+        }
+        if (at > 0) ordered.unshift(ordered.splice(at, 1)[0]);
+      }
+
+      ordered.forEach(function(row) {
+        var isSelected = selectedId !== null && String(row.managementId) === selectedId;
+        var tr = document.createElement('tr');
+        if (isSelected) tr.className = 'freee-row-selected';
+        var plan = row.plan || {};
+        var planRows = plan.rows || {};
+
+        var customerText = String(row.name || '');
+        customerText = customerText ? customerText + ' ' + String(row.managementId) : String(row.managementId);
+        var customerCell = freeeAppendCell(tr, customerText);
+        var local = (state.customers || []).filter(function(customer) {
+          return String(customer.customerId) === String(row.managementId);
+        })[0] || null;
+        if (local && !customerIsCashOnly(local)) {
+          var tag = document.createElement('span');
+          tag.className = 'freee-tag';
+          tag.textContent = TEXT.freeeBank.table.card;
+          customerCell.appendChild(tag);
+        }
+
+        var planAt = freeeDateTime(plan.createdAt);
+        var planCell = freeeAppendCell(tr, planAt || TEXT.freeeBank.table.dash);
+        if (plan.state === 'stopped' || plan.state === 'failed') {
+          freeeAppendDiv(planCell, '', freeeReasonText(plan.reasonCode));
+        }
+
+        freeeAppendCell(tr, plan.accounts);
+
+        freeeAppendCell(tr, planRows.keep);
+        freeeAppendCell(tr, planRows.karibarai);
+        var stopCell = freeeAppendCell(tr, planRows.stop);
+        if (Number(planRows.stop) >= 1) stopCell.textContent += TEXT.freeeBank.table.stopNote;
+
+        if (row.remaining === null || row.remaining === undefined) {
+          freeeAppendCell(tr, TEXT.freeeBank.table.dash);
+        } else {
+          freeeAppendCell(tr,
+            String(Number(row.remaining.keep) + Number(row.remaining.karibarai)) +
+            TEXT.freeeBank.table.remaining(row.remaining.keep, row.remaining.karibarai));
+        }
+
+        var notFoundCell = freeeAppendCell(tr, row.notFound);
+        if (Number(row.notFound) >= 1) {
+          notFoundCell.textContent += TEXT.freeeBank.table.notFoundNote;
+        }
+
+        if (row.lastRun === null || row.lastRun === undefined) {
+          freeeAppendCell(tr, TEXT.freeeBank.table.dash);
+        } else {
+          var lastAt = freeeDateTime(row.lastRun.finishedAt);
+          freeeAppendCell(tr, (lastAt || TEXT.freeeBank.table.dash) +
+            TEXT.freeeBank.table.lastRun(row.lastRun.registered));
+        }
+
+        var actions = document.createElement('td');
+        var planButton = document.createElement('button');
+        planButton.type = 'button';
+        planButton.className = 'button';
+        planButton.textContent = '下見';
+        planButton.disabled = !freeeCanPlan().ok;
+        planButton.title = freeeCanPlan().reason;
+        planButton.addEventListener('click', function() {
+          openFreeeDialog('plan', row.managementId);
+        });
+        actions.appendChild(planButton);
+        var runCheck = freeeCanRun(row);
+        var runButton = document.createElement('button');
+        runButton.type = 'button';
+        runButton.className = 'button primary';
+        runButton.textContent = '登録';
+        runButton.disabled = !runCheck.ok;
+        runButton.title = runCheck.reason;
+        runButton.addEventListener('click', function() {
+          openFreeeDialog('run', row.managementId);
+        });
+        actions.appendChild(runButton);
+        if (!runCheck.ok && runCheck.reason) {
+          freeeAppendDiv(actions, 'muted', runCheck.reason);
+        }
+        tr.appendChild(actions);
+
+        rows.appendChild(tr);
+
+        if (Number(row.open) >= 1) {
+          var warning = document.createElement('tr');
+          warning.className = 'freee-open-warning';
+          var cell = document.createElement('td');
+          cell.colSpan = 10;
+          cell.textContent = TEXT.freeeBank.table.openWarning(row.open);
+          warning.appendChild(cell);
+          rows.appendChild(warning);
+        }
+      });
+    }
+
+    function freeeNewToken() {
+      var c = (typeof crypto !== 'undefined') ? crypto : null;
+      if (c && typeof c.randomUUID === 'function') {
+        var token = String(c.randomUUID()).toLowerCase();
+        if (FREEE_UUID_PATTERN.test(token)) return token;
+      }
+      if (c && typeof c.getRandomValues === 'function') {
+        var bytes = new Uint8Array(16);
+        c.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        var hex = '';
+        for (var index = 0; index < 16; index += 1) {
+          hex += (bytes[index] + 0x100).toString(16).slice(1);
+        }
+        return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' +
+          hex.slice(16, 20) + '-' + hex.slice(20);
+      }
+      return null;
+    }
+
+    function openFreeeDialog(kind, managementId) {
+      if (state.freee.dialog) return;
+      var overview = state.freee.overview;
+      var row = null;
+      if (kind !== 'plan' && kind !== 'run') return;
+      if (managementId !== null && managementId !== undefined) {
+        row = freeeRowById(managementId);
+      }
+      if (kind === 'run') {
+        if (!row || !freeeCanRun(row).ok) return;
+      } else {
+        if (!freeeCanPlan().ok) return;
+        if (managementId !== null && managementId !== undefined && !row) return;
+      }
+      var token = freeeNewToken();
+      if (token === null) {
+        showNotice(TEXT.freeeBank.noCrypto, 'error');
+        return;
+      }
+      var all = managementId === null || managementId === undefined;
+      var dialog = {
+        kind: kind,
+        all: all,
+        managementId: all ? null : managementId,
+        token: token,
+        seen: null,
+        total: null,
+        name: row && row.name ? String(row.name) : '',
+        planCreatedAt: '',
+        stop: 0,
+        request: null,
+        sending: false,
+        message: ''
+      };
+      if (kind === 'run') {
+        var plan = row.plan || {};
+        var remaining = row.remaining || {};
+        dialog.seen = {
+          planId: plan.planId,
+          sha256: plan.sha256,
+          keep: remaining.keep,
+          karibarai: remaining.karibarai,
+          epoch: overview.customers.epoch,
+          seq: overview.customers.seq
+        };
+        // freeeCanRun を通った値なので、そのままの整数の合計（§5.11 の 5）。
+        dialog.total = remaining.keep + remaining.karibarai;
+        dialog.planCreatedAt = freeeDateTime(plan.createdAt);
+        dialog.stop = (plan.rows || {}).stop;
+        el['freee-count'].value = String(dialog.total);
+      }
+      state.freee.dialog = dialog;
+      renderFreeeDialog();
+      if (typeof el['freee-confirm'].showModal === 'function') el['freee-confirm'].showModal();
+      else el['freee-confirm'].setAttribute('open', 'open');
+      renderFreeePanel();
+    }
+
+    function freeeDialogCount() {
+      var dialog = state.freee.dialog;
+      if (!dialog) return null;
+      var text = String(el['freee-count'].value).trim();
+      if (!/^[0-9]+$/.test(text)) return null;
+      var count = Number(text);
+      if (count < 1 || count > dialog.total) return null;
+      return count;
+    }
+
+    function renderFreeeDialog() {
+      var dialog = state.freee.dialog;
+      if (!dialog) return;
+      var t = TEXT.freeeBank.dialog;
+      el['freee-confirm-title'].textContent = dialog.kind === 'run' ? t.runTitle : t.planTitle;
+      var lines = el['freee-confirm-lines'];
+      lines.textContent = '';
+      if (dialog.kind === 'run') {
+        var nameLine = dialog.name ?
+          dialog.name + '（' + String(dialog.managementId) + '）' : String(dialog.managementId);
+        freeeAppendDiv(lines, '', nameLine);
+        freeeAppendDiv(lines, '', t.planAt(dialog.planCreatedAt || '—'));
+        freeeAppendDiv(lines, '', t.runCounts(dialog.seen.keep, dialog.seen.karibarai, dialog.stop));
+        freeeAppendDiv(lines, '', t.runWarning);
+        freeeAppendDiv(lines, '', t.runRule);
+        el['freee-count-row'].hidden = false;
+        var count = freeeDialogCount();
+        if (count === null) count = dialog.total;
+        el['freee-count-note'].textContent = t.countNote(count, dialog.total);
+      } else {
+        if (dialog.all) {
+          freeeAppendDiv(lines, '', t.planAll);
+        } else {
+          freeeAppendDiv(lines, '', dialog.name ?
+            t.planCustomer(dialog.name, dialog.managementId) : t.planCustomerOnly(dialog.managementId));
+        }
+        el['freee-count-row'].hidden = true;
+      }
+      el['freee-confirm-submit'].textContent = dialog.kind === 'run' ? t.submitRun : t.submitPlan;
+      el['freee-confirm-submit'].disabled = dialog.sending ||
+        (dialog.kind === 'run' && dialog.request === null && freeeDialogCount() === null);
+      el['freee-count'].disabled = dialog.sending || dialog.request !== null;
+      el['freee-confirm-cancel'].disabled = dialog.sending;
+      el['freee-confirm-message'].textContent = dialog.message;
+      el['freee-confirm-message'].hidden = !dialog.message;
+    }
+
+    function freeeDialogUncertain(dialog, detail) {
+      if (state.freee.dialog !== dialog) return;
+      dialog.sending = false;
+      dialog.message = TEXT.freeeBank.dialog.uncertain(dialog.kind) +
+        (detail ? '（' + detail + '）' : '');
+      renderFreeeDialog();
+      renderFreeePanel();
+      // ブラウザが窓を閉じていたら開き直す（§5.11 の 2）。
+      var node = el['freee-confirm'];
+      if (node.open !== true) {
+        if (typeof node.showModal === 'function') node.showModal();
+        else node.setAttribute('open', 'open');
+      }
+    }
+
+    async function submitFreeeDialog() {
+      var dialog = state.freee.dialog;
+      if (!dialog || dialog.sending) return;
+      if (dialog.request === null) {
+        if (dialog.kind === 'run') {
+          var count = freeeDialogCount();
+          if (count === null) return;
+          dialog.request = {
+            kind: 'run',
+            token: dialog.token,
+            managementId: dialog.managementId,
+            count: count,
+            seen: {
+              planId: dialog.seen.planId,
+              sha256: dialog.seen.sha256,
+              keep: dialog.seen.keep,
+              karibarai: dialog.seen.karibarai,
+              epoch: dialog.seen.epoch,
+              seq: dialog.seen.seq
+            }
+          };
+        } else {
+          dialog.request = {
+            kind: 'plan',
+            token: dialog.token,
+            all: dialog.all,
+            managementId: dialog.all ? null : dialog.managementId
+          };
+        }
+      }
+      dialog.sending = true;
+      dialog.message = '';
+      renderFreeeDialog();
+      renderFreeePanel();
+      var reply;
+      try {
+        reply = await gasCall('webAppFreeeBankStart', [dialog.request]);
+      } catch (error) {
+        return freeeDialogUncertain(dialog, failureMessage(error));
+      }
+      if (state.freee.dialog !== dialog) return;
+      if (!reply || typeof reply !== 'object') return freeeDialogUncertain(dialog, '');
+      dialog.sending = false;
+      var replyId = FREEE_UUID_PATTERN.test(String(reply.requestId || '')) ?
+        String(reply.requestId) : null;
+      if (reply.ok === true && replyId) {
+        closeFreeeDialog();
+        freeeTrack({
+          requestId: replyId,
+          kind: dialog.kind,
+          all: dialog.all,
+          managementId: dialog.all ? null : dialog.managementId,
+          phase: 'WAITING',
+          unconfirmed: false
+        });
+        return;
+      }
+      if (reply.code === 'FREEE_BANK_START_UNCONFIRMED' && replyId) {
+        closeFreeeDialog();
+        freeeTrack({
+          requestId: replyId,
+          kind: dialog.kind,
+          all: dialog.all,
+          managementId: dialog.all ? null : dialog.managementId,
+          phase: 'WAITING',
+          unconfirmed: true
+        });
+        return;
+      }
+      // 依頼 ID の無い「確かめられなかった」は、窓を開いたまま押し直させる（§5.11 の 10）。
+      if (reply.code === 'FREEE_BANK_START_UNCONFIRMED') {
+        freeeDialogUncertain(dialog, '');
+        return;
+      }
+      if (reply.code === 'STALE_VIEW' || reply.code === 'CUSTOMERS_NOT_CURRENT' ||
+          reply.code === 'BAD_COUNT') {
+        closeFreeeDialog();
+        showNotice(TEXT.freeeBank.stale, 'error');
+        loadFreeeOverview();
+        return;
+      }
+      if (reply.ok === false && typeof reply.code === 'string') {
+        closeFreeeDialog();
+        showNotice(freeeCodeText(reply.code, reply), 'error');
+        loadFreeeOverview();
+        return;
+      }
+      freeeDialogUncertain(dialog, '');
+    }
+
+    function closeFreeeDialog() {
+      var dialog = state.freee.dialog;
+      if (!dialog || dialog.sending) return;
+      state.freee.dialog = null;
+      if (typeof el['freee-confirm'].close === 'function') el['freee-confirm'].close();
+      else el['freee-confirm'].removeAttribute('open');
+      renderFreeePanel();
+      if (dialog.request !== null && dialog.message !== '') loadFreeeOverview();
+    }
+
+    function stopFreeePoll() {
+      if (state.freee.pollTimer !== null) clearInterval(state.freee.pollTimer);
+      state.freee.pollTimer = null;
+    }
+
+    function freeeTrack(item) {
+      var bank = state.freee;
+      var current = bank.active;
+      if (current && current.requestId === item.requestId && bank.pollTimer !== null) {
+        current.phase = FREEE_ACTIVE_PHASES.indexOf(item.phase) >= 0 ? item.phase : 'UNKNOWN';
+        current.code = item.code || null;
+        current.overdue = item.overdue === true;
+        current.progress = item.progress || null;
+        current.worker = item.worker || null;
+        current.failed = false;
+        if (current.phase !== 'WAITING') current.unconfirmed = false;
+        renderFreeeBanner();
+        return;
+      }
+      bank.trackSeq += 1;
+      stopFreeePoll();
+      bank.result = null;
+      bank.active = {
+        requestId: item.requestId,
+        kind: item.kind,
+        all: item.all,
+        managementId: item.managementId,
+        phase: item.phase || 'WAITING',
+        code: item.code || null,
+        overdue: item.overdue === true,
+        progress: item.progress || null,
+        result: null,
+        worker: item.worker || null,
+        unconfirmed: item.unconfirmed === true,
+        since: Date.now(),
+        inFlight: false,
+        failed: false,
+        stalled: false
+      };
+      bank.pollTimer = setInterval(freeePollTick, FREEE_POLL_MS);
+      renderFreeeBanner();
+      renderFreeePanel();
+    }
+
+    function freeePollTick() {
+      var active = state.freee.active;
+      if (!active || active.stalled) return;
+      if (Date.now() - active.since > FREEE_POLL_LIMIT_MS) {
+        active.stalled = true;
+        clearInterval(state.freee.pollTimer);
+        state.freee.pollTimer = null;
+        renderFreeeBanner();
+        renderFreeePanel();
+        return;
+      }
+      if (active.inFlight) return;
+      active.inFlight = true;
+      var askedId = active.requestId;
+      gasCall('webAppFreeeBankStatus', [askedId]).then(
+        function(reply) { applyFreeeStatus(askedId, reply); },
+        function() {
+          var current = state.freee.active;
+          if (current && current.requestId === askedId) {
+            current.inFlight = false;
+            current.failed = true;
+            renderFreeeBanner();
+          }
+        });
+    }
+
+    function applyFreeeStatus(askedId, reply) {
+      var active = state.freee.active;
+      if (!active || active.requestId !== askedId) return;
+      active.inFlight = false;
+      if (!reply || typeof reply !== 'object' || typeof reply.phase !== 'string') {
+        active.failed = true;
+        renderFreeeBanner();
+        return;
+      }
+      if (typeof reply.requestId === 'string' && reply.requestId !== askedId) return;
+      active.failed = false;
+      if (FREEE_END_PHASES.indexOf(reply.phase) >= 0) {
+        // 見張っている依頼の印が返事の値に勝つ（控えの recent から作った返事は
+        // kind・all・managementId が null のため。§5.11 の 1）。
+        freeeFinish(Object.assign({}, reply, {
+          requestId: active.requestId,
+          kind: active.kind,
+          all: active.all,
+          managementId: active.managementId
+        }), false);
+        return;
+      }
+      active.phase = FREEE_ACTIVE_PHASES.indexOf(reply.phase) >= 0 ? reply.phase : 'UNKNOWN';
+      active.code = reply.code === undefined ? null : reply.code;
+      active.overdue = reply.overdue === true;
+      active.progress = reply.progress || null;
+      active.worker = reply.worker || null;
+      if (active.phase !== 'WAITING') active.unconfirmed = false;
+      renderFreeeBanner();
+    }
+
+    function freeeFinish(item, fromOverview) {
+      state.freee.trackSeq += 1;
+      stopFreeePoll();
+      state.freee.active = null;
+      state.freee.result = item;
+      renderFreeeBanner();
+      renderFreeePanel();
+      if (!fromOverview) loadFreeeOverview();
+    }
+
+    function freeeBannerClass(item) {
+      if (item.phase === 'DONE') return ' done';
+      if (item.phase === 'PARTIAL' && item.kind === 'plan') return ' done';
+      if (item.phase === 'CLOSED_BY_OPS' || item.phase === 'NONE') return ' done';
+      return ' failed';
+    }
+
+    function renderFreeeBanner() {
+      var banner = el['freee-banner'];
+      banner.textContent = '';
+      var bank = state.freee;
+      if (!freeeConfigured() || (!bank.active && !bank.result)) {
+        banner.hidden = true;
+        return;
+      }
+      banner.hidden = false;
+      var item = bank.active || bank.result;
+      var box = document.createElement('div');
+      box.className = 'freee-banner-item' + (bank.active ? '' : freeeBannerClass(item));
+      var label = document.createElement('span');
+      label.textContent = freeePhaseText(item);
+      box.appendChild(label);
+      if (item.phase === 'UNKNOWN_RESULT' && item.result &&
+          Array.isArray(item.result.open) && item.result.open.length) {
+        var list = document.createElement('ul');
+        item.result.open.forEach(function(row) {
+          var parts = [];
+          ['date', 'amount', 'account'].forEach(function(key) {
+            if (row[key] !== null && row[key] !== undefined) parts.push(String(row[key]));
+          });
+          var li = document.createElement('li');
+          li.textContent = parts.join(' ');
+          list.appendChild(li);
+        });
+        box.appendChild(list);
+      }
+      if (bank.active && bank.active.stalled) {
+        var refresh = document.createElement('button');
+        refresh.type = 'button';
+        refresh.className = 'button';
+        refresh.textContent = '読み直す';
+        refresh.addEventListener('click', function() {
+          // 見張りを始め直してから一覧を読む（§5.11 の 7）。
+          var active = state.freee.active;
+          if (active) {
+            active.stalled = false;
+            active.since = Date.now();
+            active.failed = false;
+            active.inFlight = false;
+            stopFreeePoll();
+            state.freee.pollTimer = setInterval(freeePollTick, FREEE_POLL_MS);
+          }
+          loadFreeeOverview();
+        });
+        box.appendChild(refresh);
+      }
+      if (!bank.active || bank.active.stalled) {
+        var close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'freee-banner-close';
+        close.setAttribute('aria-label', '閉じる');
+        close.textContent = '×';
+        close.addEventListener('click', dismissFreeeResult);
+        box.appendChild(close);
+      }
+      banner.appendChild(box);
+    }
+
+    function dismissFreeeResult() {
+      state.freee.result = null;
+      if (state.freee.active && state.freee.active.stalled) state.freee.active = null;
+      renderFreeeBanner();
+      renderFreeePanel();
+    }
+
     async function bootstrap() {
       var generation = ++state.viewGeneration;
       // 返事を待つ間に画面が知った現金の状態を、古い返事で巻き戻さない（§7.2 の 1）。
@@ -7546,6 +8726,25 @@
           loadReviews(state.selectedCustomerId, 0, state.viewGeneration);
         }
         cashResumeFromBootstrap(cashSeqAtStart);
+        var wasFreeeConfigured = freeeConfigured();
+        state.freeeBank = {
+          configured: Boolean(result.freeeBank) && result.freeeBank.configured === true &&
+            state.isOwner === true
+        };
+        renderFreeeNav();
+        if (wasFreeeConfigured && !freeeConfigured()) {
+          // 設定が無くなったら、窓・欄・見張り・自動の読み直しを片付ける（§5.11 の 6）。
+          closeFreeeDialog();
+          closeFreee();
+          stopFreeePoll();
+          stopFreeeRefresh();
+          state.freee.bootLoaded = false;
+          renderFreeeBanner();
+        }
+        if (freeeConfigured() && !state.freee.bootLoaded) {
+          state.freee.bootLoaded = true;
+          loadFreeeOverview();
+        }
       } catch (error) {
         if (generation !== state.viewGeneration) return;
         el['customer-count'].textContent = '0 件';
@@ -7621,6 +8820,8 @@
     });
     el['nav-settings'].addEventListener('click', openSettings);
     el['nav-import'].addEventListener('click', closeSettings);
+    el['nav-freee'].addEventListener('click', openFreee);
+    el['nav-import'].addEventListener('click', closeFreee);
     el['settings-back'].addEventListener('click', closeSettings);
     el['registration-folder-search'].addEventListener('input', renderRegistration);
     el['registration-contract-search'].addEventListener('input', renderRegistration);
@@ -7660,10 +8861,36 @@
     el['cash-reg-customer'].addEventListener('change', onCashRegCustomerChanged);
     el['cash-reg-submit'].addEventListener('click', function() { return submitCashRegistration(); });
     el['registration-next-cash'].addEventListener('click', openCashRegistrationForRegisteredCustomer);
+    el['freee-plan-all'].addEventListener('click', function() { openFreeeDialog('plan', null); });
+    el['freee-refresh'].addEventListener('click', function() {
+      if (state.freee.loading) return;
+      stopFreeeRefresh();
+      loadFreeeOverview();
+    });
+    el['freee-count'].addEventListener('input', renderFreeeDialog);
+    el['freee-confirm-submit'].addEventListener('click', submitFreeeDialog);
+    el['freee-confirm-cancel'].addEventListener('click', closeFreeeDialog);
+    el['freee-confirm'].addEventListener('cancel', function(event) {
+      if (state.freee.dialog && state.freee.dialog.sending) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        return;
+      }
+      closeFreeeDialog();
+    });
+    // ブラウザが窓を閉じたとき（§5.11 の 2）。送信中は何もしない。
+    el['freee-confirm'].addEventListener('close', function() {
+      var dialog = state.freee.dialog;
+      if (!dialog || dialog.sending) return;
+      state.freee.dialog = null;
+      renderFreeePanel();
+      if (dialog.request !== null && dialog.message !== '') loadFreeeOverview();
+    });
     document.querySelectorAll('[data-coming-soon]').forEach(function(button) {
       button.addEventListener('click', function() { showNotice(TEXT.comingSoon, 'info'); });
     });
 
+    renderFreeeNav();
+    renderFreeeBanner();
     renderSelection();
     bootstrap();
   }());
