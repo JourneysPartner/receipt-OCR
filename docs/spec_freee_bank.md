@@ -1,6 +1,6 @@
 # 口座明細（freee）を「取込・記帳」の画面に統合する（段階 C・画面の側） 仕様・設計
 
-版 1.1（2026-12-11。版 1.0 を**利用者が了解した**＝§11。1.1 は第 1 歩の実装と監査で、止まる側へ変えた所を本文に写したもの＝§4.8 の 13・§4.12・§4.13・§9 の 9〜12。経緯は §12.1）。
+版 1.2（2026-12-11。版 1.0 を**利用者が了解した**＝§11。1.1 は第 1 歩の実装と監査で、止まる側へ変えた所を本文に写したもの＝§4.8 の 13・§4.12・§4.13・§9 の 9〜12。経緯は §12.1。1.2 は第 2 歩（画面）を、関数・処理の順・文・テスト・変異まで具体にしたもの＝§5 の全部・§8 の 14〜18・§10）。
 
 元の設計書は、手元専用の別プロジェクト `freee自動登録` の `docs/05-統合の設計書案.md`（版 0.7。以下「設計書」）。**設計書の §4〜§6 が 2 つのプロジェクトの間の約束**で、この文書はその約束の画面の側（設計書 §8・G1〜G11）を、関数・処理の順・テストまで具体にしたもの。食い違えば設計書の §4〜§6 が勝つ（食い違いを見つけたら実装を止めて報告する）。
 
@@ -372,126 +372,406 @@ FREEE_BANK_OPERATION_ = {OVERVIEW: 'WEBAPP:口座明細の一覧', START: 'WEBAP
 
 ## 5. 第 2 歩: 画面（`81_WebAppUi.html`）
 
-### 5.1 変えるファイル
+版 1.2 で、関数・処理の順・文・テストを具体にした（第 1 歩で決まったサーバーの返事の形＝§4.9.1・§4.10・§4.13 に合わせた）。
 
-`src/81_WebAppUi.html`・新しい `test/freee-bank-ui.test.js`（`fbui N`）・`test/kw26-ui-helpers.js`（入口 3 つを足すだけ）。サーバーは触らない。
+### 5.1 変えるファイルと守ること
 
-**`state.freeeBank.configured` が true でない間は、画面は今と 1 文字も違わない動き**（入口のボタンは `hidden`。今ある画面のテストの期待値を変えない）。DOM に入れる文字はすべて `textContent`。
+- `src/81_WebAppUi.html`（§5.2〜§5.8・§5.10）。
+- 新しい `test/freee-bank-ui.test.js`（`fbui N`。§5.9）。
+- `test/kw26-ui-helpers.js`（**足すだけ**）: (1) 偽の `google.script.run` の名前の一覧の終わりに `webAppFreeeBankOverview`・`webAppFreeeBankStart`・`webAppFreeeBankStatus` (2) `globalThis.__ui = {…}` に置き換える文字列の終わりに §5.3 の新しい関数 (3) サンドボックスに `crypto`（`options.crypto` が `undefined` なら `require('node:crypto').webcrypto`、ほかは渡された値。`null` を渡すと「無い」を試せる）。今ある名前・順・動きは変えない。
+- **触らない**: サーバー（`68_FreeeBank.gs`・`80_WebApp.gs` ほか `src/` の `.gs` 全部）・`appsscript.json`・今あるテストファイル（`kw26-ui-helpers.js` の上の 3 つだけを除く）。
 
-### 5.2 入口と見せ方（§11 の 1 で利用者に確かめる）
+守ること:
 
-- （利用者の了解済み＝§11 の 1）上の並び（`utility-nav`）の「取込・記帳」の次にボタン **［口座明細(freee)］**（`id="nav-freee"`。`hidden` で始まり、オーナーで `configured` のときだけ出す）。
-- 押すと、「設定」と同じ流儀で作業の欄を隠し、**`<section id="freee-panel">`** を出す（`state.freeeOpen`）。顧客を選んでいなくても開ける。全顧問先を 1 つの表で出す（クレカに登録していない顧問先も出る＝設計書 §11 の 5）。
-- 変える今ある関数は 3 つだけ: `applyViewMode`（`freeeOpen` のとき `.steps`・`.workspace`・`mode-switch`・`final-wrap`・`cash-panel` を隠す。`freeeOpen` が false なら今と同じ式）／`setSettingsVisible`（「設定」を開くとき `freeeOpen = false`・`freee-panel` を隠す・`nav-freee` の `active` を外す）／ナビを止める所（`nav-import`・`nav-settings` を `disabled` にしている所に `nav-freee` を足す）。`gasCall` に 3 行足す。`bootstrap` の終わりに §5.3 の 1 行。
-- `openFreee()`: `isMutationBusy()`・登録中・「freee のカード名」の処理中なら何もしない（`openSettings` と同じ確かめ）→ `state.settingsOpen` なら `closeSettings()` → `state.freeeOpen = true` → 見せ方を切り替え → `loadFreeeOverview()`。`closeFreee()`（`nav-import` か `nav-settings` を押したとき）: `freeeOpen = false`・世代を進める。**動いている依頼の見張り（帯）は、画面を閉じても続く。**
+- **`state.freeeBank.configured` が true でない間は、画面は今と同じ動き**（入口のボタンは隠れたまま・一覧の呼び出し 0・帯も欄も中身を作らない）。今ある画面のテストの期待値は変えない（`cash-ui`・`cash-only-ui`・`files-panel-layout`・`kw26-ui`・`customer-registration-ui`・`freee-card-names-ui`・`freee-export-ui`・`purchase-only-ui`・`private-rules-and-wait-ui`・`phase8-webapp`・`phase9-format-registration` ほか全部）。変えないと通らないものが出たら、変えずに止めて報告する。
+- DOM に入れる文字はすべて `textContent`。**ファイルのどこにも（注釈にも）`innerHTML`・`outerHTML`・`insertAdjacentHTML` の語を書かない**（今あるテストがファイル全体を探す）。
+- `cash-ui.test.js` が `<button type="button" id="nav-import" class="active">取込・記帳</button>` の 1 行をそのまま探すので、この行は変えない（新しいボタンは次の行に足す）。
+- 新しいクラス名は `freee-` で始める（`cash-banner-item` などを使い回さない。今あるテストが数えている）。
 
-### 5.3 状態（`state.freee`）と読み込み
+### 5.2 部品（HTML と CSS）
+
+1. 上の並び: `nav-import` の行の**次の行**に `<button type="button" id="nav-freee" hidden>口座明細(freee)</button>`。
+2. 帯: `cash-banner` の次に `<section id="freee-banner" class="freee-banner" role="status" aria-live="polite" hidden></section>`。
+3. 欄: `settings-panel` の次（`confirm-dialog` の前）に:
+
+```html
+<section id="freee-panel" class="panel freee-panel" aria-labelledby="freee-heading" hidden>
+  <div class="panel-header"><h2 id="freee-heading">口座明細（freee）</h2></div>
+  <div class="panel-body">
+    <div id="freee-worker" class="freee-worker"></div>
+    <div id="freee-problem" class="freee-problem" hidden></div>
+    <div id="freee-notes" class="freee-notes"></div>
+    <div class="action-row">
+      <button id="freee-plan-all" type="button" class="button primary">全顧客を下見</button>
+      <span class="muted">1 時間ほどかかります。その間もクレカ・現金の作業はできます</span>
+      <button id="freee-refresh" type="button" class="button">読み直す</button>
+    </div>
+    <div id="freee-plan-all-reason" class="muted"></div>
+    <div id="freee-empty" class="muted" hidden></div>
+    <table id="freee-table" class="freee-table" hidden>
+      <thead><tr><th>顧問先</th><th>下見</th><th>口座</th><th>そのまま登録</th><th>仮払金</th>
+        <th>止める</th><th>残り</th><th>見つからなかった行</th><th>最後の登録</th><th>操作</th></tr></thead>
+      <tbody id="freee-rows"></tbody>
+    </table>
+  </div>
+</section>
+```
+
+4. 確認の窓: `wait-dialog` の次に:
+
+```html
+<dialog id="freee-confirm" aria-labelledby="freee-confirm-title">
+  <div class="dialog-header"><h2 id="freee-confirm-title"></h2></div>
+  <div class="dialog-body">
+    <div id="freee-confirm-lines"></div>
+    <div id="freee-count-row" hidden>
+      <label for="freee-count">押す件数</label>
+      <input id="freee-count" type="number" min="1" step="1">
+      <div id="freee-count-note" class="muted"></div>
+    </div>
+    <div id="freee-confirm-message" class="freee-problem" hidden></div>
+  </div>
+  <div class="dialog-actions">
+    <button id="freee-confirm-cancel" type="button" class="button">やめる</button>
+    <button id="freee-confirm-submit" type="button" class="button danger"></button>
+  </div>
+</dialog>
+```
+
+5. 新しい ID（`nav-freee`・`freee-banner`・`freee-panel`・`freee-worker`・`freee-problem`・`freee-notes`・`freee-plan-all`・`freee-refresh`・`freee-plan-all-reason`・`freee-empty`・`freee-table`・`freee-rows`・`freee-confirm`・`freee-confirm-title`・`freee-confirm-lines`・`freee-count-row`・`freee-count`・`freee-count-note`・`freee-confirm-message`・`freee-confirm-cancel`・`freee-confirm-submit`）は、`el` を作る一覧の**終わり**に足す。
+6. CSS は `<style>` の終わりに足す（今の色の変数を使う）: `.freee-banner`（`.cash-banner` と同じ並び。`[hidden]` は `display:none`）・`.freee-banner-item`（`.done`・`.failed`）・`.freee-banner-close`・`.freee-panel`・`.freee-table`（横に広い。狭い画面では欄の中で横に流す）・`.freee-row-selected`（色つき）・`.freee-open-warning`（赤い帯）・`.freee-tag`（札）・`.freee-problem`（赤字）・`.freee-worker`・`.freee-notes`。
+
+### 5.3 状態と関数の一覧
 
 ```
-state.freeeBank  = {configured: false}          // bootstrap の返事から
-state.freeeOpen  = false
-state.freee = {generation: 0, loading: false, problem: '', overview: null,
-               active: null,        // {requestId, kind, all, managementId, phase, …§4.9.1, token, since, inFlight, failed, stalled}
-               result: null,        // 終わった依頼の最後の返事（帯に出す。［閉じる］で消す）
-               pollTimer: null, refreshTimer: null, refreshCount: 0,
-               dialog: null}        // {kind, managementId, token, seen, count, sending}
-FREEE_POLL_MS = 15000;  FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;  FREEE_REFRESH_MAX = 20
+state.freeeBank = {configured: false}   // bootstrap の返事から（§5.4 の 1）
+state.freeeOpen = false
+state.freee = {
+  generation: 0, loading: false, problem: '', overview: null, bootLoaded: false,
+  active: null,   // {requestId, kind, all, managementId, phase, code, overdue, progress, result, worker,
+                  //  unconfirmed, since, inFlight, failed, stalled}
+  result: null,   // 終わった依頼の最後の返事（§4.9.1 の形）。帯に出し［閉じる］で消す
+  pollTimer: null, refreshTimer: null, refreshCount: 0,
+  dialog: null    // §5.7 の 4
+}
+var FREEE_POLL_MS = 15000, FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000, FREEE_REFRESH_MAX = 20;
+var FREEE_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+var FREEE_ACTIVE_PHASES = ['WAITING', 'RECEIVED', 'LOGIN_WAIT', 'RUNNING', 'UNKNOWN'];
+var FREEE_END_PHASES = ['DONE', 'PARTIAL', 'STOPPED', 'UNKNOWN_RESULT', 'FAILED', 'INTERRUPTED',
+  'REJECTED', 'EXPIRED', 'NOT_DELIVERED', 'CLOSED_BY_OPS', 'NONE'];
 ```
 
-- `bootstrap()` の終わり: `state.freeeBank = {configured: result.freeeBank && result.freeeBank.configured === true && state.isOwner === true}` → `renderFreeeNav()` → `configured` なら `loadFreeeOverview()` を 1 回（**F5 の後も、動いている依頼の帯が戻る**。失敗しても知らせは出さず、`freee-panel` を開いたときに出す）。
-- `loadFreeeOverview()`: 世代を進めて `gasCall('webAppFreeeBankOverview', [])`。古い世代の返事は捨てる。`ok:false` → `problem` にその文（`FREEE_BANK_NOT_READY` は足りないものを添える）。`ok:true` → `overview` に入れ、`active` があり終わっていなければ `freeeTrack(active)`、終わっていれば `result` に入れる。
-- 自動の読み直し（`refreshTimer`。15 秒ごと・多くて 20 回）: `freee-panel` が開いていて、(a) 見張り役が `CHECKING`、または (b) まとめが `current` でない、のとき。条件が消えるか 20 回で止める。
+`state` の今ある鍵は変えない（足すだけ）。`gasCall` に 3 行足す（`webAppFreeeBankOverview()`・`webAppFreeeBankStart(args[0])`・`webAppFreeeBankStatus(args[0])`）。
 
-### 5.4 画面の中身（`renderFreeePanel`）
+新しい関数（名前はこのとおり。全部 `__ui` に出す）:
 
-上から順に:
+| 関数 | 役目 |
+|---|---|
+| `freeeConfigured()` | `state.freeeBank.configured === true` |
+| `renderFreeeNav()` | `nav-freee` の `hidden`（`!freeeConfigured()`）と `className`（`freeeOpen` なら `'active'`、ほかは `''`） |
+| `openFreee()`・`closeFreee()` | §5.4 |
+| `loadFreeeOverview()`・`freeeScheduleRefresh()`・`stopFreeeRefresh()` | §5.5 |
+| `renderFreeePanel()`・`freeeCanPlan()`・`freeeCanRun(row)` | §5.6（`freeeCan…` は `{ok, reason}`） |
+| `freeeNewToken()`・`openFreeeDialog(kind, managementId)`・`renderFreeeDialog()`・`freeeDialogCount()`・`submitFreeeDialog()`・`closeFreeeDialog()` | §5.7 |
+| `freeeTrack(item)`・`freeePollTick()`・`applyFreeeStatus(askedId, reply)`・`freeeFinish(item, fromOverview)`・`renderFreeeBanner()`・`dismissFreeeResult()` | §5.8 |
+| `freeeCodeText(code, detail)`・`freeePhaseText(item)`・`freeeCustomerLabel(managementId)`・`freeeDateTime(iso)`・`freeeClock(iso)` | 文と日時（§5.10） |
 
-1. **見張り役の印**（`id="freee-worker"`）: `ALIVE`「見張り役: 動いています」／`CHECKING`「見張り役: 確かめ中です（30 秒ほどかかります）」／`STOPPED`「見張り役: 止まっています。このパソコンが起動していて、Google ドライブの同期が動いているか確かめてください」／`CLOCK_SKEW`「見張り役のパソコンの時計がずれています。依頼は出せません」。`lastSeenAt` があれば「最後の合図 HH:MM」。
-2. **ボタン**: ［全顧客を下見］（横に「1 時間ほどかかります。その間もクレカ・現金の作業はできます」）・［読み直す］。
-3. **知らせの行**: まとめが `MISSING`「まだ下見がありません。［全顧客を下見］から始めてください」／`UNREADABLE`「件数のまとめを読めませんでした。しばらくして［読み直す］を押してください」／`JOURNALS_UNREADABLE`「登録の記録が読めないため、登録はできません（下見はできます）。Claude に知らせてください」／`current` でない「前の依頼の結果を、まとめに反映しているところです…」／見張り役が画面を通らない依頼で忙しい（`worker.busy`）「見張り役は別の作業中です」。
-4. **表**（1 顧問先 1 行。`managementId` の順。今選んでいる顧客と同じ ID の行は一番上・色つき）:
+- `freeeDateTime(iso)`: `Date.parse` が有限でなければ `''`。ほかは手元の時刻で `M/D HH:MM`（月と日は 0 を付けない・時と分は 2 桁）。`freeeClock(iso)`: 同じく `HH:MM`。
+- `freeeCustomerLabel(managementId)`: `overview.customers.list` の同じ ID の `name` が空でなければ `name`、ほかは ID。`managementId` が null なら `'全顧客'`。
+
+### 5.4 入口・見せ方・開け閉め
+
+1. `bootstrap()` の成功の道の終わり（`cashResumeFromBootstrap(cashSeqAtStart);` の後）に:
+
+   ```
+   state.freeeBank = {configured: Boolean(result.freeeBank) && result.freeeBank.configured === true &&
+                                  state.isOwner === true};
+   renderFreeeNav();
+   if (freeeConfigured() && !state.freee.bootLoaded) { state.freee.bootLoaded = true; loadFreeeOverview(); }
+   ```
+
+   bootstrap は登録の後にも呼ばれる。一覧を読むのは最初の 1 回だけ（帯は F5 の後もこの 1 回で戻る＝§5.8 の 1）。この読み込みが失敗しても `showNotice` は出さない（`problem` に入り、欄を開いたときに見える）。
+2. 画面の始め（最後の `renderSelection();` の前）に `renderFreeeNav();`（`hidden` をはっきり入れる）。
+3. `applyViewMode()` を次の形にする（`freeeOpen` が false なら今と同じ値になる）:
+
+   ```
+   var freee = state.freeeOpen === true;
+   .steps:      node.hidden = state.settingsOpen || cash || freee
+   .workspace:  node.hidden = state.settingsOpen || freee        （className は今のまま）
+   final-wrap:  hidden = cash || freee
+   cash-panel:  hidden = !cash || freee
+   mode-switch: hidden = state.settingsOpen || !customer || freee
+   freee-panel: hidden = !freee
+   ```
+
+4. `setSettingsVisible(open)`: 頭に `if (open) { state.freeeOpen = false; stopFreeeRefresh(); }` を足し、`nav-import`・`nav-settings` の `className` を入れる所の次に `renderFreeeNav();`。ほかは今のまま。
+5. ナビを止める所（`el['nav-settings'].disabled = locked;` の次の行）に `el['nav-freee'].disabled = locked;`。
+6. `openFreee()`（`nav-freee` の click）:
+
+   ```
+   if (!freeeConfigured()) return;
+   if (isMutationBusy() || state.freeeCardBusy > 0) return;
+   if (registrationLocked() || state.cashRegRegistering === true) return;
+   if (state.settingsOpen) { closeSettings(); if (state.settingsOpen) return; }
+   state.freeeOpen = true;
+   el['nav-import'].className = ''; el['nav-settings'].className = ''; renderFreeeNav();
+   applyViewMode(); renderFreeePanel(); loadFreeeOverview();
+   ```
+
+7. `closeFreee()`（`nav-import` の click に**もう 1 つ**足すリスナー。今の `closeSettings` のリスナーは残す）:
+
+   ```
+   if (!state.freeeOpen) return;
+   if (state.freee.dialog && state.freee.dialog.sending) return;
+   state.freeeOpen = false; stopFreeeRefresh();
+   el['nav-import'].className = 'active'; renderFreeeNav(); applyViewMode();
+   ```
+
+   世代は進めない（読み込み中の一覧の返事は帯に使う）。**見張り（帯）は閉じても続く。**
+8. ほかの部品のリスナー: `freee-plan-all` → `openFreeeDialog('plan', null)`／`freee-refresh` → §5.5／行の［下見］→ `openFreeeDialog('plan', id)`・［登録］→ `openFreeeDialog('run', id)`（行を作るときに付ける）／`freee-count` の `input` → `renderFreeeDialog()`／`freee-confirm-submit` → `submitFreeeDialog()`／`freee-confirm-cancel` → `closeFreeeDialog()`／`freee-confirm` の `cancel`（Esc）→ `sending` なら `event.preventDefault()`、ほかは `closeFreeeDialog()`。
+
+### 5.5 一覧を読む・自動の読み直し
+
+```
+async function loadFreeeOverview() {
+  if (!freeeConfigured()) return;
+  var generation = ++state.freee.generation;
+  state.freee.loading = true; renderFreeePanel();
+  var reply;
+  try { reply = await gasCall('webAppFreeeBankOverview', []); }
+  catch (error) {
+    if (generation !== state.freee.generation) return;
+    state.freee.loading = false;
+    state.freee.problem = TEXT.freeeBank.overviewFailed + failureMessage(error);
+    renderFreeePanel(); freeeScheduleRefresh(); return;
+  }
+  if (generation !== state.freee.generation) return;
+  state.freee.loading = false;
+  if (!reply || typeof reply !== 'object' || reply.ok !== true) {
+    state.freee.problem = freeeCodeText(reply && reply.code, reply);   // NOT_READY は足りないものを添える
+    state.freee.overview = null;
+    renderFreeePanel(); freeeScheduleRefresh(); return;
+  }
+  state.freee.problem = ''; state.freee.overview = reply;
+  var active = reply.active;
+  if (active && typeof active === 'object' && FREEE_UUID_PATTERN.test(String(active.requestId || ''))) {
+    if (FREEE_END_PHASES.indexOf(active.phase) >= 0) freeeFinish(active, true);
+    else freeeTrack(active);
+  } else if (active) {
+    state.freee.problem = TEXT.freeeBank.activeUnreadable;   // 依頼 ID の無い返事
+  }
+  renderFreeePanel(); renderFreeeBanner(); freeeScheduleRefresh();
+}
+```
+
+- `overview` を `null` にするのは `ok:false` のときだけ。呼び出しの失敗では前の `overview` を残す（表が消えない。押せる条件は `problem` が空でないので閉じる＝§5.6 の 5）。
+- `freeeScheduleRefresh()`: 条件 = `state.freeeOpen` かつ `overview` があり、(`overview.worker.state === 'CHECKING'`、または `overview.customers.state` が `'OK'`・`'JOURNALS_UNREADABLE'` で `overview.customers.current !== true`)。条件が成り立ち、`refreshTimer` が無く、`refreshCount < FREEE_REFRESH_MAX` → `refreshTimer = setInterval(tick, FREEE_POLL_MS)`。tick: `freeeOpen` でなければ `stopFreeeRefresh()`／`loading` なら飛ばす／`refreshCount += 1` → `loadFreeeOverview()`／`refreshCount >= FREEE_REFRESH_MAX` なら `clearInterval` して `refreshTimer = null`（`refreshCount` は残す＝勝手に始め直さない）。条件が成り立たない → `stopFreeeRefresh()`。
+- `stopFreeeRefresh()`: `refreshTimer` を止めて null・`refreshCount = 0`。
+- ［読み直す］（`freee-refresh`）: `loading` なら何もしない。`stopFreeeRefresh()` → `loadFreeeOverview()`。
+
+### 5.6 欄の中身（`renderFreeePanel`）
+
+`freeeConfigured()` でなければ何も作らない（返るだけ）。欄が隠れていても作る（開いたときに古くならないように）。上から:
+
+1. **見張り役の印**（`freee-worker`）: `overview` が無ければ空。`TEXT.freeeBank.worker[overview.worker.state]`。`lastSeenAt` が読めれば後ろに `TEXT.freeeBank.worker.lastSeen(freeeClock(lastSeenAt))`。
+2. **知らせ**: `problem` が空でなければ `freee-problem` に出す（空なら隠す）。`freee-notes` は空にしてから 1 行ずつ `div`: `loading` なら「読み込んでいます…」／まとめが `MISSING`・`UNREADABLE`・`JOURNALS_UNREADABLE` の文／`current !== true`（`OK`・`JOURNALS_UNREADABLE` のとき）の文／`worker.busy` の文。
+3. **［全顧客を下見］**: `c = freeeCanPlan()`。`disabled = !c.ok`・`title = c.reason`・`freee-plan-all-reason` に `c.reason`。［読み直す］は `loading` の間だけ押せない。
+4. **表**: `overview` が無い・`list` が空 → 表を隠す。`list` が空でまとめが `OK`・`JOURNALS_UNREADABLE` のときだけ `freee-empty` に「表に出す顧問先がありません」。ほかは `freee-rows` を空にして作り直す。行の順は `list` の順。ただし `managementId === String(state.selectedCustomerId)` の行は一番上で `className = 'freee-row-selected'`。各行（`tr`）の列（`td`。全部 `textContent`）:
 
    | 列 | 中身 |
    |---|---|
-   | 顧問先 | `name`（空なら ID だけ）・ID・クレカの顧客一覧に同じ ID があれば札「クレカ」 |
-   | 下見 | `plan.createdAt` を「M/D HH:MM」。`plan.state` が `stopped`・`failed` のときは理由（`reasonCode` → 文。`no_bank_accounts`「口座の連携なし」・`not_in_freee`「freee に見つかりません」・そのほか「下見できませんでした（コード）」） |
+   | 顧問先 | `name`（空なら出さない）・空白・`managementId`。`state.customers` に同じ `customerId` があり `customerIsCashOnly` でなければ、続けて `span.freee-tag`「クレカ」 |
+   | 下見 | `freeeDateTime(plan.createdAt)`（空なら「—」）。`plan.state` が `stopped`・`failed` → 続けて `div` に理由（§5.10 の `reason`） |
    | 口座 | `plan.accounts` |
-   | そのまま登録・仮払金・止める | `plan.rows` の 3 つ。「止める」が 1 以上なら「（freee で手で処理）」 |
-   | 残り | `remaining.keep + remaining.karibarai`（内訳を添える）。null なら「—」 |
-   | 見つからなかった行 | `notFound`（1 以上なら「freee で手で登録した行など」） |
-   | 最後の登録 | `lastRun` の日時と件数 |
-   | 操作 | ［下見］［登録］ |
+   | そのまま登録・仮払金・止める | `plan.rows.keep`・`karibarai`・`stop`。`stop ≥ 1` → 数の後に「（freee で手で処理）」 |
+   | 残り | `remaining` が null → 「—」。ほかは `keep + karibarai` と「（そのまま X・仮払金 Y）」 |
+   | 見つからなかった行 | `notFound`。1 以上なら数の後に「（freee で手で登録した行など）」 |
+   | 最後の登録 | `lastRun` が null → 「—」。ほかは `freeeDateTime(finishedAt)`（空なら「—」）と「・N 件」 |
+   | 操作 | ［下見］（`freeeCanPlan()`）と［登録］（`freeeCanRun(row)`）。それぞれ `disabled = !ok`・`title = reason`。［登録］が押せないときは理由を下に `div.muted` |
 
-   - `open` が 1 以上の行: 行の下に赤い帯「結果が分からない行が N 件あります。freee で確かめてください（確かめた後の片付けは Claude に頼んでください）」。［登録］は押せない。
-5. **押せる条件**（`freeeCanPlan()`・`freeeCanRun(row)`。押せない理由は `title` と行の小さい字で出す）:
-   - 共通: 見張り役が `ALIVE`・`worker.busy` でない・動いている依頼が無い・読み込み中でない・窓で送信中でない。
-   - ［登録］はさらに: まとめが `OK` で `current`・`plan.state === 'done'`・残りの合計 ≥ 1・`open === 0`。
+   - `open` が 1 以上の行: その行の次に `tr.freee-open-warning`（`td` 1 つ・`colSpan = 10`）で `TEXT.freeeBank.openWarning(open)`。
+5. **押せる条件**:
 
-### 5.5 確認の窓（`<dialog id="freee-confirm">`。今ある `confirm-dialog` は触らない）
+   ```
+   freeeCanPlan():
+     !freeeConfigured()                    → {ok:false, reason:''}
+     !overview || problem !== ''           → why.notLoaded
+     state.freee.loading                   → why.loading
+     state.freee.active                    → why.active
+     dialog && dialog.sending              → why.sending
+     overview.worker.state !== 'ALIVE'     → TEXT.freeeBank.worker[その state]（知らない値は STOPPED の文）
+     overview.worker.busy === true         → why.busy
+     そのほか                               → {ok:true, reason:''}
+   freeeCanRun(row): freeeCanPlan() が ok でなければそれを返す。続けてこの順:
+     customers.state === 'JOURNALS_UNREADABLE'                     → why.journals
+     customers.state !== 'OK'                                      → why.notLoaded
+     customers.current !== true                                    → why.notCurrent
+     plan.state !== 'done' || plan.planId === null || plan.sha256 === null → why.notPlanned
+     row.open !== 0                                                → why.open   （null も含む）
+     row.remaining === null || keep + karibarai < 1                → why.nothing
+     そのほか                                                       → {ok:true, reason:''}
+   ```
 
-- 開くとき（`openFreeeDialog(kind, managementId)`）: **`token` を新しく作る**（`crypto.randomUUID()`。無ければ `crypto.getRandomValues` で同じ形を作る。どちらも無ければ窓を開かず「このブラウザでは使えません」）。`run` は、そのときの行から `seen = {planId, sha256, keep, karibarai, epoch, seq}` を控える（`epoch`・`seq` は `overview.customers` のもの）。
-- **登録の窓の中身**: 顧問先の名前と ID／「下見の日時: M/D HH:MM」／「そのまま登録 残り X 件・仮払金で登録 残り Y 件（止める Z 件は登録しません）」／**押す件数**（`<input type="number" id="freee-count">`・1〜残りの合計・既定は残りの合計）と「予定表の順で、多くて N 件を登録します。画面に見つからない行は飛ばし、件数に数えません」／「始めると途中で止められません。終わるまで、このパソコンに開く freee の窓を触らない・閉じないでください」／「freee でルールを変えた後は、先に下見をやり直してください」／［登録する］［やめる］。件数が整数でない・範囲の外なら［登録する］は押せない。
-- **下見の窓の中身**: 全顧客「全顧客を下見します。1 時間ほどかかります。このパソコンに freee の窓が開きます（ログインを求められたら、その窓でログインしてください）」／1 顧客「<名前> を下見します（読むだけです）」。［下見する］［やめる］。
-- 送る（`submitFreeeDialog()`）: `sending = true`（ボタンを押せなくする）→ `gasCall('webAppFreeeBankStart', [request])`。`request` は §4.8 の表の鍵ちょうど（`run` は `{kind:'run', token, managementId, count, seen}`）。
-  - `ok:true` → 窓を閉じ `freeeTrack({requestId, kind, …, phase:'WAITING'})`。`duplicate:true` でも同じ。
-  - `FREEE_BANK_START_UNCONFIRMED` → 窓を閉じ、返った `requestId` を同じく見張る。
-  - `STALE_VIEW`・`CUSTOMERS_NOT_CURRENT` → 窓を閉じ「表示が古くなっていました。件数を読み直しました。もう一度確かめてください」→ `loadFreeeOverview()`。
-  - そのほかの `ok:false` → 窓を閉じて文を出し、`loadFreeeOverview()`。
-  - 呼び出しが失敗（通信など）→ 窓は開けたまま「送れたか分かりません。もう一度［登録する］を押してください（同じ依頼として扱われ、二重にはなりません）」。**`token` は作り直さない**（G5）。窓を閉じて開き直したときだけ新しい `token`。
-- 窓を開いている間に `overview` が読み直されても、窓の中の数と `seen` は変えない（古ければサーバーが `STALE_VIEW` で断る）。
+   - 1 顧客の［下見］は `freeeCanPlan()` だけで決まる（`JOURNALS_UNREADABLE` でも・`open ≥ 1` でも押せる）。
 
-### 5.6 帯と見張り（`<section id="freee-banner">`。`cash-banner` の次に置く。どの画面でも出る）
+### 5.7 確認の窓
 
-- `freeeTrack(active)`: `state.freee.active` に入れ（`since = Date.now()`）、`pollTimer` を 15 秒ごとに動かす。`freeePollTick()`: 6 時間を超えたら `stalled = true` にして止める（「長い間、状態が変わりません。［読み直す］を押してください」）。`inFlight` なら飛ばす。`gasCall('webAppFreeeBankStatus', [requestId])` → 返事の `requestId` が今のものと違えば捨てる → `applyFreeeStatus(result)`。呼び出しの失敗は `failed = true`（帯に「状態を確かめられませんでした。続けて確かめます」）で、次の回も聞く。
-- `applyFreeeStatus`: 動いている状態（`WAITING`・`RECEIVED`・`LOGIN_WAIT`・`RUNNING`・`UNKNOWN`）→ `active` を更新。終わり（8 つの状態・`NOT_DELIVERED`・`CLOSED_BY_OPS`・`NONE`）→ `result` に移して `active = null`・タイマーを止める → `loadFreeeOverview()`（件数を新しくする。`current` になるまで §5.3 の自動の読み直し）。
-- 帯の文（頭に「口座明細: 」。顧客は名前か ID）:
+1. **`freeeNewToken()`**: `var c = (typeof crypto !== 'undefined') ? crypto : null;` → `c && typeof c.randomUUID === 'function'` なら `String(c.randomUUID()).toLowerCase()`（`FREEE_UUID_PATTERN` に当たればそれ）→ 次に `c && typeof c.getRandomValues === 'function'` なら `new Uint8Array(16)` を埋め、`b[6] = (b[6] & 0x0f) | 0x40`・`b[8] = (b[8] & 0x3f) | 0x80` にして 8-4-4-4-12 の小文字の 16 進 → どちらも無ければ null。
+2. **`openFreeeDialog(kind, managementId)`**（`kind` は `'plan'`・`'run'`。全顧客の下見は `managementId === null`）:
+   1. `state.freee.dialog` があれば何もしない。`run` → 行を `overview.customers.list` から引き、無い・`freeeCanRun(row).ok` でない → 何もしない。`plan` → `freeeCanPlan().ok` でなければ何もしない（1 顧客なら行が無いときも何もしない）。
+   2. `token = freeeNewToken()`。null → `showNotice(TEXT.freeeBank.noCrypto, 'error')`・窓は開かない。
+   3. `run` は `seen = {planId: plan.planId, sha256: plan.sha256, keep: remaining.keep, karibarai: remaining.karibarai, epoch: overview.customers.epoch, seq: overview.customers.seq}`・`total = keep + karibarai`。**この後 `seen`・`total` は変えない**（一覧が読み直されても。古ければサーバーが `STALE_VIEW` で断る）。名前・下見の日時・止める件数も、このときの行から写す。
+   4. `state.freee.dialog = {kind, all: managementId === null, managementId, token, seen, total, name, planCreatedAt, stop, request: null, sending: false, message: ''}`（`plan` は `seen`・`total` が null）→ `run` なら `el['freee-count'].value = String(total)` → `renderFreeeDialog()` → `showModal()`（無ければ `setAttribute('open', 'open')`）→ `renderFreeePanel()`。
+3. **`renderFreeeDialog()`**（文は §5.10 の `dialog`）: `freee-confirm-lines` を空にして 1 行ずつ `div`。
+   - `run`: 題「口座明細の登録」。行: 「<名前>（<ID>）」（名前が空なら ID だけ）／「下見の日時: M/D HH:MM」／「そのまま登録 残り X 件・仮払金で登録 残り Y 件（止める Z 件は登録しません）」／「始めると途中で止められません。終わるまで、このパソコンに開く freee の窓を触らない・閉じないでください」／「freee でルールを変えた後は、先に下見をやり直してください」。`freee-count-row` を出し、`freee-count-note` に「1〜T 件。予定表の順で、多くて N 件を登録します。画面に見つからない行は飛ばし、件数に数えません」（N は `freeeDialogCount()`、null なら T）。ボタンの文「登録する」。
+   - `plan`: 題「口座明細の下見」。全顧客「全顧客を下見します。1 時間ほどかかります。このパソコンに freee の窓が開きます（ログインを求められたら、その窓でログインしてください）」／1 顧客「<名前>（<ID>）を下見します（読むだけです）。このパソコンに freee の窓が開きます」。`freee-count-row` は隠す。ボタンの文「下見する」。
+   - `freee-confirm-submit.disabled = d.sending || (d.kind === 'run' && d.request === null && freeeDialogCount() === null)`。`freee-count.disabled = d.sending || d.request !== null`（1 回送った後は件数を変えられない＝5 の押し直し）。`freee-confirm-cancel.disabled = d.sending`。`message` が空でなければ `freee-confirm-message` に出す（空なら隠す）。
+4. **`freeeDialogCount()`**: `text = String(el['freee-count'].value).trim()`。`/^[0-9]+$/` に当たらない → null。`n = Number(text)`。`n < 1 || n > d.total` → null。ほかは `n`。
+5. **`submitFreeeDialog()`**:
 
-  | `phase` | 文 |
-  |---|---|
-  | `WAITING` | 依頼を送りました。見張り役が受け取るのを待っています… |
-  | `RECEIVED` | 受け取りました。始めています… |
-  | `LOGIN_WAIT` | **このパソコンに開いた freee の窓でログインしてください**（10 分で時間切れになります） |
-  | `RUNNING`（下見） | 下見しています（`companiesDone`/`companiesTotal` 社）※ `progress` が無ければ数を出さない |
-  | `RUNNING`（登録） | <顧客> を登録しています（`pressed`/`maxRows` 件）。freee の窓を触らないでください |
-  | `UNKNOWN` | 状態を確かめています… |
-  | `overdue` が true | 文の後に「長くかかっています。freee の窓が止まっていないか見てください」 |
-  | 動いている間に `worker` が `STOPPED` | 文の後に「見張り役が止まっています」 |
-  | `DONE`（登録） | <顧客> の登録が終わりました（登録 N 件） |
-  | `DONE`（下見） | 下見が終わりました（N 社） |
-  | `PARTIAL`（登録） | 一部だけ終わりました（登録 N 件・見つからなかった行 M 件・未実行 K 件） |
-  | `PARTIAL`（下見） | 下見が終わりました。読めなかった顧問先があります（完了 a・停止 b・失敗 c・freee に無い d） |
-  | `STOPPED` | 止めました（登録 N 件） |
-  | `UNKNOWN_RESULT` | **結果が分からない行があります。freee で確かめてください**（赤い帯。`result.open` を「日付 金額 口座名」で並べる。この顧問先は、確かめて片付けるまで登録できません） |
-  | `FAILED`・`INTERRUPTED` | できませんでした（`code` → 文。`LOGIN_TIMEOUT`「ログインが時間切れでした」など。登録の途中だった場合は、表の「残り」で進みを確かめてください） |
-  | `REJECTED` | 見張り役が依頼を受けませんでした（`code` → 文: `BUSY`・`LOCKED`「前の実行の片付けが要ります。Claude に知らせてください」・`PROFILE_BUSY`「freee の専用の窓が開いたままです」・`PLAN_NOT_CURRENT`・`PLAN_HASH_MISMATCH`・`MAX_ROWS_TOO_LARGE`「下見をやり直してください」・`OPEN_RECORD`・`JOURNAL_UNREADABLE` ほか）。**登録は始まっていません** |
-  | `EXPIRED`・`NOT_DELIVERED` | 依頼は届きませんでした（登録は始まっていません）。見張り役とドライブの同期を確かめて、やり直してください |
-  | `CLOSED_BY_OPS`・`NONE` | この依頼は閉じられました |
+   ```
+   var d = state.freee.dialog; if (!d || d.sending) return;
+   if (d.request === null) {
+     if (d.kind === 'run') {
+       var n = freeeDialogCount(); if (n === null) return;
+       d.request = {kind: 'run', token: d.token, managementId: d.managementId, count: n,
+                    seen: {planId: d.seen.planId, sha256: d.seen.sha256, keep: d.seen.keep,
+                           karibarai: d.seen.karibarai, epoch: d.seen.epoch, seq: d.seen.seq}};
+     } else d.request = {kind: 'plan', token: d.token, all: d.all, managementId: d.all ? null : d.managementId};
+   }
+   d.sending = true; d.message = ''; renderFreeeDialog(); renderFreeePanel();
+   var reply;
+   try { reply = await gasCall('webAppFreeeBankStart', [d.request]); }
+   catch (error) { return freeeDialogUncertain(d, failureMessage(error)); }
+   if (state.freee.dialog !== d) return;
+   if (!reply || typeof reply !== 'object') return freeeDialogUncertain(d, '');
+   d.sending = false;
+   …下の表…
+   // freeeDialogUncertain(d, detail): dialog が d でなければ返る。d.sending = false;
+   //   d.message = TEXT.freeeBank.dialog.uncertain(d.kind) + (detail ? '（' + detail + '）' : '');
+   //   renderFreeeDialog(); renderFreeePanel();
+   ```
 
-  終わりの帯には［閉じる］（`result = null`）。知らない `code` は「（コード: X）」と出す。
-- 文の表は `TEXT.freeeBank`（`worker`・`customers`・`phase`・`codes`・`reason`）。サーバーの `code`（§4.13）と見張り役の `code`（設計書 §5・§13.2）を引く。
+   - **押し直しは `d.request` をそのまま送る**（`token` も件数も変えない。G5）。`request` の鍵は §4.8 の表ちょうど（`run` は 5 つ・`seen` は 6 つ、`plan` は 4 つ）。
 
-### 5.7 第 2 歩のテスト（`fbui N`。返事はすべて架空）
+   | 返事 | すること |
+   |---|---|
+   | `ok:true` で `requestId` が UUID（`duplicate:true` も同じ） | `closeFreeeDialog()` → `freeeTrack({requestId, kind: d.kind, all: d.all, managementId: d.all ? null : d.managementId, phase: 'WAITING', unconfirmed: false})` |
+   | `code === 'FREEE_BANK_START_UNCONFIRMED'` で `requestId` が UUID | 閉じる → 同じく `freeeTrack`（`unconfirmed: true`） |
+   | `code` が `STALE_VIEW`・`CUSTOMERS_NOT_CURRENT`・`BAD_COUNT` | 閉じる → `showNotice(TEXT.freeeBank.stale, 'error')` → `loadFreeeOverview()` |
+   | そのほかの `ok:false`（`code` が文字列） | 閉じる → `showNotice(freeeCodeText(reply.code, reply), 'error')` → `loadFreeeOverview()`（`REQUEST_ACTIVE` なら一覧の `active` から帯が出る） |
+   | 上のどれにも当たらない（`ok:true` で `requestId` が UUID でない・`code` が無い など） | `freeeDialogUncertain(d, '')`（窓は開いたまま） |
 
-1. `freeeBank` の無い bootstrap: `nav-freee` が隠れたまま・`webAppFreeeBankOverview` の呼び出し 0・今あるテストと同じ呼び出しの列。オーナーでない人も同じ。
-2. `configured`: `nav-freee` が出る・bootstrap の後に一覧を 1 回呼ぶ。押すと `freee-panel` が出て `.workspace`・`.steps`・`mode-switch`・`cash-panel` が隠れる。「取込・記帳」で戻ると今の画面（顧客の選択・クレカ／現金の切り替えは元のまま）。「設定」と行き来しても 2 つの画面が同時に出ない。
-3. 見張り役の印の 4 つの文。`CHECKING` の間は 15 秒ごとに一覧を読み直し、`ALIVE` で止まる。20 回で止まる。
-4. 表: 件数・残り・理由の文・札「クレカ」（クレカの顧客一覧に同じ ID があるときだけ）・選んでいる顧客の行が一番上。`open ≥ 1` の赤い帯と［登録］が押せない。`remaining` が null の行は「—」で押せない。
-5. 押せる条件を 1 つずつ: `CHECKING`／`STOPPED`／`worker.busy`／動いている依頼あり／`current` でない／`plan.state` が `failed`／残り 0／`JOURNALS_UNREADABLE`（［下見］は押せる）。
-6. 登録の窓: 名前・下見の日時・内訳・既定の件数＝残りの合計。件数を 3 にして［登録する］→ `webAppFreeeBankStart` の引数が `{kind, token, managementId, count:3, seen}` の 5 つの鍵ちょうど・`seen` は窓を開いたときの 6 つ。件数が 0・残り+1・空・小数のとき押せない。
-7. `token`: 窓を開くたびに違う。呼び出しが失敗した後の押し直しは**同じ `token`**。窓を閉じて開き直すと新しい。
-8. 窓を開いた後に一覧が読み直されて件数が変わっても、送る `seen` は開いたときの値。
-9. `STALE_VIEW` の返事 → 窓が閉じる・文・一覧の読み直し 1 回・見張りは始まらない。
-10. `ok:true` → 帯が `WAITING`・15 秒ごとに `webAppFreeeBankStatus`・`inFlight` の間は重ねて呼ばない。`LOGIN_WAIT` の文・`RUNNING` の数・`overdue` の文・`worker:'STOPPED'` の文。
-11. 終わり: `DONE` → 帯の文・タイマーが止まる・一覧の読み直し。`UNKNOWN_RESULT` → 赤い帯に `open` の行（`<img onerror>` を入れても `textContent` で出る）。`REJECTED` の `code` ごとの文。`NOT_DELIVERED` の文。［閉じる］で帯が消える。
-12. F5: bootstrap の後の一覧に `active`（`RUNNING`）がある → `freee-panel` を開かなくても帯が出て見張りが始まる。
-13. 古い返事を捨てる: 一覧を 2 回続けて呼び、先の返事が後から来ても使わない。別の依頼 ID の状態の返事を捨てる。
-14. 動いている間は［下見］［登録］［全顧客を下見］が押せない。窓で送信中はボタンが押せない（二度押しで呼び出しが 1 回）。
-15. 6 時間で見張りを止めて文を出す。
-16. `FREEE_BANK_START_UNCONFIRMED` → 返った `requestId` で見張りが始まる。
-17. 悪い文字の名前・口座名・`code` が `textContent` で出る。
-18. `crypto.randomUUID` も `getRandomValues` も無い → 窓が開かず文が出る・呼び出し 0。
+6. **`closeFreeeDialog()`**: `d = state.freee.dialog`。無い・`d.sending` なら何もしない。`state.freee.dialog = null` → 窓を閉じる（`close()`、無ければ `removeAttribute('open')`）→ `renderFreeePanel()`。**送ったが返事が分からないまま閉じた**（`d.request !== null && d.message !== ''`）ときだけ `loadFreeeOverview()`（届いていれば一覧の `active` から帯が出る）。成功・`ok:false` の道から閉じるときは `d.message` が空なので読まない（その道は自分で読む）。
 
-変異 `U1`〜`U10`: `configured` でなくてもボタンを出す／`seen` を送る直前の一覧から取る／`count` を残りの合計に置き換えて送る／押し直しで `token` を作り直す／`open ≥ 1` でも［登録］を押せる／`CHECKING` でも押せる／動いている間も押せる／状態の返事の依頼 ID を見ない／`UNKNOWN_RESULT` を `DONE` と同じ帯にする／`innerHTML` で名前を入れる。**今あるテストの期待値は変えない**（`cashui`・`cashonlyui`・`lay`・`kw26`・顧客登録の画面を含む）。
+### 5.8 帯と見張り
+
+1. **`freeeTrack(item)`**:
+   - 今の `active` と同じ `requestId` で `pollTimer` が動いている → `phase`・`code`・`overdue`・`progress`・`worker` だけを写す（`since`・`unconfirmed`・`inFlight` はそのまま。`phase !== 'WAITING'` なら `unconfirmed = false`）→ `renderFreeeBanner()` → 返る。
+   - そうでなければ: 前の `pollTimer` を止める → `state.freee.result = null` → `state.freee.active = {requestId, kind, all, managementId, phase, code: item.code || null, overdue: item.overdue === true, progress: item.progress || null, result: null, worker: item.worker || null, unconfirmed: item.unconfirmed === true, since: Date.now(), inFlight: false, failed: false, stalled: false}` → `pollTimer = setInterval(freeePollTick, FREEE_POLL_MS)` → `renderFreeeBanner()`・`renderFreeePanel()`。
+2. **`freeePollTick()`**:
+
+   ```
+   var a = state.freee.active; if (!a || a.stalled) return;
+   if (Date.now() - a.since > FREEE_POLL_LIMIT_MS) {
+     a.stalled = true; clearInterval(state.freee.pollTimer); state.freee.pollTimer = null;
+     renderFreeeBanner(); renderFreeePanel(); return;
+   }
+   if (a.inFlight) return;
+   a.inFlight = true; var askedId = a.requestId;
+   gasCall('webAppFreeeBankStatus', [askedId]).then(
+     function(reply) { applyFreeeStatus(askedId, reply); },
+     function() { var b = state.freee.active;
+       if (b && b.requestId === askedId) { b.inFlight = false; b.failed = true; renderFreeeBanner(); } });
+   ```
+
+3. **`applyFreeeStatus(askedId, reply)`**:
+   - `a = state.freee.active`。`!a || a.requestId !== askedId` → 捨てる。`a.inFlight = false`。
+   - `reply` が物でない・`reply.phase` が文字列でない → `a.failed = true` → 帯 → 返る。
+   - `typeof reply.requestId === 'string' && reply.requestId !== askedId` → 捨てる（`failed` も変えない）。**`requestId` の無い短い返事**（`{phase:'NONE'}`・`{phase:'UNKNOWN', code}`。§4.9 の 1・3）は、聞いた依頼のものとして扱う。
+   - `a.failed = false`。`reply.phase` が `FREEE_END_PHASES` → `freeeFinish(Object.assign({requestId: a.requestId, kind: a.kind, all: a.all, managementId: a.managementId}, reply, {requestId: a.requestId}), false)`。
+   - それ以外（`FREEE_ACTIVE_PHASES` と知らない `phase`。知らないものは `'UNKNOWN'` として）→ `phase`・`code`・`overdue`・`progress`・`worker` を写す（`result` は写さない）。`phase !== 'WAITING'` なら `a.unconfirmed = false`。→ 帯。
+4. **`freeeFinish(item, fromOverview)`**: `pollTimer` を止めて null → `state.freee.active = null` → `state.freee.result = item` → `renderFreeeBanner()`・`renderFreeePanel()` → `fromOverview` でなければ `loadFreeeOverview()`（件数を新しくする。`current` になるまでは §5.5 の自動の読み直し）。
+5. **`renderFreeeBanner()`**: `freeeConfigured()` でない、または `active` も `result` も無い → 中身を空にして `hidden = true`。ほかは `hidden = false` で `div.freee-banner-item` を 1 つ（`active` があればそれ、無ければ `result`）。クラス: 動いている間は付けない／終わりの `DONE`・`PARTIAL`（下見）・`CLOSED_BY_OPS`・`NONE` は ` done`／ほかの終わり（`PARTIAL`（登録）・`STOPPED`・`UNKNOWN_RESULT`・`FAILED`・`INTERRUPTED`・`REJECTED`・`EXPIRED`・`NOT_DELIVERED`）は ` failed`。文は `span` に `freeePhaseText(item)`。`UNKNOWN_RESULT` で `result.open` があれば文の下に `ul` で 1 行ずつ（`li`。`date`・`amount`・`account` のうち null でないものを空白でつなぐ）。終わりの帯と `stalled` の帯には［閉じる］（`button.freee-banner-close`、文「×」、`aria-label`「閉じる」→ `dismissFreeeResult()`）。`stalled` の帯だけ［読み直す］（→ `loadFreeeOverview()`。一覧に `active` があれば `freeeTrack` が見張りを始め直す＝同じ ID でも `pollTimer` が null なので始め直す）。
+6. **`dismissFreeeResult()`**: `result = null`。`active` が `stalled` なら `active = null`。→ 帯・欄。
+
+### 5.9 第 2 歩のテスト（`test/freee-bank-ui.test.js`、`fbui N`。返事はすべて架空）
+
+書き方は `cash-only-ui.test.js` と同じ（`browserWorld`・`asyncTest` で 1 本ずつ別のプロセス・`tick`）。時計は `browserWorld(responses, {clock: true, now})` と `advance(ms)`（`advance` は全部のタイマーを 1 回ずつ動かす）。`.steps`・`.workspace` の節はテストの中で `Node` を作り `root` に足す。値は架空: 顧問先 `XX9001`〜、UUID は手で書いた形、名前は「架空 一郎」など。日時の期待値は、テストの中で同じく手元の時刻の `Date` から作る（時間帯に頼らない）。
+
+1. `freeeBank` の無い bootstrap（オーナー）と、`freeeBank:{configured:true}` で `isOwner:false`: `nav-freee.hidden === true`・`webAppFreeeBankOverview` の呼び出し 0・`freee-banner` は `hidden` で子なし・`freee-panel` の中に `button` なし。呼び出しの名前の列が、`freeeBank` の鍵の無い同じ返事のときと同じ。
+2. `configured`: `nav-freee` が出る・bootstrap の後に一覧を 1 回だけ呼ぶ（もう 1 回 `bootstrap()` を呼んでも増えない）。`nav-freee` を押すと `freee-panel` が出て、`.workspace`・`.steps`・`mode-switch`・`cash-panel`・`final-wrap` が隠れる・`nav-freee.className === 'active'`・`nav-import.className === ''`。`nav-import` を押すと戻る（`selectedCustomerId`・`cashMode` は元のまま）。「設定」を押すと `freee-panel` が隠れ `settings-panel` が出る（2 つが同時に出ない）。「設定」から `nav-freee` で開くと `settings-panel` が隠れる。
+3. 見張り役の印の 4 つの文と「最後の合図」。`CHECKING` の間は 15 秒ごとに一覧を読み直し、`ALIVE` の返事で止まる。`CHECKING` のままなら 20 回で止まる（21 回目の `advance` で呼び出しが増えない）。欄を閉じると止まる。
+4. 表: 件数・残り（内訳）・理由の文（`no_bank_accounts`・`not_in_freee`・知らないコード）・札「クレカ」（`state.customers` にあり現金だけでないときだけ）・選んでいる顧客の行が一番上で `freee-row-selected`・`open ≥ 1` の赤い帯と［登録］が押せない・`remaining` が null の行は「—」で押せない・`lastRun`・止める 1 以上の「（freee で手で処理）」。
+5. 押せる条件を 1 つずつ（ほかは全部そろえた状態から 1 つだけ崩す）: `CHECKING`／`STOPPED`／`CLOCK_SKEW`／`worker.busy`／動いている依頼あり／`current` でない／`plan.state` が `failed`／残り 0／`JOURNALS_UNREADABLE`（［登録］は押せず、［下見］［全顧客を下見］は押せる）／一覧の失敗（`problem`）。それぞれ理由の文が `title` に出る。
+6. 登録の窓: 名前・下見の日時・内訳・既定の件数＝残りの合計。件数を 3 にして［登録する］→ `webAppFreeeBankStart` の引数がちょうど `{kind:'run', token, managementId, count:3, seen:{planId, sha256, keep, karibarai, epoch, seq}}`（鍵の数も見る）・`seen` は窓を開いたときの 6 つ。件数が `0`・残り+1・空・`2.5`・`-1`・`abc` のとき押せない。下見の窓（全顧客・1 顧客）の引数はちょうど `{kind:'plan', token, all, managementId}`（全顧客は `all:true`・`managementId:null`）。
+7. `token`: 窓を開くたびに違う（UUID の形）。呼び出しが失敗（`Error`）した後の押し直しは**同じ `token`・同じ `count`**（件数の欄は押せない・欄の値を変えても送る値は同じ）。窓を閉じて開き直すと新しい `token`。
+8. 窓を開いた後に一覧が読み直されて件数・`seq` が変わっても、送る `seen` は開いたときの値。
+9. `STALE_VIEW`・`CUSTOMERS_NOT_CURRENT`・`BAD_COUNT` → 窓が閉じる・`stale` の文・一覧の読み直し 1 回・見張りは始まらない（`webAppFreeeBankStatus` 0）。
+10. `ok:true` → 帯が `WAITING` の文・15 秒ごとに `webAppFreeeBankStatus`（引数は依頼 ID）・返事を待っている間（`defer`）は `advance` しても重ねて呼ばない。`LOGIN_WAIT` の文・`RUNNING` の数（下見と登録）・`overdue` の文・`worker:'STOPPED'` の文。`duplicate:true` も同じに見張る。
+11. 終わり: `DONE`（登録・下見）→ 帯の文・タイマーが止まる（`intervals` から消える）・一覧の読み直し 1 回。`PARTIAL`（登録・下見）・`STOPPED`・`FAILED`（`LOGIN_TIMEOUT`・`CHILD_X`）・`INTERRUPTED`・`EXPIRED` の文。`UNKNOWN_RESULT` → `.failed` の帯に `open` の行（`<img src=x onerror=…>` の口座名がそのまま文字で出る）。`REJECTED` の `code` ごとの文（`LOCKED`・`PROFILE_BUSY`・`PLAN_NOT_CURRENT`・知らないコード）と「登録は始まっていません」。`NOT_DELIVERED` の文。［閉じる］で帯が消える。
+12. F5: bootstrap の後の一覧に `active`（`RUNNING`）→ `freee-panel` を開かなくても帯が出て見張りが始まる。一覧の `active` が終わりの状態（`DONE`）→ 帯に結果・見張りは始まらない・一覧の読み直しは増えない。
+13. 古い返事を捨てる: 一覧を 2 回続けて呼び（`defer`）、先の返事が後から来ても使わない。状態の返事の `requestId` が違えば捨てる（帯が変わらない）。
+14. 動いている間は［下見］［登録］［全顧客を下見］が押せない。窓で送信中（`defer`）は［登録する］［やめる］が押せない・もう 1 回押しても呼び出しは 1 回・`cancel`（Esc）で閉じない（`preventDefault` が呼ばれる）・`nav-import` を押しても欄が閉じない。
+15. 6 時間（`FREEE_POLL_LIMIT_MS` を超える `advance`）で見張りを止めて `stalled` の文を出す。帯の［読み直す］で一覧を読み、`active` があれば見張りが始め直す。［閉じる］で帯が消える。
+16. `FREEE_BANK_START_UNCONFIRMED`（`requestId` つき）→ 窓が閉じる・返った `requestId` で見張りが始まる・帯は `unconfirmed` の文（「確かめられませんでした」を含み、「送りました」を含まない）。状態が `RECEIVED` になると普通の文に変わる。`NOT_DELIVERED` で「依頼は届きませんでした」。**作る呼び出しが失敗したとき（ファイルが無い）も、サーバーの返事はこの形**なので、画面は同じに振る舞う（この 1 本で両方を表す）。
+17. 悪い文字（`<img src=x onerror=…>`）の名前・口座名・`code` が文字のまま出る。`Node` の `innerHTML`・`outerHTML`・`innerText` に代入すると落ちる偽物を `phase9-format-registration.test.js` の流儀で入れて、欄・帯・窓を描く。
+18. `crypto` が無い（`{crypto: null}`）・`randomUUID` も `getRandomValues` も無い物 → 窓が開かず `noCrypto` の文・`webAppFreeeBankStart` の呼び出し 0。`randomUUID` が無く `getRandomValues` だけ → UUID の形の `token`（15 文字目が `4`）。
+19. 状態の返事の形: `{phase:'NONE'}`（`requestId` なし）→ 終わり「この依頼は閉じられました」。`{phase:'UNKNOWN', code:'FREEE_BANK_NOT_READY'}` → 見張りを続ける（「状態を確かめています…」）。返事が `null`・`'x'` → `failed` の文・見張りは続く。呼び出しの失敗 → 「状態を確かめられませんでした。続けて確かめます」・次の回も聞く。
+20. `REQUEST_ACTIVE`（`ok:false`）→ 窓が閉じる・「ほかの依頼が動いています」の文・一覧の読み直し 1 回。その一覧に `active` があれば帯が出る。
+21. 失敗の後の［やめる］: 1 回送って `Error` → ［やめる］→ 一覧の読み直し 1 回。送る前の［やめる］→ 読み直し 0。
+22. ナビ: 顧客登録の呼び出しの最中（`registrationLocked`）は `nav-freee.disabled === true`。取込の最中（`isMutationBusy`）は押しても開かない。
+23. 今の画面の式: `freeeOpen:false` で、`settingsOpen`（true・false）×「現金を選んだ顧客あり／なし」の 4 つの組み合わせで、`applyViewMode()` の後の `.steps`・`.workspace`・`final-wrap`・`cash-panel`・`mode-switch` の `hidden` が、版 1.1 の式（§5.4 の 3 から `freee` を外したもの）と同じ。
+
+**変異**（入れて回し、赤になるテストを記録して戻す。戻した後に `false &&`・`true ||`・`// U` などが本体に残っていないことを grep で確かめる）: `U1` `configured` でなくてもボタンを出す／`U2` `seen` を送る直前の一覧から取る／`U3` `count` を残りの合計に置き換えて送る／`U4` 押し直しで `token` を作り直す／`U5` `open ≥ 1` でも［登録］を押せる／`U6` `CHECKING` でも押せる／`U7` 動いている間も押せる／`U8` 状態の返事の依頼 ID を見ない／`U9` `UNKNOWN_RESULT` を `DONE` と同じ帯にする／`U10` 名前を `textContent` でなく HTML として入れる（今あるテストも赤になる＝想定どおり）／`U11` 押し直しで件数の欄を読み直して `request` を作り直す／`U12` `FREEE_BANK_START_UNCONFIRMED` を失敗として見張らない／`U13` 送信中でも窓を閉じられる／`U14` 一覧を bootstrap のたびに読む／`U15` 6 時間の上限を外す。
+
+### 5.10 文（`TEXT.freeeBank`。`TEXT` の中に `Object.freeze` で足す）
+
+この表の文をそのまま使う（`{…}` は入れる値）。
+
+**`worker`**: `ALIVE`「見張り役: 動いています」／`CHECKING`「見張り役: 確かめ中です（30 秒ほどかかります）」／`STOPPED`「見張り役: 止まっています。このパソコンが起動していて、Google ドライブの同期が動いているか確かめてください」／`CLOCK_SKEW`「見張り役のパソコンの時計がずれています。依頼は出せません」／`lastSeen(clock)`「（最後の合図 {clock}）」。
+
+**`customers`**: `MISSING`「まだ下見がありません。［全顧客を下見］から始めてください」／`UNREADABLE`「件数のまとめを読めませんでした。しばらくして［読み直す］を押してください」／`JOURNALS_UNREADABLE`「登録の記録が読めないため、登録はできません（下見はできます）。Claude に知らせてください」／`notCurrent`「前の依頼の結果を、まとめに反映しているところです…」／`busy`「見張り役は別の作業中です」／`loading`「読み込んでいます…」／`empty`「表に出す顧問先がありません」。
+
+**`why`**（押せない理由）: `notLoaded`「一覧を読めていません。［読み直す］を押してください」／`loading`「読み込んでいます…」／`active`「依頼が動いています。終わるまで待ってください」／`sending`「依頼を送っています…」／`busy`「見張り役は別の作業中です」／`journals`「登録の記録が読めないため、登録はできません」／`notCurrent`「前の依頼の結果を反映しているところです」／`notPlanned`「下見が済んでいません」／`open`「結果が分からない行があります」／`nothing`「登録する行が残っていません」。
+
+**`reason`**（`plan.reasonCode`）: `no_bank_accounts`「口座の連携なし」／`not_in_freee`「freee に見つかりません」／そのほか「下見できませんでした（{code}）」（null なら「下見できませんでした」）。
+
+**表の文**: 札「クレカ」／止める「（freee で手で処理）」／見つからなかった行「（freee で手で登録した行など）」／無い値「—」／残りの内訳「（そのまま {keep}・仮払金 {karibarai}）」／最後の登録「・{n} 件」／`openWarning(n)`「結果が分からない行が {n} 件あります。freee で確かめてください（確かめた後の片付けは Claude に頼んでください）」。
+
+**`dialog`**: 上の §5.7 の 3 の文。`uncertain(kind)`「送れたか分かりません。もう一度［{登録する|下見する}］を押してください（同じ依頼として扱われ、二重にはなりません）」。
+
+**ほか**: `noCrypto`「このブラウザでは使えません（安全な乱数を作れません）」／`stale`「表示が古くなっていました。件数を読み直しました。もう一度確かめてください」／`overviewFailed`「口座明細の一覧を読めませんでした: 」／`activeUnreadable`「動いている依頼の状態を読めませんでした。［読み直す］を押してください」。
+
+**帯（`freeePhaseText(item)`。頭に「口座明細: 」）**。`{対象}` は `freeeCustomerLabel(item.managementId)`（全顧客の下見は「全顧客」）。`r` は `item.result`（null なら括弧の数を出さない）。`{コードの文}` は `freeeCodeText(item.code)`（空なら括弧ごと出さない）。
+
+| `phase` | 文 |
+|---|---|
+| `WAITING` | 依頼を送りました。見張り役が受け取るのを待っています… |
+| `WAITING`（`unconfirmed`） | 依頼が書けたかどうか確かめられませんでした。書けていれば見張り役が受け取り、このまま進みます。書けていなければ 12 分ほどで「依頼は届きませんでした」と出ます（それまで次の依頼は出せません） |
+| `RECEIVED` | 受け取りました。始めています… |
+| `LOGIN_WAIT` | このパソコンに開いた freee の窓でログインしてください（10 分で時間切れになります） |
+| `RUNNING`（下見） | {対象}を下見しています（{companiesDone}/{companiesTotal} 社）※ `progress` が無ければ括弧を出さない |
+| `RUNNING`（登録） | {対象}を登録しています（{pressed}/{maxRows} 件）。freee の窓を触らないでください ※ 同じ |
+| `UNKNOWN` | 状態を確かめています… |
+| 動いている間の足し | `overdue` →「。長くかかっています。freee の窓が止まっていないか見てください」／`worker === 'STOPPED'` →「。見張り役が止まっています」／`failed` →「。状態を確かめられませんでした。続けて確かめます」 |
+| `stalled` | 長い間、状態が変わりません。［読み直す］を押してください |
+| `DONE`（登録） | {対象}の登録が終わりました（登録 {r.registered} 件） |
+| `DONE`（下見） | {対象}の下見が終わりました（{r.companies.done} 社） |
+| `PARTIAL`（登録） | {対象}の登録は一部だけ終わりました（登録 {registered} 件・見つからなかった行 {notFound} 件・未実行 {notRun} 件） |
+| `PARTIAL`（下見） | 下見が終わりました。読めなかった顧問先があります（完了 {done}・停止 {stopped}・失敗 {failed}・freee に無い {notInFreee}） |
+| `STOPPED` | {対象}の登録を止めました（登録 {registered} 件）（{コードの文}） |
+| `UNKNOWN_RESULT` | 結果が分からない行があります。freee で確かめてください（確かめて片付けるまで、{対象}は登録できません） |
+| `FAILED`・`INTERRUPTED` | できませんでした（{コードの文}）。登録のときは続けて「登録の途中だった場合は、表の「残り」で進みを確かめてください」 |
+| `REJECTED` | 見張り役が依頼を受けませんでした（{コードの文}）。登録は始まっていません |
+| `EXPIRED`・`NOT_DELIVERED` | 依頼は届きませんでした（登録は始まっていません）。見張り役とドライブの同期を確かめて、やり直してください |
+| `CLOSED_BY_OPS`・`NONE` | この依頼は閉じられました |
+
+**`codes`**（`freeeCodeText(code, detail)`。表に無いコードは「コード: {code}」、`CHILD_` で始まるものは「登録のプログラムが断りました（コード: {code}）」、null は `''`）:
+
+- サーバー（§4.13）: `BAD_REQUEST`「依頼の形が正しくありませんでした。画面を開き直してください」／`FREEE_BANK_NOT_READY`「口座明細の準備が済んでいません。Claude に知らせてください。」＋`detail.missing` があれば「足りないもの: 」と `missing` の文を「・」でつなぐ／`FREEE_BANK_STATE_INVALID`「依頼の控えを読めません。Claude に知らせてください」／`REQUEST_ACTIVE`「ほかの依頼が動いています。終わるまで待ってください」／`WORKER_NOT_ALIVE`「見張り役が動いていることを確かめられませんでした。［読み直す］で印を確かめてください」／`WORKER_BUSY`「見張り役は別の作業中です。終わってから出してください」／`CUSTOMERS_UNREADABLE`「件数のまとめを読めませんでした。しばらくしてやり直してください」／`UNKNOWN_CUSTOMER`「この顧問先は見張り役の一覧にありません。先に全顧客の下見をしてください」／`JOURNALS_UNREADABLE`「登録の記録が読めないため、登録はできません。Claude に知らせてください」／`NOT_PLANNED`「この顧問先は下見が済んでいません。先に［下見］をしてください」／`OPEN_RECORD`「結果が分からない行があります。freee で確かめてください（確かめた後の片付けは Claude に頼んでください）」／`FREEE_BANK_WRITE_FAILED`「依頼を書けませんでした（登録は始まっていません）。しばらくしてやり直してください」。
+- 見張り役（設計書 §5・§13.2）: `UNREADABLE`「依頼のファイルを読めませんでした」／`BAD_FORMAT`・`UNKNOWN_KIND`「依頼の形が違いました」／`BUSY`「見張り役が別の作業中でした」／`LOCKED`「前の実行の片付けが要ります。Claude に知らせてください」／`PROFILE_BUSY`「freee の専用の窓が開いたままです。閉じてからやり直してください」／`PLAN_NOT_FOUND`・`PLAN_NOT_CURRENT`・`PLAN_HASH_MISMATCH`・`CUSTOMER_NOT_IN_PLAN`・`MAX_ROWS_TOO_LARGE`・`PLAN_UNUSABLE`「下見をやり直してください」／`JOURNAL_UNREADABLE`「登録の記録が読めません。Claude に知らせてください」／`LOGIN_TIMEOUT`「ログインが時間切れでした」／`SPAWN_FAILED`「登録のプログラムを起動できませんでした」／`NO_SUMMARY`・`SUMMARY_MISMATCH`「結果のまとめを確かめられませんでした。Claude に知らせてください」／`CHILD_FATAL`「途中で止まりました」／`STOP_FILE`「止める合図で止めました」（`OPEN_RECORD` はサーバーと同じ文）。
+- `missing` の文: `QUEUE_FOLDER`「受け渡しフォルダの設定」／`WORKER_ID`「見張り役の ID の設定」／`OWNER`「オーナーのメールアドレス」／`QUEUE_NOT_IN_ROOT`「受け渡しフォルダがマイドライブの直下にありません」／`QUEUE_NOT_PRIVATE`「受け渡しフォルダが共有されています」／`QUEUE_SUBFOLDERS`「受け渡しフォルダの中のフォルダ」／`WORKER_FOLDERS`「見張り役がまだ 1 回も動いていません」／そのほかはコードのまま。
 
 ## 6. 実装の順と、入れるまでの手順
 
@@ -528,6 +808,11 @@ FREEE_POLL_MS = 15000;  FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;  FREEE_REFRESH_MA
 11. 見張りの上限は 6 時間（全顧客の下見は長くて 3 時間で見張り役が止める。登録は 2 時間で `overdue`）。
 12. 終わった依頼の掃除（90 日）と、詰まった控えを閉じる運用関数を第 1 歩に入れる。
 13. 結果が分からない行の日付・金額・口座名は画面にだけ出し、監査には件数だけを書く。
+14. （版 1.2）確認の窓で呼び出しが失敗した後の押し直しは、1 回目と**同じ依頼**（印も件数も同じ）を送る。件数を変えたいときは窓を閉じて開き直す（新しい印になる。1 回目が届いていれば、サーバーが `REQUEST_ACTIVE` で断る）。同じ印で件数だけ違う依頼を送ると、1 回目が届いていたときに「前の依頼 ID」が返り、画面の件数と実際の件数が食い違うため。
+15. （版 1.2）`FREEE_BANK_START_UNCONFIRMED` の帯の文は「書けたかどうか確かめられませんでした」とし、「送りました」とは書かない。作る呼び出しが本当に失敗したとき（ファイルが無い）もサーバーは同じ返事を返す（§4.8 の 13）ので、どちらでも正しい文にする。届いていなければ 12 分ほどで「依頼は届きませんでした」になる。
+16. （版 1.2）状態の返事に依頼 ID の無い短い形（`{phase:'NONE'}`・控えやフォルダが読めないときの `{phase:'UNKNOWN', code}`）は、画面が聞いた依頼のものとして扱う。依頼 ID がある返事は、聞いた ID と違えば捨てる。
+17. （版 1.2）一覧を読むのは、最初の bootstrap の後・欄を開いたとき・［読み直す］・依頼の終わり・依頼を断られたとき・自動の読み直し（欄が開いている間だけ・多くて 20 回）。bootstrap は登録の後にも呼ばれるが、そのたびには読まない（Drive を読む回数を増やさない）。
+18. （版 1.2）欄を閉じても、読み込み中の一覧の返事は捨てない（帯と見張りに使う）。帯と見張りは、どの画面でも続く。
 
 ## 9. 直さず記録するもの（先に分かっている弱さ）
 
@@ -547,7 +832,7 @@ FREEE_POLL_MS = 15000;  FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;  FREEE_REFRESH_MA
 ## 10. 変えてよいファイル（まとめ）
 
 - 第 1 歩: 新しい `src/68_FreeeBank.gs`・`src/80_WebApp.gs`（§4.11 だけ）・`test/freee-bank.test.js`・`test/gas-stubs.js`・`test/gas-harness.js`（足すだけ）・`test/webapp-settings-load.test.js`（`wsl 5` の数字だけ）
-- 第 2 歩: `src/81_WebAppUi.html`・`test/freee-bank-ui.test.js`・`test/kw26-ui-helpers.js`（足すだけ）
+- 第 2 歩: `src/81_WebAppUi.html`・`test/freee-bank-ui.test.js`・`test/kw26-ui-helpers.js`（足すだけ。§5.1 の 3 つ）
 - 触らない: `02`・`03`・`06`・`59`・`62`・`65`〜`67`・`10`〜`58`・`70`・`71`・`appsscript.json`・直下の `src/`（ジョブ）・別プロジェクト `freee自動登録`
 
 ## 11. 利用者に確かめること
