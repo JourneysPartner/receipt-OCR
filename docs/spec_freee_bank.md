@@ -570,4 +570,5 @@ FREEE_POLL_MS = 15000;  FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;  FREEE_REFRESH_MA
 - 残っている小さいもの（記録だけ）: `fb 9d` の前半（キャッシュの読みが投げる）は、覚えを空にする行が無くても緑（後半の書きが投げる方で守っている）。
 - **main への取り込み（2026-12-11 夜）**: 利用者の了解でブランチへ main を merge（`aeaf7c0`）→ main を ff。main で全テスト 2730/2730（`fb` 59 本緑）。
 - **本番（2026-12-11 20:23）**: 利用者の指示で `clasp push`＝**gas-push-171**（反映の前の本番＝gas-push-170 で 67/67 一致、後の本番＝HEAD で 68/68 一致。`appsscript.json` は変わらず＝再認可なし）。1 回目の push は通信の失敗（`request to https://script.googleapis.com/... failed, reason:`。理由の表示なし）で終わったが、直後の pull で本番が gas-push-170 のままと確かめてから、やり直して通った。タグは手元だけ。
-- **まだしていないこと**: `opsFreeeBankPrepare`（見るだけ → 「書いてよい」→ 書く）・`opsFreeeBankCheck`・GitHub への push。どれも利用者の了解を得てから。
+- **準備の見るだけ（2026-12-11 夜）**: 利用者の了解で `opsFreeeBankPrepare('<フォルダの名前>', '<見張り役の ID>')`（値は手元の設定からその場で渡した）→ `{ok:true, missing:[], action:'SET'}`。これで §9 の 11 の 4 点のうち 2 点が本物の GAS で分かった: 共有していないマイドライブのフォルダで `getSharingPermission()` は `NONE`・`getEditors()` に持ち主は入らない（どちらかが違えば `QUEUE_NOT_PRIVATE` だった）。残りの 2 点（`google.script.run` の null・作った直後の `getFilesByName`）は第 2 歩の試しで分かる。
+- **まだしていないこと**: `opsFreeeBankPrepare(..., true)`（利用者の「書いてよい」の後）・`opsFreeeBankCheck`・GitHub への push。
