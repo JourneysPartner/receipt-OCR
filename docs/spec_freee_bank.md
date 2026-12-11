@@ -568,4 +568,6 @@ FREEE_POLL_MS = 15000;  FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;  FREEE_REFRESH_MA
   3. 見張り役の ID は 1 つの依頼の中で 1 回だけ読む（§4.8 の 14）。`isTrashed()` が投げたら「読めない」。終わりの監査は依頼と理由ごとに 1 回。
 - 再監査の後に入れた Low 4 つ（5 回目）は、変えた行と関係するテストの確かめだけ（共通の決まりどおり、再々監査はしていない）。
 - 残っている小さいもの（記録だけ）: `fb 9d` の前半（キャッシュの読みが投げる）は、覚えを空にする行が無くても緑（後半の書きが投げる方で守っている）。
-- **まだしていないこと**: main への取り込み・main での全テスト・`clasp push`・`opsFreeeBankPrepare`。どれも利用者の了解を得てから。
+- **main への取り込み（2026-12-11 夜）**: 利用者の了解でブランチへ main を merge（`aeaf7c0`）→ main を ff。main で全テスト 2730/2730（`fb` 59 本緑）。
+- **本番（2026-12-11 20:23）**: 利用者の指示で `clasp push`＝**gas-push-171**（反映の前の本番＝gas-push-170 で 67/67 一致、後の本番＝HEAD で 68/68 一致。`appsscript.json` は変わらず＝再認可なし）。1 回目の push は通信の失敗（`request to https://script.googleapis.com/... failed, reason:`。理由の表示なし）で終わったが、直後の pull で本番が gas-push-170 のままと確かめてから、やり直して通った。タグは手元だけ。
+- **まだしていないこと**: `opsFreeeBankPrepare`（見るだけ → 「書いてよい」→ 書く）・`opsFreeeBankCheck`・GitHub への push。どれも利用者の了解を得てから。
