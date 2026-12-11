@@ -1,0 +1,544 @@
+# 口座明細（freee）を「取込・記帳」の画面に統合する（段階 C・画面の側） 仕様・設計
+
+版 1.0（2026-12-11。**利用者が了解した**＝§11。中身は案 0.1 のまま）。
+
+元の設計書は、手元専用の別プロジェクト `freee自動登録` の `docs/05-統合の設計書案.md`（版 0.7。以下「設計書」）。**設計書の §4〜§6 が 2 つのプロジェクトの間の約束**で、この文書はその約束の画面の側（設計書 §8・G1〜G11）を、関数・処理の順・テストまで具体にしたもの。食い違えば設計書の §4〜§6 が勝つ（食い違いを見つけたら実装を止めて報告する）。
+
+対象は `クレカ明細自動仕訳/src/`（GAS）だけ。ジョブ（直下の `src/`、Python）は変えない。見張り役（このパソコンで動く別プロジェクトのプログラム）も変えない。
+
+リスク: **高**（依頼ファイル 1 つが、freee の会計データへの本物の登録を始める。送る・送らないの判断、二重の依頼の防止、認可、古い表示での了解）。監査は Opus 5.5 xhigh。
+
+**このリポジトリは公開。次のものを、この文書・コード・テスト・依頼書・コミットに書かない**: freee の画面を操作するコード（セレクタ・手順・URL）／受け渡しフォルダの ID／見張り役の ID／顧客名・事業所名・口座名・金額。テストの値はすべて架空。行番号でなく関数名で指す。
+
+---
+
+## 1. 目的と、変えないもの
+
+### 1.1 この段がすること
+
+1. 「取込・記帳」の画面に **「口座明細（freee）」の画面**を足す。オーナーだけが使える。
+2. その画面から、見張り役に **下見（全顧客／1 顧客）** と **登録（1 顧客・多くて N 件）** を頼む。頼み方は、受け渡しフォルダ（オーナーのマイドライブ）の `requests/` に依頼ファイルを 1 つ書くことだけ。
+3. 見張り役が書いた 3 種類のファイル（状態 `status/<依頼ID>.json`・顧客ごとのまとめ `state/<見張り役ID>/customers.json`・合図 `worker/<見張り役ID>/heartbeat.json`）を読んで、件数・進み具合・結果・見張り役が動いているかを出す。
+4. 登録は、**確認の窓で［登録する］を押したときだけ**依頼を出す（設計書 §11 の 3＝利用者の決定）。
+
+### 1.2 変えないもの・しないこと
+
+- クレカ・現金の取込・要確認・登録・freee 取込用ファイルの動き。**今あるテストの期待値は §4.15 の 1 本を除いて変えない**（G9）。
+- 2 つのスクリプトプロパティ（§4.2）が入っていない間は、画面もサーバーの返事も**今と全く同じ**（`webAppBootstrap` に鍵を足さない・入口のボタンを出さない）。
+- GAS から freee へは 1 回も通信しない（`68_FreeeBank.gs` は `UrlFetchApp` を使わない）。
+- 見張り役が書くファイル（`status/`・`state/`・`worker/`）を、画面は**書かない・消さない・名前を変えない**（§4.12 の掃除だけが、終わった依頼の `requests/`・`status/` をごみ箱へ入れる）。
+- この段でしないこと（設計書 §10 の D）: 結果が分からない行を画面から閉じる（`resolve`）／残ったロックの片付け（`unlock`）／途中で止める（`cancel`）／登録後の自動の確かめ／複数の顧客を続けて登録／スタッフの利用（K-W1）。
+
+## 2. 全体の形
+
+```
+画面（81_WebAppUi.html）                 サーバー（68_FreeeBank.gs）                受け渡しフォルダ（Drive）
+［口座明細(freee)］を開く ─ webAppFreeeBankOverview ─→ 準備・合図・まとめ・動いている依頼を読む ←─ heartbeat.json / customers.json
+［下見］［登録］→ 確認の窓 ─ webAppFreeeBankStart ──→ ロック → 見ていた値と比べる → 監査 →
+                                                      控え（プロパティ）→ 依頼ファイルを 1 回だけ作る ─→ requests/<依頼ID>.json
+15 秒ごと ─────── webAppFreeeBankStatus ─→ 状態を読む（Sheets API なし）            ←─ status/<依頼ID>.json
+                                                      終わり → 監査 → 控えを空に
+```
+
+- 「動いている依頼」は多くて 1 つ。その控えはスクリプトプロパティ `FREEE_BANK_STATE_V1`（§4.3）に持つ。**マスターに新しいタブは作らない**（設計書 §12）。
+- 件数・予定表 ID・ハッシュの正本は、見張り役の `customers.json`。画面はそれを写して見せ、依頼を出す直前にサーバーが読み直して比べる（G1）。
+
+## 3. 安全の条件（すべてテストで確かめる）
+
+設計書 §6.2 の G1〜G11 をそのまま守る。番号は設計書と同じ。この文書で具体にした点だけを書く。
+
+| 番号 | 条件（この文書での形） |
+|---|---|
+| G1 | 依頼を出せるのはオーナーだけ（`authorizeOwner`）。`run` は、画面が確認の窓に出していた値（予定表 ID・ハッシュ・残り 2 つ・`customers.json` の `epoch` と `seq`）と押す件数 N を送る。サーバーはロックの中で `customers.json` を読み直し、**6 つ全部が同じ**で 1 ≤ N ≤ 残りの合計のときだけ依頼を書く。依頼の `planId`・`planSha256` はサーバーが読んだ値、**`maxRows` は N そのまま**。1 つでも違えば `STALE_VIEW` |
+| G2 | 監査を先に書く。書けなければ控えも依頼ファイルも作らない（`REQUIRED_LOG_WRITE_FAILED`） |
+| G3 | 見張り役が `ALIVE`（§4.6）でなければ依頼を出さない。「確かめ中」でも出さない |
+| G4 | 控えに終わっていない依頼があれば新しい依頼を出さない。確かめ・控え・ファイルの作成は 1 つの `withScriptLock_` の中 |
+| G5 | 依頼には画面が作る 1 回限りの印（`token`）が要る。同じ印の押し直し・再送は、新しい依頼を作らず前の依頼 ID を返す（下見にも当てる） |
+| G6 | 受け渡しフォルダが「マイドライブの直下・ごみ箱でない・共有なし・持ち主がオーナー本人」でなければ準備ができていないとして止める。依頼を出すたびに、ロックの中で受け渡しフォルダと `requests/` を確かめ直す |
+| G7 | 状態を聞く入口は、終わっていない間は Sheets API を 1 回も呼ばない（Drive・プロパティ・キャッシュだけ）。終わりを見つけた 1 回だけ監査を書く |
+| G8 | 読めない・壊れている・知らない項目がある・型が違う・前に見たものより古いファイルは「まだ分からない」（`UNKNOWN`）。勝手に「済んだ」にも「届かなかった」にもしない |
+| G9 | クレカ・現金の関数とその外への呼び出しは今と同じ。プロパティが無ければ `webAppBootstrap` の返事は今と同じ |
+| G10 | 返す値・監査・ログ・例外に出すのは設計書 §4 の項目だけ。フォルダ ID・見張り役の ID・メールアドレスを出さない。事業所名と、結果が分からない行の日付・金額・口座名は**画面にだけ**出す（監査・ログに書かない） |
+| G11 | 拾われなかった依頼を画面の側で閉じるのは、(a) 状態のファイルが**無い**（読めない、ではない）(b) 合図が正しく読めて見張り役の ID が合う (c) 合図の `writtenAt` ≥ 依頼の `createdAt`+12 分 (d) 合図の `busy` が null (e) 合図の `recent` にその依頼が無い、の全部のときだけ |
+| F1 | **依頼ファイルを作る呼び出し（`createFile`）は 1 つの依頼につき 1 回だけ。** 例外・時間切れのどれでも作り直さない・書き直さない（届いていれば 2 つ目になる）。作った後は中身を変えない |
+| F2 | 依頼ファイルの中身は設計書 §4.2 の 10 個の鍵ちょうど・その順・4,096 バイト以下。画面から来た文字列をファイルの名前やパスに使わない（名前はサーバーが作った UUID だけ） |
+| F3 | 控え（プロパティ）が読めない・形が違うときは、依頼を出さない（`FREEE_BANK_STATE_INVALID`）。自動で作り直さない |
+| F4 | `customers.json` の `journals` が `unreadable`・その顧客の `open` が 1 以上・`plan.state` が `done` でない・`basedOnRequestId` が §4.7 の「今のもの」でない、のどれかなら `run` を出さない |
+| F5 | 終わりの監査が書けなければ控えを空にしない（次の依頼は出せないまま。次の問い合わせでやり直す） |
+
+## 4. 第 1 歩: サーバー（GAS）
+
+### 4.1 変えるファイル
+
+- **新しい** `src/68_FreeeBank.gs`（この段の本体。全部ここに置く）。
+- `src/80_WebApp.gs`: §4.11 の 2 つだけ（入口 3 つを足す・`webAppBootstrap` に条件つきで鍵を 1 つ足す）。
+- テスト: 新しい `test/freee-bank.test.js`（`fb N`）／`test/gas-stubs.js`・`test/gas-harness.js`（**足すだけ**。§4.14 の偽物）／`test/webapp-settings-load.test.js` の `wsl 5`（§4.15）。`run-tests.js` は `*.test.js` を自分で拾うので変えない。
+- **触らない**: `81_WebAppUi.html`（第 2 歩）・`06_ErrorCatalog.gs`（コードは返事の `code` と画面の文の表で扱い、カタログに足さない）・`62_AuditLog.gs`・`03_Authorization.gs`・`65`〜`67`・`appsscript.json`（スコープは今ある `drive` で足りる。`CacheService`・`PropertiesService` はスコープ不要）・ジョブ。
+
+### 4.2 定数
+
+```
+FREEE_BANK_PROPERTIES_ = {QUEUE_FOLDER: 'FREEE_BANK_QUEUE_FOLDER_ID', WORKER_ID: 'FREEE_BANK_WORKER_ID',
+                          STATE: 'FREEE_BANK_STATE_V1'}
+FREEE_BANK_FOLDER_ID_PATTERN_ = /^[A-Za-z0-9_-]{10,100}$/
+FREEE_BANK_UUID_PATTERN_      = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+FREEE_BANK_MANAGEMENT_ID_PATTERN_ = /^[A-Z]{2}[0-9]{4}$/
+FREEE_BANK_PLAN_ID_PATTERN_   = /^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{4}$/
+FREEE_BANK_SHA256_PATTERN_    = /^[0-9a-f]{64}$/
+FREEE_BANK_ISO_PATTERN_       = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/
+FREEE_BANK_CODE_PATTERN_      = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
+FREEE_BANK_DIR_NAMES_   = ['requests', 'status', 'state', 'worker']
+FREEE_BANK_STATES_      = ['RECEIVED','LOGIN_WAIT','RUNNING','DONE','PARTIAL','STOPPED','UNKNOWN_RESULT',
+                           'FAILED','INTERRUPTED','REJECTED','EXPIRED']
+FREEE_BANK_END_STATES_  = ['DONE','PARTIAL','STOPPED','UNKNOWN_RESULT','FAILED','INTERRUPTED','REJECTED','EXPIRED']
+FREEE_BANK_MAX_BYTES_   = {request: 4096, status: 262144, customers: 1048576, heartbeat: 65536}
+FREEE_BANK_MAX_SAME_NAME_ = 10          // 同じ名前のファイルをこれより多く見たら「読めない」
+FREEE_BANK_MAX_CUSTOMERS_ = 500; FREEE_BANK_MAX_OPEN_ROWS_ = 200; FREEE_BANK_MAX_RECENT_ = 50
+FREEE_BANK_HEARTBEAT_MAX_AGE_MS_ = 180000   // 合図の古さの上限（設計書 §4.5 の (b)。3 分）
+FREEE_BANK_OBSERVE_WINDOW_MS_    = 180000   // 違う seq を 2 回、3 分以内（同 (a)）
+FREEE_BANK_FUTURE_TOLERANCE_MS_  = 120000   // 時計のずれ（2 分）
+FREEE_BANK_CLOSE_AFTER_MS_       = 720000   // G11 の 12 分（期限 10 分+ずれ 2 分）
+FREEE_BANK_RECENT_KEEP_          = 20       // 控えに残す直近の依頼
+FREEE_BANK_CACHE_ = {DIRS: 'FREEE_BANK_DIRS_V1_', HEARTBEAT: 'FREEE_BANK_HB_V1_', SEEN: 'FREEE_BANK_SEEN_V1_'}
+FREEE_BANK_CACHE_SECONDS_ = {DIRS: 600, HEARTBEAT: 600, SEEN: 21600}
+FREEE_BANK_OPERATION_ = {OVERVIEW: 'WEBAPP:口座明細の一覧', START: 'WEBAPP:口座明細の依頼',
+                         STATUS: 'WEBAPP:口座明細の状態', PREPARE_OPS: 'OPS:口座明細の準備',
+                         CHECK_OPS: 'OPS:口座明細の確かめ', CLOSE_OPS: 'OPS:口座明細の依頼を閉じる',
+                         SWEEP_OPS: 'OPS:口座明細の掃除'}
+```
+
+時刻はすべて `apiClockNow_()`（ミリ秒）から取る（テストが時計を差し替えられる）。依頼の `createdAt` は `new Date(apiClockNow_()).toISOString()`（見張り役は、この形にちょうど戻る文字列だけ受ける。`nowIso_()` の `+09:00` の形は使わない）。
+
+### 4.3 控え（スクリプトプロパティ `FREEE_BANK_STATE_V1`）
+
+```json
+{ "v": 1,
+  "active": null,
+  "lastWorkerEnded": null,
+  "recent": [ { "token": "<UUID>", "requestId": "<UUID>", "kind": "run", "createdAt": "<ISO>", "closed": "WORKER" } ] }
+```
+
+- `active`（動いている依頼。無ければ null）: `{requestId, token, kind, all, managementId, planId, maxRows, createdAt}`（`managementId` は 1 顧客のときだけ。全顧客の下見は null）。
+- `lastWorkerEnded`: **見張り役が終わりの状態を書いた**依頼のうち、画面が最後に閉じたものの ID（G11 と運用関数で閉じたものは入れない）。
+- `recent`: 直近 20 件（古いものから捨てる）。`closed` は `null`（まだ動いている）・`'WORKER'`・`'NOT_DELIVERED'`・`'OPS'`。
+- `freeeBankStateRead_()` → `{ok:true, state}`／`{ok:false}`。プロパティが無ければ初めの形（`active:null`・`lastWorkerEnded:null`・`recent:[]`）。JSON でない・`v` が 1 でない・鍵がこの 4 つちょうどでない・型や形が違う → `{ok:false}`（F3）。
+- `freeeBankStateWrite_(state)`: `setProperty` → すぐ `getProperty` で読み返し、書いた文字列と同じでなければ例外。**ロックの中からだけ呼ぶ**。
+
+### 4.4 見張り役のファイルを読む・確かめる
+
+**`freeeBankReadJson_(folderId, name, maxBytes, validate)` → `{ok:true, doc}`／`{ok:false, reason:'MISSING'|'UNREADABLE'}`**
+
+1. `DriveApp.getFolderById(folderId).getFilesByName(name)` を回す（`getFilesByName` はごみ箱を返さないが、念のため `isTrashed()` のものは飛ばす）。11 個目を見たら `UNREADABLE`。1 つも無ければ `MISSING`。
+2. 候補ごとに: `getSize() > maxBytes` → その候補は捨てる（読まない）。`getBlob().getDataAsString('UTF-8')` → `JSON.parse` → `validate(doc)`。どこかで例外・`validate` が false → その候補は捨てる。
+3. 残った候補が 0 → `UNREADABLE`。2 つ以上 → `freeeBankNewer_` で一番新しいもの（設計書 §4.1）。
+4. 例外は外へ出さない（`UNREADABLE`）。
+
+**`freeeBankNewer_(a, b)`**（a が b より新しければ true）: `epoch` が同じ → `a.seq > b.seq`。違う → `Date.parse(a.writtenAt) > Date.parse(b.writtenAt)`。
+
+**`freeeBankFresh_(cacheKey, doc)` → true／false（G8 の「前より古い」）**: キャッシュ（`FREEE_BANK_CACHE_.SEEN + cacheKey`、6 時間）に最後に見た `{epoch, seq, writtenAt}` を持つ。前のものがあり、`freeeBankNewer_(前, doc)` が true なら false（使わない）。そうでなければ今のものを入れて true。キャッシュの読み書きが投げたら true（古さの見張りは「できる範囲」。G1 の比べと合図の見方は別に効く）。`cacheKey` は `'C'`（まとめ）・`'S_' + 依頼ID`（状態）。合図は §4.6 の中で見る。
+
+**形の確かめ（どれも「鍵がこの一覧ちょうど」。余分・不足・型違い・範囲外は false）**
+
+共通: `v === 1`／`epoch` は UUID／`seq` は 1 以上の整数／`writtenAt` は `FREEE_BANK_ISO_PATTERN_` に当たり `Date.parse` が有限。以下「数」は 0 以上の整数、「ISO」は同じ確かめ。
+
+- **状態 `freeeBankValidStatus_(doc, requestId)`** — 鍵: `v, requestId, kind, state, code, overdue, receivedAt, startedAt, finishedAt, progress, result, epoch, seq, writtenAt`。
+  - `requestId === 頼んだ ID`／`kind` は `'plan'`・`'run'`・null／`state` は `FREEE_BANK_STATES_` のどれか／`code` は null か `FREEE_BANK_CODE_PATTERN_`／`overdue` は真偽／`receivedAt` は ISO／`startedAt`・`finishedAt` は ISO か null。終わりの状態なら `finishedAt` は null でない。
+  - `progress` は null か、鍵 `managementId, companiesDone, companiesTotal, pressed, maxRows` ちょうど（`managementId` は型に当たる文字列か null、3 つは数、`maxRows` は 1 以上の整数か null）。
+  - `result` は null か、鍵 `exitCode, planId, registered, notRun, alreadyDone, notFound, companies, rows, open` ちょうど（`exitCode` は整数か null／`planId` は型に当たる文字列か null／4 つは数／`companies` は鍵 `done, stopped, failed, notInFreee` ちょうどで全部数／`rows` は鍵 `keep, karibarai, stop` ちょうどで全部数／`open` は 200 個までの配列で、各要素は鍵 `date, amount, account` ちょうど: `date` は 20 文字までの文字列か null、`amount` は 40 文字までの文字列か有限の数か null、`account` は 100 文字までの文字列か null）。
+- **まとめ `freeeBankValidCustomers_(doc)`** — 鍵: `v, basedOnRequestId, journals, customers, epoch, seq, writtenAt`。
+  - `basedOnRequestId` は UUID か null／`journals` は `'ok'`・`'unreadable'`／`customers` は 500 個までの配列・`managementId` の重なりなし。
+  - 各顧客の鍵: `managementId, name, plan, remaining, notFound, open, lastRun` ちょうど。`managementId` は型／`name` は 200 文字までの文字列／`notFound` は数。
+  - `plan` の鍵: `planId, sha256, createdAt, state, reasonCode, accounts, rows` ちょうど。`planId` は型か null／`sha256` は 64 桁か null／`createdAt` は 40 文字までで `Date.parse` が有限の文字列か null／`state` は `'done'`・`'stopped'`・`'failed'`／`reasonCode` は `FREEE_BANK_CODE_PATTERN_` か null／`accounts` は数／`rows` は `keep, karibarai, stop`。
+  - `remaining` は null か鍵 `keep, karibarai` ちょうど（数）。`open` は null か数。**`journals === 'unreadable'` なら全顧客の `remaining`・`open` が null、`'ok'` なら全顧客で null でない**（合わなければ false）。
+  - `lastRun` は null か鍵 `requestId, finishedAt, registered` ちょうど（UUID／40 文字までの文字列か null／数）。
+- **合図 `freeeBankValidHeartbeat_(doc)`** — 鍵: `v, workerId, tool, busy, recent, epoch, seq, writtenAt`。`workerId` は UUID／`tool` は 64 文字までの文字列／`busy` は null か鍵 `requestId, kind` ちょうど（UUID／`'plan'`・`'run'`）／`recent` は 50 個までの配列で各要素は鍵 `requestId, state` ちょうど（UUID／`FREEE_BANK_STATES_` のどれか）。
+
+### 4.5 準備とフォルダ
+
+**`freeeBankConfigured_()` → 真偽**: 2 つのプロパティが両方あり、型（フォルダ ID・UUID）に当たる。Drive を呼ばない（`webAppBootstrap` が使う）。
+
+**`freeeBankFolderPrivate_(folder, ownerEmail)` → 真偽**（G6）: `isTrashed()` が false／`getSharingAccess() === DriveApp.Access.PRIVATE`／`getSharingPermission() === DriveApp.Permission.NONE`／`getEditors().length === 0`／`getViewers().length === 0`／`getOwner()` のメール（小文字・前後の空白なし）が `ownerEmail` と同じ。どれかが投げたら false。
+
+**`freeeBankChildFolder_(parent, name)` → フォルダ／null**: `parent.getFoldersByName(name)` のうちごみ箱でないものが**ちょうど 1 つ**のときだけそれを返す。
+
+**`freeeBankDirs_(fresh)` → `{ok:true, dirs:{queue, requests, status, state, worker}}`（どれもフォルダ ID。`state`・`worker` は見張り役の ID の子フォルダ）／`{ok:false, missing:[…]}`**
+
+1. `freeeBankConfigured_()` でなければ `missing` に足りないプロパティの名前。
+2. `fresh` でなく、キャッシュ（`DIRS` + フォルダ ID + `_` + 見張り役 ID、10 分）にあればそれを返す。
+3. `ownerEmail = masterOwnerEmail_()`（空なら `missing: ['OWNER']`）。受け渡しフォルダを開く（開けなければ `QUEUE_FOLDER`）。
+4. 親がちょうど 1 つで、その ID が `DriveApp.getRootFolder().getId()` と同じ（違えば `QUEUE_NOT_IN_ROOT`。親から受け継ぐ共有を測っていないため。設計書 §13.1）。
+5. `freeeBankFolderPrivate_` を、受け渡しフォルダ・`requests`・`status`・`state/<ID>`・`worker/<ID>` の 5 つに当てる（どれかが false → `QUEUE_NOT_PRIVATE`）。子フォルダは `freeeBankChildFolder_` で引く（4 つのどれかが無い・2 つある → `QUEUE_SUBFOLDERS`。`state/<ID>`・`worker/<ID>` が無い → `WORKER_FOLDERS`＝見張り役がまだ 1 回も動いていない）。
+6. 通ればキャッシュに入れて返す。**作らない・直さない**（読むだけ）。
+
+**`freeeBankReadiness_()` → `{ready, missing}`**: `freeeBankDirs_(false)` と `freeeBankStateRead_()`（`{ok:false}` なら `missing` に `STATE_INVALID`）。
+
+### 4.6 見張り役が動いているか（設計書 §4.5）
+
+**`freeeBankWorker_(dirs, nowMs)` → `{state:'ALIVE'|'CHECKING'|'STOPPED'|'CLOCK_SKEW', lastSeenAt, heartbeat}`**（`heartbeat` は確かめた合図か null。`lastSeenAt` は合図の `writtenAt` か `''`）
+
+1. 合図を `freeeBankReadJson_(dirs.worker, 'heartbeat.json', …, freeeBankValidHeartbeat_)` で読む。読めない・無い → `STOPPED`・`heartbeat: null`。
+2. `heartbeat.workerId` がプロパティと違う → `STOPPED`・`heartbeat: null`。
+3. `Date.parse(writtenAt) − nowMs > 120000` → `CLOCK_SKEW`（依頼は出せない。パソコンの時計が狂っていると期限が狂う）。
+4. キャッシュ（`HEARTBEAT` + 見張り役 ID、10 分）の覚え `{a, b}`（b が最後に見たもの。どちらも `{epoch, seq, writtenAt, at}`、`at` は**最初に見たサーバーの時刻**）を読む。
+   - b が無い、または合図が b と `epoch`・`seq` のどちらかで違い、かつ `freeeBankNewer_(b, 合図)` が false → `a = b`、`b = {合図の epoch・seq・writtenAt, at: nowMs}` にして入れ直す。
+   - 合図が b より古い（`freeeBankNewer_(b, 合図)` が true）→ 覚えを変えない（古い写し）。
+   - キャッシュの読み書きが投げた → 覚えは無いものとして進む（`ALIVE` にならない＝止まる側）。
+5. `nowMs − Date.parse(writtenAt) > 180000` → `STOPPED`。
+6. a と b が両方あり、`nowMs − a.at ≤ 180000` かつ `nowMs − b.at ≤ 180000` → `ALIVE`。そうでなければ `CHECKING`。
+
+**ファイルの更新日時（`getLastUpdated`）は使わない。**
+
+### 4.7 顧客ごとのまとめ
+
+**`freeeBankCustomers_(dirs, state)` → `{state:'OK'|'MISSING'|'UNREADABLE'|'JOURNALS_UNREADABLE', current, epoch, seq, writtenAt, list}`**
+
+1. `freeeBankReadJson_(dirs.state, 'customers.json', …, freeeBankValidCustomers_)`。`MISSING`・`UNREADABLE` はそのまま（`list: []`・`current: false`）。`freeeBankFresh_('C', doc)` が false → `UNREADABLE`。
+2. `current`（今のものか。設計書 §4.4 の終わりの段）= `state.lastWorkerEnded === null || doc.basedOnRequestId === state.lastWorkerEnded`。
+3. `list` は `doc.customers` をそのまま（`managementId` の順）。`lastRun` からは `requestId` を落として `{finishedAt, registered}` だけにする。
+4. `doc.journals === 'unreadable'` → `state: 'JOURNALS_UNREADABLE'`（一覧は出すが、`run` は出せない）。
+
+### 4.8 依頼を出す
+
+**`freeeBankEnqueue_(request)` → `{ok:true, requestId, duplicate}`／`{ok:false, code, …}`**
+
+画面から来る `request`（**鍵はこの一覧ちょうど**。違えば `BAD_REQUEST`）:
+
+| `kind` | 鍵 |
+|---|---|
+| `'plan'` | `kind, token, all, managementId`（`all === true` なら `managementId === null`。`all === false` なら型に当たる文字列） |
+| `'run'` | `kind, token, managementId, count, seen`（`count` は 1 以上の整数。`seen` は鍵 `planId, sha256, keep, karibarai, epoch, seq` ちょうどで、型・64 桁・数・数・UUID・1 以上の整数） |
+
+`token` は UUID（小文字）。
+
+処理の順:
+
+1. `auth = authorizeOwner(FREEE_BANK_OPERATION_.START)`。
+2. `request` の形（上の表）。だめなら `{ok:false, code:'BAD_REQUEST'}`。
+3. `withScriptLock_(function() { return freeeBankEnqueueLocked_(auth, request); })`。
+
+**`freeeBankEnqueueLocked_(auth, request)`**（番号の順。途中で返したら、その後は何もしない）:
+
+1. `freeeBankStateRead_()`。`{ok:false}` → `FREEE_BANK_STATE_INVALID`。
+2. `state.recent` に同じ `token` がある → `{ok:true, requestId: その依頼ID, duplicate:true}`（G5。新しい依頼は作らない。その依頼がもう終わっていても同じ）。
+3. `freeeBankDirs_(true)`（**キャッシュを使わない**。G6）。`{ok:false}` → `FREEE_BANK_NOT_READY`・`missing`。
+4. `state.active` があれば `freeeBankSettleLocked_(state, dirs, nowMs)`（§4.9）。それでも `active` が残る → `REQUEST_ACTIVE`（G4）。
+5. `worker = freeeBankWorker_(dirs, nowMs)`。`ALIVE` でない → `WORKER_NOT_ALIVE`・`worker: worker.state`（G3）。`worker.heartbeat.busy !== null` → `WORKER_BUSY`（画面を通らない依頼が動いている。出しても断られるだけなので出さない）。
+6. `kind === 'plan'` で `all === false`、または `kind === 'run'` のとき、まとめを読む（`freeeBankCustomers_`）:
+   - `MISSING`・`UNREADABLE` → `CUSTOMERS_UNREADABLE`。
+   - その `managementId` が `list` に無い → `UNKNOWN_CUSTOMER`。
+   - `run` だけ、次を**この順**に: `JOURNALS_UNREADABLE` → `JOURNALS_UNREADABLE`／`current` が false → `CUSTOMERS_NOT_CURRENT`／顧客の `plan.state !== 'done'`・`planId` か `sha256` が null → `NOT_PLANNED`／`open !== 0` → `OPEN_RECORD`／**見ていた値**: `seen.planId === plan.planId`・`seen.sha256 === plan.sha256`・`seen.keep === remaining.keep`・`seen.karibarai === remaining.karibarai`・`seen.epoch === まとめの epoch`・`seen.seq === まとめの seq` の 6 つが全部成り立たなければ `STALE_VIEW`（G1）／`count > remaining.keep + remaining.karibarai` → `BAD_COUNT`。
+7. `requestId = String(Utilities.getUuid()).toLowerCase()`（型に当たらなければ `FREEE_BANK_WRITE_FAILED`）。`createdAt = new Date(nowMs).toISOString()`。
+8. 依頼の中身を作る（**鍵はこの 10 個・この順**。F2）:
+   ```
+   {v:1, requestId, workerId: プロパティの値, createdAt, kind,
+    all: (plan で全顧客なら true、ほかは false),
+    managementIds: (全顧客の下見は []、ほかは [managementId]),
+    planId: (run はまとめの plan.planId、plan は null),
+    planSha256: (run はまとめの plan.sha256、plan は null),
+    maxRows: (run は request.count そのまま、plan は null)}
+   ```
+   `text = JSON.stringify(body)`。UTF-8 のバイト数が 4,096 を超えたら `FREEE_BANK_WRITE_FAILED`（何も書かない）。
+9. **監査を先に**（G2）: `appendAuditRowsUnlocked_([{type:'FREEE_BANK_REQUEST', actor: auth.userEmail, targetType:'FREEE_BANK', targetId: requestId, customerId: managementId か '', before:'', after:{requestId, kind, all, managementId, planId, planSha256, maxRows, remaining:{keep, karibarai}（run だけ）}, reason:'WEBAPP'}])` → `SpreadsheetApp.flush()`。投げたら `makeCatalogError_('REQUIRED_LOG_WRITE_FAILED')` を投げる（控え・ファイルは 0）。
+10. **控えを書く**: `state.active = {requestId, token, kind, all, managementId, planId, maxRows, createdAt}`、`state.recent` の終わりに `{token, requestId, kind, createdAt, closed:null}`（20 件を超えた分は頭から捨てる）→ `freeeBankStateWrite_(state)`。投げたら、失敗の監査（`after:{requestId, failed:'FREEE_BANK_WRITE_FAILED'}`・`reason:'WEBAPP_FAILED'`。書けなくても握る）を書いて `FREEE_BANK_WRITE_FAILED`（ファイルは作らない）。
+11. **依頼ファイルを 1 回だけ作る**（F1）: `DriveApp.getFolderById(dirs.requests).createFile(requestId + '.json', text, MimeType.PLAIN_TEXT)`。
+12. 確かめ: `getFilesByName(requestId + '.json')` がちょうど 1 つで、中身が `text` と同じ → `{ok:true, requestId, duplicate:false}`。
+13. 11 が投げた・12 が合わないとき（**作り直さない**）:
+    - `getFilesByName` が 0 個を返した → 依頼は届いていない。控えを戻す（`active = null`、`recent` の今の 1 件の `closed = 'NOT_DELIVERED'`）→ 失敗の監査 → `FREEE_BANK_WRITE_FAILED`。
+    - 1 個あり中身が同じ → 12 と同じく成功。
+    - それ以外（2 個以上・中身が違う・確かめが投げた）→ 控えは**そのまま**にして `{ok:false, code:'FREEE_BANK_START_UNCONFIRMED', requestId}`（画面は動いている依頼として見張る。状態のファイルが出れば普通に進み、出なければ G11 が 12 分後に閉じる）。
+
+### 4.9 状態を読む・閉じる
+
+**`freeeBankPhase_(active, dirs, nowMs)` → `{phase, status, worker}`**（読むだけ。書かない）
+
+1. `r = freeeBankReadJson_(dirs.status, active.requestId + '.json', …, (doc) => freeeBankValidStatus_(doc, active.requestId))`。
+2. `r.ok` で `freeeBankFresh_('S_' + requestId, doc)` が true → `phase = doc.state`（`status = doc`）。false → `phase = 'UNKNOWN'`。
+3. `r.reason === 'UNREADABLE'` → `phase = 'UNKNOWN'`（G8）。
+4. `r.reason === 'MISSING'` → `worker = freeeBankWorker_(dirs, nowMs)` を見て、G11 の (b)〜(e) が全部成り立てば `phase = 'NOT_DELIVERED'`、そうでなければ `phase = 'WAITING'`。(b) は `worker.heartbeat` が null でないこと（合図が読めて ID が合う。`ALIVE` でなくてよい）、(c) は `Date.parse(heartbeat.writtenAt) ≥ Date.parse(active.createdAt) + 720000`。
+
+**`freeeBankSettleLocked_(state, dirs, nowMs)` → `{phase, status}`**（ロックの中。`state` を書き換えて返す）
+
+1. `p = freeeBankPhase_(state.active, dirs, nowMs)`。
+2. `p.phase` が終わりの状態（8 つ）→ 終わりの監査 `{type:'FREEE_BANK_END', actor, targetType:'FREEE_BANK', targetId: requestId, customerId: active.managementId か '', after:{requestId, kind, state, code, registered, notRun, alreadyDone, notFound, open: 件数}（`result` が null なら数は入れない）, reason:'WORKER'}` → 書けたら `state.lastWorkerEnded = requestId`・`recent` のその件の `closed = 'WORKER'`・`state.active = null` → `freeeBankStateWrite_`。**監査が投げたら控えを変えずに `phase: 'UNKNOWN'` を返す**（F5）。
+3. `p.phase === 'NOT_DELIVERED'` → 同じ監査（`after:{requestId, kind, state:'NOT_DELIVERED'}`・`reason:'NOT_DELIVERED'`）→ `closed = 'NOT_DELIVERED'`・`active = null`（**`lastWorkerEnded` は変えない**）→ 書く。
+4. それ以外 → 何も書かない。
+
+**`freeeBankStatus_(requestId)` → 画面への返事**（15 秒ごとに呼ばれる。G7）
+
+1. `requestId` が UUID でなければ `{phase:'NONE'}`。`freeeBankStateRead_()` が `{ok:false}` → `{phase:'UNKNOWN', code:'FREEE_BANK_STATE_INVALID'}`。`freeeBankDirs_(false)` が `{ok:false}` → `{phase:'UNKNOWN', code:'FREEE_BANK_NOT_READY'}`。
+2. `state.active` がその依頼:
+   - ロックの**外**で `freeeBankPhase_`。終わりの状態でも `NOT_DELIVERED` でもなければ、そのまま §4.9.1 の形で返す（**Sheets API 0・プロパティの書き込み 0**）。
+   - 終わりの状態か `NOT_DELIVERED` → `withScriptLock_` の中で控えを読み直し、`active` がまだその依頼なら `freeeBankSettleLocked_`。結果を返す。
+3. `state.active` がその依頼でない: `recent` に無い → `{phase:'NONE'}`。`closed === 'NOT_DELIVERED'` → `{phase:'NOT_DELIVERED'}`。そのほか → 状態のファイルを読んで（読めれば）その `phase`、読めなければ `UNKNOWN`（`closed === 'OPS'` で状態のファイルが無いときは `{phase:'CLOSED_BY_OPS'}`）。
+
+**§4.9.1 返事の形**（鍵はこれだけ。G10）:
+
+```
+{requestId, kind, all, managementId,                  // 控えから
+ phase,                                               // WAITING・UNKNOWN・NOT_DELIVERED・NONE・CLOSED_BY_OPS か、見張り役の 11 の状態
+ code, overdue, startedAt, finishedAt,                // 状態のファイルから（無ければ null・false）
+ progress: null | {managementId, companiesDone, companiesTotal, pressed, maxRows},
+ result:   null | {registered, notRun, alreadyDone, notFound, companies, rows, open:[{date, amount, account}]},
+ worker:   'ALIVE'|'CHECKING'|'STOPPED'|'CLOCK_SKEW' | null}   // 読んだときだけ
+```
+
+`result` から `exitCode`・`planId` は落とす。`worker` は、`WAITING` のときは 4 で読んだもの、動いている状態（`RECEIVED`・`LOGIN_WAIT`・`RUNNING`）のときは `freeeBankWorker_` を 1 回読んで入れる（「見張り役が止まっています」を帯に出すため）。
+
+### 4.10 一覧
+
+**`freeeBankOverview_()` → 画面への返事**
+
+1. `authorizeOwner(FREEE_BANK_OPERATION_.OVERVIEW)`。
+2. `freeeBankDirs_(false)` が `{ok:false}` → `{ok:false, code:'FREEE_BANK_NOT_READY', missing}`。`freeeBankStateRead_()` が `{ok:false}` → `{ok:false, code:'FREEE_BANK_STATE_INVALID'}`。
+3. `worker = freeeBankWorker_`、`active`（あれば `freeeBankStatus_(state.active.requestId)` の返事。これで終わりを見つければ控えも閉じる）→ **閉じた後の控えを読み直してから** `customers = freeeBankCustomers_`。
+4. 返す: `{ok:true, worker:{state, lastSeenAt, busy: 真偽}, customers:{state, current, epoch, seq, writtenAt, list}, active: §4.9.1 の形か null}`。`worker.busy` は合図の `busy !== null`（依頼 ID は出さない）。
+
+### 4.11 `80_WebApp.gs` の変更（この 2 つだけ）
+
+1. 入口を 3 つ足す（どれも 1 行目が `return webAppInvoke_(function() { … });`）:
+   - `webAppFreeeBankOverview()` → `freeeBankOverview_()`
+   - `webAppFreeeBankStart(request)` → `freeeBankEnqueue_(request)`
+   - `webAppFreeeBankStatus(requestId)` → `authorizeOwner(FREEE_BANK_OPERATION_.STATUS)` の後 `freeeBankStatus_(String(requestId))`
+2. `webAppBootstrap`: 返す物を作る直前に `if (scope.isOwner === true && freeeBankConfigured_()) result.freeeBank = {configured: true};`（`freeeBankConfigured_` が投げたら足さない）。**それ以外のとき鍵を足さない**（G9。今あるテストの返事は 1 文字も変わらない）。Drive は読まない（設計書 §8.2 は `{ready, alive, active}` を載せる案だったが、一覧を開く速さを変えないために載せない。画面は bootstrap の後に `webAppFreeeBankOverview` を 1 回呼ぶ＝§5.3）。
+
+### 4.12 運用関数（`clasp run-function`。本番へ書くものは「見るだけ → 利用者の許可 → 書く」）
+
+- **`opsFreeeBankPrepare(folderName, workerId, apply)`**: オーナーだけ。`workerId` は UUID。マイドライブの直下で名前が `folderName` のフォルダ（ごみ箱でない）がちょうど 1 つ → §4.5 の 3〜5 と同じ確かめ → 見るだけの返事 `{ok, missing, action:'SET'|'ALREADY_SET'|'CHANGE'}`（**フォルダ ID を返さない**）。`apply === true` で `ok` のとき、監査（`FREEE_BANK_PREPARE`。`after` に ID を入れない）→ 2 つのプロパティを書く → 読み返す。今の値と同じなら `ALREADY_SET` で何も書かない。値が違う（`CHANGE`）ときは、控えに `active` があれば書かない。**フォルダは作らない**（もうある。無ければ止めて報告）。
+- **`opsFreeeBankCheck()`**: オーナーだけ・読むだけ。`{ready, missing, worker: 状態, customers:{state, current, count}, active: phase か null}`（名前・ID を返さない）。
+- **`opsFreeeBankCloseActive(apply)`**: オーナーだけ。控えの `active` を見せる（依頼 ID・種類・`createdAt`・今の `phase`）。`apply === true` で、監査（`FREEE_BANK_END`・`reason:'OPS'`）→ `closed = 'OPS'`・`active = null`。**依頼ファイルは消さない**（見張り役の側には何もしない。見張り役が動かすかどうかは見張り役の台帳と期限が決める）。状態のファイルが壊れたままなどで画面が詰まったときの出口。使うのは Claude が利用者の許可を得たときだけ。
+- **`opsFreeeBankSweep(apply)`**（設計書 §4.1 の 90 日）: `requests/`・`status/` の、名前が `<UUID>.json` のファイルのうち、(a) 状態のファイルが終わりの状態で `finishedAt` が 90 日より前の依頼の 2 つのファイル (b) 状態のファイルが無く `createdAt` が 90 日より前の依頼ファイル、を数える。`apply === true` で、監査（件数だけ）→ `setTrashed(true)`。控えの `active` の依頼は触らない。`state/`・`worker/` は触らない。
+
+### 4.13 返事の `code`（`{ok:false, code}`。エラーのカタログには足さない）
+
+`BAD_REQUEST`・`FREEE_BANK_NOT_READY`（`missing`）・`FREEE_BANK_STATE_INVALID`・`REQUEST_ACTIVE`・`WORKER_NOT_ALIVE`（`worker`）・`WORKER_BUSY`・`CUSTOMERS_UNREADABLE`・`UNKNOWN_CUSTOMER`・`JOURNALS_UNREADABLE`・`CUSTOMERS_NOT_CURRENT`・`NOT_PLANNED`・`OPEN_RECORD`・`STALE_VIEW`・`BAD_COUNT`・`FREEE_BANK_WRITE_FAILED`・`FREEE_BANK_START_UNCONFIRMED`（`requestId`）。
+
+例外にするのは、認可の拒否（今の `AuthorizationError`）・`REQUIRED_LOG_WRITE_FAILED`・ロックが取れない（今の `LEASE_CONFLICT`）だけ。
+
+### 4.14 第 1 歩のテスト（`test/freee-bank.test.js`、`fb N`。値はすべて架空）
+
+**偽物に足すもの（`gas-stubs.js`。足すだけで、今ある動きは変えない）**: フォルダの `getFilesByName`・`getFoldersByName`・`createFile(name, content, mimeType)`（作ったファイルを記録し、`driveOps` に `createFile` を残す。失敗・「投げるが実は作る」を仕込める）・`getSharingAccess`・`getSharingPermission`・`getViewers`・`getOwner`・`isTrashed`／ファイルの `setTrashed`／`DriveApp.getRootFolder`・`DriveApp.Access`・`DriveApp.Permission`／グローバルの `MimeType.PLAIN_TEXT`／テストからファイルの中身を置き換える口。時計は `apiClockNow_` の差し替え（`cash-run.test.js` と同じ流儀）。
+
+テストの助け: 受け渡しフォルダ（4 つの子・見張り役の ID の子 2 つ）と、合図・まとめ・状態を作って置く関数。合図を「2 回、違う `seq` で」見せて `ALIVE` にする関数。
+
+1. プロパティなし: `webAppBootstrap` の返事に `freeeBank` が無い（今と同じ物）。3 つの入口は `FREEE_BANK_NOT_READY`・Drive の呼び出し 0。
+2. プロパティあり: オーナーの bootstrap にだけ `freeeBank:{configured:true}`。オーナーでない人には無い。bootstrap は受け渡しフォルダを開かない（Drive の記録で確かめる）。
+3. 認可: 3 つの入口はオーナー以外で `AuthorizationError`・書き込み 0・ファイル 0。
+4. 準備（G6）: 受け渡しフォルダが マイドライブの直下でない／ごみ箱／`ANYONE_WITH_LINK`／編集者 1 人／閲覧者 1 人／持ち主が別人、のそれぞれで `QUEUE_NOT_IN_ROOT` か `QUEUE_NOT_PRIVATE`。`requests` だけ共有されていても `QUEUE_NOT_PRIVATE`。子フォルダが無い・同じ名前が 2 つ → `QUEUE_SUBFOLDERS`。見張り役の ID の子が無い → `WORKER_FOLDERS`。
+5. 準備のキャッシュ: 2 回目の一覧は共有の確かめを呼ばない。**依頼を出すときは必ず確かめ直す**（キャッシュが通った後に共有を足すと、依頼は `FREEE_BANK_NOT_READY`・ファイル 0）。
+6. 形の確かめ（状態・まとめ・合図のそれぞれ）: 正しい物は通る。`v` が 2／鍵が 1 つ余分／1 つ不足／型違い（数が文字列など）／型に当たらない ID／終わりの状態で `finishedAt` が null／`journals:'ok'` で `remaining` が null／`journals:'unreadable'` で `open` が数／`managementId` の重なり／`open` が 201 行、はどれも読めない扱い。
+7. 大きさ: 上限を超えるファイルは `getBlob` を呼ばずに読めない扱い。
+8. 同じ名前が 2 つ: 同じ `epoch` なら `seq` の大きい方。違う `epoch` なら `writtenAt` の新しい方。片方が壊れていれば正しい方。11 個で読めない扱い。
+9. 合図（設計書 §4.5）: 1 回見ただけ → `CHECKING`。違う `seq` を 2 回・どちらも 3 分以内 → `ALIVE`。同じ `seq` を 2 回 → `CHECKING` のまま。2 回目から 3 分を超えて次が来ない → `STOPPED`（古さ）。1 回目を見た時刻が 3 分より前 → `CHECKING`。`writtenAt` が 2 分 1 秒先 → `CLOCK_SKEW`。`workerId` が違う → `STOPPED`。前より古い `seq` の写しは覚えを変えない。`epoch` が変わり `writtenAt` が新しければ新しい観測として数える。キャッシュが投げる → `ALIVE` にならない。**ファイルの更新日時を変えても結果が変わらない。**
+10. 下見の依頼（全顧客）: ファイルが `requests/` に 1 つ・名前が `<requestId>.json`・中身の鍵が 10 個ちょうどでこの順・`all:true`・`managementIds:[]`・`planId`・`planSha256`・`maxRows` が null・`workerId` がプロパティの値・`createdAt` が `toISOString` の形（`new Date(Date.parse(x)).toISOString() === x`）。
+11. 下見の依頼（1 顧客）: `all:false`・`managementIds:[ID]`。まとめに無い ID → `UNKNOWN_CUSTOMER`・ファイル 0。`journals:'unreadable'` でも下見は出せる。
+12. 登録の依頼: `planId`・`planSha256` は**サーバーが読んだまとめの値**、`maxRows` は `count` そのまま（残り 7・`count` 3 → `maxRows: 3`）。
+13. G1: `seen` の 6 つを 1 つずつ変えると、それぞれ `STALE_VIEW`・監査 0・控えの書き込み 0・ファイル 0。画面が開いた後にまとめが書き直された（`seq` が進んだ）だけでも `STALE_VIEW`。
+14. `count`: 0・負・小数・文字列 → `BAD_REQUEST`。残りの合計+1 → `BAD_COUNT`。残りの合計ちょうどは通る。
+15. F4: `journals:'unreadable'` → `JOURNALS_UNREADABLE`／`open: 1` → `OPEN_RECORD`／`plan.state` が `stopped`・`failed` → `NOT_PLANNED`／`lastWorkerEnded` があり `basedOnRequestId` が違う → `CUSTOMERS_NOT_CURRENT`（同じになれば通る。`lastWorkerEnded` が null なら何でも通る）。どれもファイル 0。
+16. G3: `CHECKING`・`STOPPED`・`CLOCK_SKEW` のそれぞれで `WORKER_NOT_ALIVE`・ファイル 0。合図の `busy` が入っている → `WORKER_BUSY`・ファイル 0。
+17. G2: 監査が書けない → `REQUIRED_LOG_WRITE_FAILED`・控えの書き込み 0・ファイル 0。順は「監査 → 控え → `createFile`」（記録の順で見る）。監査の `after` にフォルダ ID・見張り役の ID・事業所名が無い。
+18. G4: 動いている依頼がある間の 2 つ目（別の `token`）→ `REQUEST_ACTIVE`・ファイルは 1 つのまま。ロックが取れない（`tryLock` が false）→ 例外・ファイル 0。
+19. G5: 同じ `token` で 2 回 → 2 回目は `duplicate:true`・同じ `requestId`・ファイルは 1 つ・監査は 1 行。その依頼が終わった後に同じ `token` → まだ `duplicate:true`（新しい依頼を作らない）。
+20. F1: `createFile` が投げてファイルが無い → `FREEE_BANK_WRITE_FAILED`・控えの `active` は null・`createFile` の呼び出しは 1 回。`createFile` が投げたがファイルはある（中身が同じ）→ 成功。確かめが投げる → `FREEE_BANK_START_UNCONFIRMED`・控えは残る・`createFile` は 1 回。
+21. F2: `request` に余分な鍵（`planId`・`workerId`・`requestId` など）→ `BAD_REQUEST`。`managementId` に `../x` → `BAD_REQUEST`。
+22. F3: 控えのプロパティが壊れている → 依頼は `FREEE_BANK_STATE_INVALID`・ファイル 0・プロパティは書き換えない。
+23. 状態（G7）: 状態のファイルなし → `WAITING`。`RECEIVED`・`LOGIN_WAIT`・`RUNNING`（`progress` つき・`overdue:true`）→ そのまま返る。**この間、Sheets API の呼び出し 0・プロパティの書き込み 0・監査 0。**
+24. 終わり: `DONE`（`result` つき）→ 監査 `FREEE_BANK_END` 1 行 → 控えの `active` が null・`lastWorkerEnded` がその ID・`recent` の `closed:'WORKER'`。同じ ID をもう 1 回聞く → 同じ `phase`・監査は増えない。8 つの終わりの状態それぞれで閉じる。返事に `exitCode`・`planId` が無い。
+25. F5: 終わりの監査が書けない → `phase:'UNKNOWN'`・控えは変わらない・次の依頼は `REQUEST_ACTIVE`。監査が書けるようになった次の問い合わせで閉じる。
+26. G8: 状態のファイルが壊れている／知らない鍵／中の `requestId` が違う／前に見た `seq` より小さい写し → `UNKNOWN`・控えは変わらない。その後に正しいファイル → 進む。
+27. G11: 状態なし・合図の `writtenAt` が `createdAt`+12 分ちょうど・`busy` null・`recent` に無い → `NOT_DELIVERED`・監査・控えが空・**`lastWorkerEnded` は変わらない**。次のどれか 1 つでも → `WAITING` のまま: +11 分 59 秒／`busy` あり／`recent` にその依頼がある／合図が読めない／合図の `workerId` が違う／状態のファイルが「壊れている」（無い、ではない）。
+28. 一覧: `customers.list` の `lastRun` に `requestId` が無い。まとめが無い → `MISSING`。壊れている → `UNREADABLE`。動いている依頼が終わっていれば、一覧を読んだだけで閉じ、`current` は閉じた後の控えで決まる。
+29. 運用関数: `opsFreeeBankPrepare` 見るだけは何も書かない／`apply` で監査の後に 2 つのプロパティ／同じ値なら `ALREADY_SET`・0 書き込み／名前のフォルダが 2 つ → 止まる／返事と監査にフォルダ ID が無い。`opsFreeeBankCloseActive` 見るだけ・`apply`（監査 → `closed:'OPS'`・依頼ファイルは残る）。`opsFreeeBankSweep` は 90 日より新しいもの・動いている依頼・`state/`・`worker/` を触らない。
+30. 静的: `68_FreeeBank.gs` に `UrlFetchApp`・`freee.co.jp`・`getLastUpdated` が現れない。見張り役が書く 3 種類のフォルダ（`status`・`state`・`worker`）に対する `createFile`・`setContent`・`setName` が無い（`setTrashed` は `opsFreeeBankSweep` の中だけ）。
+31. G10: 返事・ログ（`Logger`）・例外の文に、フォルダ ID・見張り役の ID・オーナーのメールアドレスが出ない（全部の入口で）。
+
+**変異**（入れて回し、赤になるテストを記録して戻す。**戻した後に `false &&` などが本体に残っていないことを grep で確かめる**）: `M1` 認可を外す／`M2` `seen` の比べから `seq` を外す／`M3` `seen` の比べから `sha256` を外す／`M4` `maxRows` を残りの合計に置き換える／`M5` `planId` を `seen` から取る／`M6` 監査を `createFile` の後にする／`M7` 控えの `active` の確かめを外す／`M8` ロックを外す（`tryLock` が false でも進む）／`M9` `token` の確かめを外す／`M10` `ALIVE` の確かめを `CHECKING` でも通す／`M11` 合図の古さをファイルの更新日時で見る／`M12` 合図の 2 回の観測を 1 回にする／`M13` G11 の 12 分を外す／`M14` G11 で「読めない」を「無い」と同じに扱う／`M15` G11 の `recent` の確かめを外す／`M16` 壊れた状態のファイルを `DONE` と見なす／`M17` 形の確かめで余分な鍵を通す／`M18` 依頼を出すときの共有の確かめをキャッシュで済ます／`M19` `createFile` の失敗でもう 1 回作る／`M20` 終わりの監査が書けなくても控えを空にする／`M21` `open` の確かめを外す／`M22` `current` の確かめを外す／`M23` プロパティが無くても bootstrap に鍵を足す／`M24` 状態の問い合わせで毎回監査を書く。
+
+### 4.15 今あるテストの期待値で変わるもの（Claude の判断）
+
+- `test/webapp-settings-load.test.js` の `wsl 5`: 入口の数 33 → 36・直に `webAppInvoke_` を呼ぶ数 31 → 34 と、テストの名前の数字。
+- **ほかの今あるテストの期待値は変えない。** 変えないと通らないものが出たら、変えずに止めて報告する（とくに `webapp 02`・`cash 1〜`・`cashrun 1〜`・`cashonly 1〜`・`cashlink 1〜`・`phase0`）。
+
+## 5. 第 2 歩: 画面（`81_WebAppUi.html`）
+
+### 5.1 変えるファイル
+
+`src/81_WebAppUi.html`・新しい `test/freee-bank-ui.test.js`（`fbui N`）・`test/kw26-ui-helpers.js`（入口 3 つを足すだけ）。サーバーは触らない。
+
+**`state.freeeBank.configured` が true でない間は、画面は今と 1 文字も違わない動き**（入口のボタンは `hidden`。今ある画面のテストの期待値を変えない）。DOM に入れる文字はすべて `textContent`。
+
+### 5.2 入口と見せ方（§11 の 1 で利用者に確かめる）
+
+- （利用者の了解済み＝§11 の 1）上の並び（`utility-nav`）の「取込・記帳」の次にボタン **［口座明細(freee)］**（`id="nav-freee"`。`hidden` で始まり、オーナーで `configured` のときだけ出す）。
+- 押すと、「設定」と同じ流儀で作業の欄を隠し、**`<section id="freee-panel">`** を出す（`state.freeeOpen`）。顧客を選んでいなくても開ける。全顧問先を 1 つの表で出す（クレカに登録していない顧問先も出る＝設計書 §11 の 5）。
+- 変える今ある関数は 3 つだけ: `applyViewMode`（`freeeOpen` のとき `.steps`・`.workspace`・`mode-switch`・`final-wrap`・`cash-panel` を隠す。`freeeOpen` が false なら今と同じ式）／`setSettingsVisible`（「設定」を開くとき `freeeOpen = false`・`freee-panel` を隠す・`nav-freee` の `active` を外す）／ナビを止める所（`nav-import`・`nav-settings` を `disabled` にしている所に `nav-freee` を足す）。`gasCall` に 3 行足す。`bootstrap` の終わりに §5.3 の 1 行。
+- `openFreee()`: `isMutationBusy()`・登録中・「freee のカード名」の処理中なら何もしない（`openSettings` と同じ確かめ）→ `state.settingsOpen` なら `closeSettings()` → `state.freeeOpen = true` → 見せ方を切り替え → `loadFreeeOverview()`。`closeFreee()`（`nav-import` か `nav-settings` を押したとき）: `freeeOpen = false`・世代を進める。**動いている依頼の見張り（帯）は、画面を閉じても続く。**
+
+### 5.3 状態（`state.freee`）と読み込み
+
+```
+state.freeeBank  = {configured: false}          // bootstrap の返事から
+state.freeeOpen  = false
+state.freee = {generation: 0, loading: false, problem: '', overview: null,
+               active: null,        // {requestId, kind, all, managementId, phase, …§4.9.1, token, since, inFlight, failed, stalled}
+               result: null,        // 終わった依頼の最後の返事（帯に出す。［閉じる］で消す）
+               pollTimer: null, refreshTimer: null, refreshCount: 0,
+               dialog: null}        // {kind, managementId, token, seen, count, sending}
+FREEE_POLL_MS = 15000;  FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;  FREEE_REFRESH_MAX = 20
+```
+
+- `bootstrap()` の終わり: `state.freeeBank = {configured: result.freeeBank && result.freeeBank.configured === true && state.isOwner === true}` → `renderFreeeNav()` → `configured` なら `loadFreeeOverview()` を 1 回（**F5 の後も、動いている依頼の帯が戻る**。失敗しても知らせは出さず、`freee-panel` を開いたときに出す）。
+- `loadFreeeOverview()`: 世代を進めて `gasCall('webAppFreeeBankOverview', [])`。古い世代の返事は捨てる。`ok:false` → `problem` にその文（`FREEE_BANK_NOT_READY` は足りないものを添える）。`ok:true` → `overview` に入れ、`active` があり終わっていなければ `freeeTrack(active)`、終わっていれば `result` に入れる。
+- 自動の読み直し（`refreshTimer`。15 秒ごと・多くて 20 回）: `freee-panel` が開いていて、(a) 見張り役が `CHECKING`、または (b) まとめが `current` でない、のとき。条件が消えるか 20 回で止める。
+
+### 5.4 画面の中身（`renderFreeePanel`）
+
+上から順に:
+
+1. **見張り役の印**（`id="freee-worker"`）: `ALIVE`「見張り役: 動いています」／`CHECKING`「見張り役: 確かめ中です（30 秒ほどかかります）」／`STOPPED`「見張り役: 止まっています。このパソコンが起動していて、Google ドライブの同期が動いているか確かめてください」／`CLOCK_SKEW`「見張り役のパソコンの時計がずれています。依頼は出せません」。`lastSeenAt` があれば「最後の合図 HH:MM」。
+2. **ボタン**: ［全顧客を下見］（横に「1 時間ほどかかります。その間もクレカ・現金の作業はできます」）・［読み直す］。
+3. **知らせの行**: まとめが `MISSING`「まだ下見がありません。［全顧客を下見］から始めてください」／`UNREADABLE`「件数のまとめを読めませんでした。しばらくして［読み直す］を押してください」／`JOURNALS_UNREADABLE`「登録の記録が読めないため、登録はできません（下見はできます）。Claude に知らせてください」／`current` でない「前の依頼の結果を、まとめに反映しているところです…」／見張り役が画面を通らない依頼で忙しい（`worker.busy`）「見張り役は別の作業中です」。
+4. **表**（1 顧問先 1 行。`managementId` の順。今選んでいる顧客と同じ ID の行は一番上・色つき）:
+
+   | 列 | 中身 |
+   |---|---|
+   | 顧問先 | `name`（空なら ID だけ）・ID・クレカの顧客一覧に同じ ID があれば札「クレカ」 |
+   | 下見 | `plan.createdAt` を「M/D HH:MM」。`plan.state` が `stopped`・`failed` のときは理由（`reasonCode` → 文。`no_bank_accounts`「口座の連携なし」・`not_in_freee`「freee に見つかりません」・そのほか「下見できませんでした（コード）」） |
+   | 口座 | `plan.accounts` |
+   | そのまま登録・仮払金・止める | `plan.rows` の 3 つ。「止める」が 1 以上なら「（freee で手で処理）」 |
+   | 残り | `remaining.keep + remaining.karibarai`（内訳を添える）。null なら「—」 |
+   | 見つからなかった行 | `notFound`（1 以上なら「freee で手で登録した行など」） |
+   | 最後の登録 | `lastRun` の日時と件数 |
+   | 操作 | ［下見］［登録］ |
+
+   - `open` が 1 以上の行: 行の下に赤い帯「結果が分からない行が N 件あります。freee で確かめてください（確かめた後の片付けは Claude に頼んでください）」。［登録］は押せない。
+5. **押せる条件**（`freeeCanPlan()`・`freeeCanRun(row)`。押せない理由は `title` と行の小さい字で出す）:
+   - 共通: 見張り役が `ALIVE`・`worker.busy` でない・動いている依頼が無い・読み込み中でない・窓で送信中でない。
+   - ［登録］はさらに: まとめが `OK` で `current`・`plan.state === 'done'`・残りの合計 ≥ 1・`open === 0`。
+
+### 5.5 確認の窓（`<dialog id="freee-confirm">`。今ある `confirm-dialog` は触らない）
+
+- 開くとき（`openFreeeDialog(kind, managementId)`）: **`token` を新しく作る**（`crypto.randomUUID()`。無ければ `crypto.getRandomValues` で同じ形を作る。どちらも無ければ窓を開かず「このブラウザでは使えません」）。`run` は、そのときの行から `seen = {planId, sha256, keep, karibarai, epoch, seq}` を控える（`epoch`・`seq` は `overview.customers` のもの）。
+- **登録の窓の中身**: 顧問先の名前と ID／「下見の日時: M/D HH:MM」／「そのまま登録 残り X 件・仮払金で登録 残り Y 件（止める Z 件は登録しません）」／**押す件数**（`<input type="number" id="freee-count">`・1〜残りの合計・既定は残りの合計）と「予定表の順で、多くて N 件を登録します。画面に見つからない行は飛ばし、件数に数えません」／「始めると途中で止められません。終わるまで、このパソコンに開く freee の窓を触らない・閉じないでください」／「freee でルールを変えた後は、先に下見をやり直してください」／［登録する］［やめる］。件数が整数でない・範囲の外なら［登録する］は押せない。
+- **下見の窓の中身**: 全顧客「全顧客を下見します。1 時間ほどかかります。このパソコンに freee の窓が開きます（ログインを求められたら、その窓でログインしてください）」／1 顧客「<名前> を下見します（読むだけです）」。［下見する］［やめる］。
+- 送る（`submitFreeeDialog()`）: `sending = true`（ボタンを押せなくする）→ `gasCall('webAppFreeeBankStart', [request])`。`request` は §4.8 の表の鍵ちょうど（`run` は `{kind:'run', token, managementId, count, seen}`）。
+  - `ok:true` → 窓を閉じ `freeeTrack({requestId, kind, …, phase:'WAITING'})`。`duplicate:true` でも同じ。
+  - `FREEE_BANK_START_UNCONFIRMED` → 窓を閉じ、返った `requestId` を同じく見張る。
+  - `STALE_VIEW`・`CUSTOMERS_NOT_CURRENT` → 窓を閉じ「表示が古くなっていました。件数を読み直しました。もう一度確かめてください」→ `loadFreeeOverview()`。
+  - そのほかの `ok:false` → 窓を閉じて文を出し、`loadFreeeOverview()`。
+  - 呼び出しが失敗（通信など）→ 窓は開けたまま「送れたか分かりません。もう一度［登録する］を押してください（同じ依頼として扱われ、二重にはなりません）」。**`token` は作り直さない**（G5）。窓を閉じて開き直したときだけ新しい `token`。
+- 窓を開いている間に `overview` が読み直されても、窓の中の数と `seen` は変えない（古ければサーバーが `STALE_VIEW` で断る）。
+
+### 5.6 帯と見張り（`<section id="freee-banner">`。`cash-banner` の次に置く。どの画面でも出る）
+
+- `freeeTrack(active)`: `state.freee.active` に入れ（`since = Date.now()`）、`pollTimer` を 15 秒ごとに動かす。`freeePollTick()`: 6 時間を超えたら `stalled = true` にして止める（「長い間、状態が変わりません。［読み直す］を押してください」）。`inFlight` なら飛ばす。`gasCall('webAppFreeeBankStatus', [requestId])` → 返事の `requestId` が今のものと違えば捨てる → `applyFreeeStatus(result)`。呼び出しの失敗は `failed = true`（帯に「状態を確かめられませんでした。続けて確かめます」）で、次の回も聞く。
+- `applyFreeeStatus`: 動いている状態（`WAITING`・`RECEIVED`・`LOGIN_WAIT`・`RUNNING`・`UNKNOWN`）→ `active` を更新。終わり（8 つの状態・`NOT_DELIVERED`・`CLOSED_BY_OPS`・`NONE`）→ `result` に移して `active = null`・タイマーを止める → `loadFreeeOverview()`（件数を新しくする。`current` になるまで §5.3 の自動の読み直し）。
+- 帯の文（頭に「口座明細: 」。顧客は名前か ID）:
+
+  | `phase` | 文 |
+  |---|---|
+  | `WAITING` | 依頼を送りました。見張り役が受け取るのを待っています… |
+  | `RECEIVED` | 受け取りました。始めています… |
+  | `LOGIN_WAIT` | **このパソコンに開いた freee の窓でログインしてください**（10 分で時間切れになります） |
+  | `RUNNING`（下見） | 下見しています（`companiesDone`/`companiesTotal` 社）※ `progress` が無ければ数を出さない |
+  | `RUNNING`（登録） | <顧客> を登録しています（`pressed`/`maxRows` 件）。freee の窓を触らないでください |
+  | `UNKNOWN` | 状態を確かめています… |
+  | `overdue` が true | 文の後に「長くかかっています。freee の窓が止まっていないか見てください」 |
+  | 動いている間に `worker` が `STOPPED` | 文の後に「見張り役が止まっています」 |
+  | `DONE`（登録） | <顧客> の登録が終わりました（登録 N 件） |
+  | `DONE`（下見） | 下見が終わりました（N 社） |
+  | `PARTIAL`（登録） | 一部だけ終わりました（登録 N 件・見つからなかった行 M 件・未実行 K 件） |
+  | `PARTIAL`（下見） | 下見が終わりました。読めなかった顧問先があります（完了 a・停止 b・失敗 c・freee に無い d） |
+  | `STOPPED` | 止めました（登録 N 件） |
+  | `UNKNOWN_RESULT` | **結果が分からない行があります。freee で確かめてください**（赤い帯。`result.open` を「日付 金額 口座名」で並べる。この顧問先は、確かめて片付けるまで登録できません） |
+  | `FAILED`・`INTERRUPTED` | できませんでした（`code` → 文。`LOGIN_TIMEOUT`「ログインが時間切れでした」など。登録の途中だった場合は、表の「残り」で進みを確かめてください） |
+  | `REJECTED` | 見張り役が依頼を受けませんでした（`code` → 文: `BUSY`・`LOCKED`「前の実行の片付けが要ります。Claude に知らせてください」・`PROFILE_BUSY`「freee の専用の窓が開いたままです」・`PLAN_NOT_CURRENT`・`PLAN_HASH_MISMATCH`・`MAX_ROWS_TOO_LARGE`「下見をやり直してください」・`OPEN_RECORD`・`JOURNAL_UNREADABLE` ほか）。**登録は始まっていません** |
+  | `EXPIRED`・`NOT_DELIVERED` | 依頼は届きませんでした（登録は始まっていません）。見張り役とドライブの同期を確かめて、やり直してください |
+  | `CLOSED_BY_OPS`・`NONE` | この依頼は閉じられました |
+
+  終わりの帯には［閉じる］（`result = null`）。知らない `code` は「（コード: X）」と出す。
+- 文の表は `TEXT.freeeBank`（`worker`・`customers`・`phase`・`codes`・`reason`）。サーバーの `code`（§4.13）と見張り役の `code`（設計書 §5・§13.2）を引く。
+
+### 5.7 第 2 歩のテスト（`fbui N`。返事はすべて架空）
+
+1. `freeeBank` の無い bootstrap: `nav-freee` が隠れたまま・`webAppFreeeBankOverview` の呼び出し 0・今あるテストと同じ呼び出しの列。オーナーでない人も同じ。
+2. `configured`: `nav-freee` が出る・bootstrap の後に一覧を 1 回呼ぶ。押すと `freee-panel` が出て `.workspace`・`.steps`・`mode-switch`・`cash-panel` が隠れる。「取込・記帳」で戻ると今の画面（顧客の選択・クレカ／現金の切り替えは元のまま）。「設定」と行き来しても 2 つの画面が同時に出ない。
+3. 見張り役の印の 4 つの文。`CHECKING` の間は 15 秒ごとに一覧を読み直し、`ALIVE` で止まる。20 回で止まる。
+4. 表: 件数・残り・理由の文・札「クレカ」（クレカの顧客一覧に同じ ID があるときだけ）・選んでいる顧客の行が一番上。`open ≥ 1` の赤い帯と［登録］が押せない。`remaining` が null の行は「—」で押せない。
+5. 押せる条件を 1 つずつ: `CHECKING`／`STOPPED`／`worker.busy`／動いている依頼あり／`current` でない／`plan.state` が `failed`／残り 0／`JOURNALS_UNREADABLE`（［下見］は押せる）。
+6. 登録の窓: 名前・下見の日時・内訳・既定の件数＝残りの合計。件数を 3 にして［登録する］→ `webAppFreeeBankStart` の引数が `{kind, token, managementId, count:3, seen}` の 5 つの鍵ちょうど・`seen` は窓を開いたときの 6 つ。件数が 0・残り+1・空・小数のとき押せない。
+7. `token`: 窓を開くたびに違う。呼び出しが失敗した後の押し直しは**同じ `token`**。窓を閉じて開き直すと新しい。
+8. 窓を開いた後に一覧が読み直されて件数が変わっても、送る `seen` は開いたときの値。
+9. `STALE_VIEW` の返事 → 窓が閉じる・文・一覧の読み直し 1 回・見張りは始まらない。
+10. `ok:true` → 帯が `WAITING`・15 秒ごとに `webAppFreeeBankStatus`・`inFlight` の間は重ねて呼ばない。`LOGIN_WAIT` の文・`RUNNING` の数・`overdue` の文・`worker:'STOPPED'` の文。
+11. 終わり: `DONE` → 帯の文・タイマーが止まる・一覧の読み直し。`UNKNOWN_RESULT` → 赤い帯に `open` の行（`<img onerror>` を入れても `textContent` で出る）。`REJECTED` の `code` ごとの文。`NOT_DELIVERED` の文。［閉じる］で帯が消える。
+12. F5: bootstrap の後の一覧に `active`（`RUNNING`）がある → `freee-panel` を開かなくても帯が出て見張りが始まる。
+13. 古い返事を捨てる: 一覧を 2 回続けて呼び、先の返事が後から来ても使わない。別の依頼 ID の状態の返事を捨てる。
+14. 動いている間は［下見］［登録］［全顧客を下見］が押せない。窓で送信中はボタンが押せない（二度押しで呼び出しが 1 回）。
+15. 6 時間で見張りを止めて文を出す。
+16. `FREEE_BANK_START_UNCONFIRMED` → 返った `requestId` で見張りが始まる。
+17. 悪い文字の名前・口座名・`code` が `textContent` で出る。
+18. `crypto.randomUUID` も `getRandomValues` も無い → 窓が開かず文が出る・呼び出し 0。
+
+変異 `U1`〜`U10`: `configured` でなくてもボタンを出す／`seen` を送る直前の一覧から取る／`count` を残りの合計に置き換えて送る／押し直しで `token` を作り直す／`open ≥ 1` でも［登録］を押せる／`CHECKING` でも押せる／動いている間も押せる／状態の返事の依頼 ID を見ない／`UNKNOWN_RESULT` を `DONE` と同じ帯にする／`innerHTML` で名前を入れる。**今あるテストの期待値は変えない**（`cashui`・`cashonlyui`・`lay`・`kw26`・顧客登録の画面を含む）。
+
+## 6. 実装の順と、入れるまでの手順
+
+1. 利用者の了解 → この仕様をコミット。
+2. **第 1 歩（サーバー）**: worktree・go-job（OpenCode。依頼書はこの仕様の節を指す。**受け渡しフォルダの ID・見張り役の ID・顧客名を依頼書に書かない**。§4.15 と変異の消し忘れの grep を入れる）→ Claude が差分を全部読む・テスト → Opus 5.5 xhigh 監査 → 了解で main へ ff → main で全テスト → 了解で `clasp push`（gas-push-171 の見込み。スコープは変わらない）→ `clasp run-function` で:
+   1. `opsFreeeBankPrepare('<フォルダの名前>', '<見張り役の ID>')` 見るだけ（値は手元の `worker.config.json` から Claude がその場で渡す。リポジトリには書かない）→ 利用者の許可（「書いてよい」）→ `true`。
+   2. `opsFreeeBankCheck()` を 2 回（30 秒あけて）→ 見張り役が `ALIVE`・まとめが `OK`。
+   - この時点で画面は何も変わらない（入口のボタンは第 2 歩）。
+3. **第 2 歩（画面）**: worktree・go-job → 読む・テスト → 監査 → 了解で main へ ff・全テスト → 了解で `clasp push`（gas-push-172 の見込み）→ 受入（§7）。
+4. 受入の後、了解で GitHub へ push・worktree とブランチの片付け。別プロジェクトの設計書 §10 の C の記録は、あちらの会話で（このプロジェクトからはあちらを書き換えない）。
+
+## 7. 受入（利用者。このパソコンで、見張り役が動いている状態で）
+
+1. F5 → 上の並びに［口座明細(freee)］が出る → 押すと「見張り役: 確かめ中です」→ 30 秒ほどで「動いています」。表に、見張り役が下見した顧問先が出る。
+2. クレカ・現金の画面は今までどおり（顧客を選ぶ・切り替え・記帳）。
+3. 1 顧客の［下見］→ 窓 →［下見する］→ 帯「依頼を送りました」→「下見しています」→「下見が終わりました」。表の下見の日時と件数が新しくなる。途中で F5 を押しても帯が戻る。
+4. ［全顧客を下見］（1 時間ほど。月次の作業のときでよい）。その間にクレカの作業ができる。
+5. **登録**（利用者が顧問先と件数を決めたときに）: ［登録］→ 窓の数が表と同じ → 件数を少なくして［登録する］→ 帯の件数が進む → 終わりの帯 → 表の「残り」が減る → freee の画面で中身を確かめる。
+6. 見張り役を止めた状態（Claude が利用者の了解で止める）: 3 分ほどで「止まっています」になり、［下見］［登録］が押せない。動かし直すと戻る。
+7. 2 つのタブで同じ画面を開き、片方で依頼を出した後にもう片方で［下見］→「ほかの依頼が動いています」。
+
+## 8. Claude の判断（利用者の決定ではないもの。違えば直す）
+
+1. 入口を上の並びのボタンにし、全顧問先を 1 つの表で出す（§5.2。§11 の 1 で確かめる）。
+2. 動いている依頼の控えは、マスターのタブでなくスクリプトプロパティに持つ（Sheets の読取の上限を食わない。設計書 §12「新しいタブは作らない」）。
+3. 1 回限りの印（G5）は画面が作る UUID。サーバーが配る形にしない（窓を開くたびの往復を増やさない。二重の押し・再送を止める役目は同じ）。下見にも当てる。
+4. `webAppBootstrap` には `{configured}` だけを足し、合図・まとめ・動いている依頼は別の入口で読む（§4.11 の 2）。
+5. エラーのカタログ（`06_ErrorCatalog.gs`）にコードを足さない（今あるテスト `phase0` を変えないため。文は画面の表で持つ）。
+6. 「まとめが今のものか」（設計書 §4.4）は、**画面が知っている依頼**（控えの `lastWorkerEnded`）とだけ比べる。
+7. 見張り役が別の依頼で忙しいとき（合図の `busy`）は、依頼を出す前に断る（`WORKER_BUSY`）。
+8. 終わりの監査が書けなければ控えを空にしない（F5）。
+9. 画面から頼める下見は「全顧客」か「1 顧客」。複数の顧客を選んだ下見（約束の上はできる）は足さない。
+10. 下見にも軽い確認の窓を出す（freee の窓が開くことを先に知らせる）。
+11. 見張りの上限は 6 時間（全顧客の下見は長くて 3 時間で見張り役が止める。登録は 2 時間で `overdue`）。
+12. 終わった依頼の掃除（90 日）と、詰まった控えを閉じる運用関数を第 1 歩に入れる。
+13. 結果が分からない行の日付・金額・口座名は画面にだけ出し、監査には件数だけを書く。
+
+## 9. 直さず記録するもの（先に分かっている弱さ）
+
+1. 受け渡しフォルダに書ける者（オーナーのアカウントを使える人・このパソコンで動くプログラム）が偽の依頼を置ける（設計書 §6.3 の残る穴。§11 の 8 で利用者が受け入れ済み）。画面は、自分が出した依頼しか見張らない。
+2. 画面を通らない依頼（Claude が手で置いたものなど）が終わった後は、まとめの `basedOnRequestId` が画面の知らない ID になり、［登録］が押せないままになる。**画面から下見を 1 回やり直すと戻る。**
+3. 共有の確かめは、受け渡しフォルダと子フォルダまで。中の 1 つ 1 つのファイルが別に共有されていないかは見ない。
+4. 依頼ファイルを書いた後に画面のサーバーが落ち、確かめができなかったときは、12 分（G11）たつまで次の依頼を出せないことがある。
+5. キャッシュが消えると（6 時間・混み具合）、「前に見たものより古いファイル」の見張りは最初からになる。登録の了解は G1 の 6 つの値の比べが守る。
+6. 事業所名は freee の名前のまま出る（クレカの顧客一覧の名前と違うことがある）。
+7. 2 つのプロパティを入れる前に第 2 歩だけを入れても何も出ない（順は §6）。
+8. 起動直後・スリープ明けの同期の遅れは測っていない（設計書 §13.3）。遅れが 3 分を超えると「止まっています」と出て、依頼が出せない（止まる側）。
+
+## 10. 変えてよいファイル（まとめ）
+
+- 第 1 歩: 新しい `src/68_FreeeBank.gs`・`src/80_WebApp.gs`（§4.11 だけ）・`test/freee-bank.test.js`・`test/gas-stubs.js`・`test/gas-harness.js`（足すだけ）・`test/webapp-settings-load.test.js`（`wsl 5` の数字だけ）
+- 第 2 歩: `src/81_WebAppUi.html`・`test/freee-bank-ui.test.js`・`test/kw26-ui-helpers.js`（足すだけ）
+- 触らない: `02`・`03`・`06`・`59`・`62`・`65`〜`67`・`10`〜`58`・`70`・`71`・`appsscript.json`・直下の `src/`（ジョブ）・別プロジェクト `freee自動登録`
+
+## 11. 利用者に確かめること
+
+1. **入口と見せ方**: 設計書 §8.1 は「顧客を選んだ後の切り替え（クレカ明細｜現金レシート）に［口座明細(freee)］を足し、顧客ごとの欄を出す」案だった。この仕様は、**上の並び（取込・記帳の隣）にボタンを置き、全顧問先を 1 つの表で出す**形にした。理由: 月次は「全顧客を下見 → 顧問先ごとに件数を見て登録」の順で、全体の表が作業の場になる／クレカに登録していない顧問先（今は大半）は左の顧客一覧に無いので、顧客を選んでからの形では出せない。どちらにするか。→ **2026-12-11 利用者「了解」＝上の並びのボタン＋全顧問先の表。あわせて仕様の全体（§8 の Claude の判断を含む）も了解。**
+
+## 12. 記録
+
+（実装・監査・本番反映・受入の記録をここに足す）
