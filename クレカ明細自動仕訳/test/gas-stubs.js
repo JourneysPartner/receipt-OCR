@@ -545,8 +545,27 @@ class MemoryDriveFile {
     // 最後に更新した人（`Drive.Files.list`／`get` の `lastModifyingUser(me)`）。
     // 指定が無ければ今までどおり欄を持たせない（既存テストの形を変えない）。
     this.lastModifyingUser = options.lastModifyingUser;
+    // 持ち主（口座明細の受け渡しフォルダの確かめだけが使う。既定は null）。
+    // 既存のファイルの直列化（`JSON.stringify`）を変えないよう、列挙しない。
+    Object.defineProperty(this, 'ownerEmail', {
+      value: options.ownerEmail === undefined ? (options.owner || null) : options.ownerEmail,
+      writable: true, enumerable: false, configurable: true
+    });
+    // `getBlob` を呼ばれた回数（大きさで読まないことを数える。既定は 0）。
+    // 数えるだけで、ファイルの直列化には出さない。
+    Object.defineProperty(this, 'blobReads', {
+      value: 0, writable: true, enumerable: false, configurable: true
+    });
     // Drive への書込を数える口（S2・reg 18）。テストの模型だけが使う。
     this.onWrite = typeof options.onWrite === 'function' ? options.onWrite : null;
+    // `isTrashed` を呼ばれた回数と、何回目で投げるか（口座明細の「読めない」を
+    // 試すテストだけが使う。既定は 0＝投げない）。直列化には出さない。
+    Object.defineProperty(this, 'trashedCalls', {
+      value: 0, writable: true, enumerable: false, configurable: true
+    });
+    Object.defineProperty(this, 'trashedFailureOnCall', {
+      value: 0, writable: true, enumerable: false, configurable: true
+    });
     // 一覧の File 代用品を展開しても、種類で判定するための口を引き継ぐ。
     this.getMimeType = this.getMimeType.bind(this);
   }
@@ -557,11 +576,27 @@ class MemoryDriveFile {
     if (this.onWrite) this.onWrite('renameFile', this.id, {name: String(name)});
     this.name = String(name); return this;
   }
-  getBlob() { return this.utilities.newBlob(this.bytes, this.contentType, this.name); }
+  getBlob() { this.blobReads += 1; return this.utilities.newBlob(this.bytes, this.contentType, this.name); }
   getMimeType() { return this.contentType; }
+  getOwner() {
+    return this.ownerEmail === null || this.ownerEmail === undefined ?
+      null : {getEmail: () => String(this.ownerEmail)};
+  }
+  /** 口座明細の掃除（`opsFreeeBankSweep`）だけが使う。 */
+  setTrashed(flag) {
+    this.trashed = Boolean(flag);
+    if (this.onWrite) this.onWrite('trashFile', this.id, {trashed: this.trashed});
+    return this;
+  }
   getTargetMimeType() { return this.targetMimeType; }
   getTargetId() { return this.targetId; }
-  isTrashed() { return this.trashed; }
+  isTrashed() {
+    this.trashedCalls = Number(this.trashedCalls || 0) + 1;
+    if (this.trashedFailureOnCall && this.trashedCalls >= this.trashedFailureOnCall) {
+      throw new Error('Fake isTrashed failure');
+    }
+    return this.trashed;
+  }
   getSize() { return this.bytes.length; }
   getLastUpdated() { return new Date(this.lastUpdated.getTime()); }
   getEditors() { return (this.editors || []).map((email) => ({getEmail: () => String(email)})); }
@@ -600,8 +635,11 @@ function createGasStubs() {
   // 数えるための記録であり、既存の振る舞いには影響しない。
   const driveOps = [];
   const openedSpreadsheetIds = [];
+  let driveOpListener = null;
   const recordDrive = (op, id, extra) => {
-    driveOps.push(Object.assign({op: String(op), id: String(id)}, extra || {}));
+    const entry = Object.assign({op: String(op), id: String(id)}, extra || {});
+    driveOps.push(entry);
+    if (driveOpListener) driveOpListener(Object.assign({}, entry));
   };
   // 記録するのは、模型が実際に持つ書込の方法だけ（F5）。名前だけあって
   // どこからも記録されない `moveFile`・`trashFile`・`updateContent`・
@@ -612,6 +650,14 @@ function createGasStubs() {
   const DRIVE_WRITE_OPS_ = ['renameFile', 'copyFile', 'createFolder', 'updateFile'];
   const isDriveWrite = (operation) => DRIVE_WRITE_OPS_.indexOf(String(operation.op)) >= 0;
   let folderCounter = 0;
+  let folderCreateCounter = 0;
+  let folderCreateFileCalls = 0;
+  let folderCreateFileFailure = 'none';
+  let folderGetFilesByNameFailures = [];
+  let folderGetFilesByNameFailuresByFolder = {};
+  let folderGetFilesByNameEmptyByFolder = {};
+  let folderSharingAccessCalls = 0;
+  let rootFolderId = 'stub_root';
   let spreadsheetCopyCounter = 0;
   let stubClock = null;
   let driveCreateCounter = 0;
@@ -762,6 +808,15 @@ function createGasStubs() {
       fileIds: (options.fileIds || []).map(String),
       subFolderIds: (options.subFolderIds || []).map(String),
       editors: (options.editors || []).map(String),
+      // 口座明細の確かめ（G6）だけが使う。既定は今までどおり「秘密・持ち主なし」。
+      viewers: (options.viewers || []).map(String),
+      sharingAccess: options.sharingAccess || 'PRIVATE',
+      sharingPermission: options.sharingPermission || 'NONE',
+      ownerEmail: options.ownerEmail === undefined ? (options.owner || null) : options.ownerEmail,
+      trashed: options.trashed === true,
+      // `isTrashed` を何回目で投げるか（口座明細の「読めない」を試すテストだけ）。
+      trashedCalls: 0,
+      trashedFailureOnCall: Number(options.trashedFailureOnCall || 0),
       readAllowed: options.readAllowed !== false};
     folders.set(folder.id, folder);
     const parentIds = options.parentIds ||
@@ -779,10 +834,84 @@ function createGasStubs() {
       .filter((parent) => parent.readAllowed !== false &&
         (parent.subFolderIds || []).map(String).includes(String(folder.id)))
       .map((parent) => folderHandle(parent))),
+    isTrashed: () => {
+      folder.trashedCalls = Number(folder.trashedCalls || 0) + 1;
+      if (folder.trashedFailureOnCall && folder.trashedCalls >= folder.trashedFailureOnCall) {
+        throw new Error('Fake isTrashed failure');
+      }
+      return folder.trashed === true;
+    },
+    getSharingAccess() { folderSharingAccessCalls += 1; return folder.sharingAccess || 'PRIVATE'; },
+    getSharingPermission() { return folder.sharingPermission || 'NONE'; },
+    getOwner() {
+      return folder.ownerEmail === null || folder.ownerEmail === undefined ?
+        null : {getEmail: () => String(folder.ownerEmail)};
+    },
+    getViewers() {
+      return (folder.viewers || []).map((email) => ({getEmail: () => String(email)}));
+    },
     getFiles: () => {
       recordDrive('listFiles', folder.id);
       return iteratorFor((folder.fileIds || [])
         .map((id) => driveFileHandle(id)).filter(Boolean));
+    },
+    getFilesByName(name) {
+      // 作った直後は見えない、を模す口（投げずに 0 個を 1 回だけ返す）。
+      const emptyQueue = folderGetFilesByNameEmptyByFolder[folder.id];
+      if (emptyQueue && emptyQueue.length && emptyQueue.shift()) {
+        recordDrive('listFilesByName', folder.id, {name: String(name)});
+        return iteratorFor([]);
+      }
+      const byFolder = folderGetFilesByNameFailuresByFolder[folder.id];
+      if (byFolder && byFolder.length) {
+        const folderFailure = byFolder.shift();
+        if (folderFailure) throw (folderFailure instanceof Error ? folderFailure : new Error(String(folderFailure)));
+      }
+      if (folderGetFilesByNameFailures.length) {
+        const failure = folderGetFilesByNameFailures.shift();
+        if (failure) throw (failure instanceof Error ? failure : new Error(String(failure)));
+      }
+      recordDrive('listFilesByName', folder.id, {name: String(name)});
+      const items = [];
+      (folder.fileIds || []).map((id) => driveFileHandle(id)).filter(Boolean).forEach((handle) => {
+        if (String(handle.getName()) !== String(name)) return;
+        try { if (handle.isTrashed()) return; } catch (ignored) { return; }
+        items.push(handle);
+      });
+      return iteratorFor(items);
+    },
+    getFoldersByName(name) {
+      const items = (folder.subFolderIds || []).map((id) => folders.get(String(id)))
+        .filter((item) => item && item.readAllowed !== false && item.name === String(name) &&
+          item.trashed !== true);
+      return iteratorFor(items.map((item) => folderHandle(item)));
+    },
+    createFile(name, content, mimeType) {
+      folderCreateFileCalls += 1;
+      if (folderCreateFileFailure === 'throwBefore') {
+        throw new Error('Fake folder createFile failure');
+      }
+      folderCreateCounter += 1;
+      let createdId = `stub_created_${folderCreateCounter}`;
+      while (files.has(createdId) || spreadsheets.has(createdId)) {
+        folderCreateCounter += 1;
+        createdId = `stub_created_${folderCreateCounter}`;
+      }
+      const created = new MemoryDriveFile(createdId, {
+        name: String(name),
+        data: content,
+        contentType: mimeType || 'text/plain',
+        ownerEmail: folder.ownerEmail,
+        onWrite: (op, fileId, extra) => recordDrive(op, fileId, extra)
+      }, Utilities);
+      files.set(createdId, created);
+      if ((folder.fileIds || []).map(String).indexOf(createdId) < 0) folder.fileIds.push(createdId);
+      recordDrive('createFile', createdId,
+        {name: String(name), parents: [folder.id], mimeType: String(mimeType || '')});
+      if (folderCreateFileFailure === 'throwAfter') {
+        throw new Error('Fake folder createFile failure after create');
+      }
+      return created;
     },
     getFolders: () => iteratorFor((folder.subFolderIds || [])
       .map((id) => folders.get(String(id))).filter((item) => item && item.readAllowed !== false)
@@ -1331,8 +1460,20 @@ function createGasStubs() {
       recordDrive('getFolderById', id);
       const folder = folders.get(String(id)); if (!folder || folder.readAllowed === false) throw new Error(`Folder not found or denied: ${id}`);
       return folderHandle(folder);
-    }
+    },
+    getRootFolder() {
+      if (!folders.has(rootFolderId)) newFolder(rootFolderId, {name: 'My Drive'});
+      return folderHandle(folders.get(rootFolderId));
+    },
+    Access: Object.freeze({
+      PRIVATE: 'PRIVATE', ANYONE_WITH_LINK: 'ANYONE_WITH_LINK', ANYONE: 'ANYONE',
+      DOMAIN_WITH_LINK: 'DOMAIN_WITH_LINK', DOMAIN: 'DOMAIN'
+    }),
+    Permission: Object.freeze({
+      NONE: 'NONE', VIEW: 'VIEW', EDIT: 'EDIT', COMMENT: 'COMMENT', OWNER: 'OWNER'
+    })
   };
+  const MimeType = Object.freeze({PLAIN_TEXT: 'text/plain'});
   // Drive Advanced Service（v3）。copy はXLSX→Googleシート変換だけを模す。
   let driveCopyCounter = 0;
   let driveListFailures = [];
@@ -1726,6 +1867,69 @@ function createGasStubs() {
       files.set(String(id), file); return file;
     },
     createFolder(id, options = {}) { return newFolder(id, options); },
+    getFolder(id) { return folders.get(String(id)) || null; },
+    setFolderOptions(id, options = {}) {
+      const folder = folders.get(String(id));
+      if (!folder) throw new Error(`Folder not found: ${id}`);
+      Object.keys(options).forEach((key) => {
+        if (key === 'viewers' || key === 'editors') folder[key] = (options[key] || []).map(String);
+        else folder[key] = options[key];
+      });
+      return folder;
+    },
+    setRootFolder(id) { rootFolderId = String(id); },
+    getRootFolderId: () => rootFolderId,
+    /** `isTrashed` を throwOnCall 回目から投げさせる（0・null で戻す）。 */
+    setFileIsTrashedFailure(id, throwOnCall) {
+      const file = files.get(String(id));
+      if (!file) throw new Error(`File not found: ${id}`);
+      file.trashedCalls = 0;
+      file.trashedFailureOnCall = throwOnCall === null || throwOnCall === undefined ?
+        0 : Math.max(1, Number(throwOnCall));
+      return file;
+    },
+    /** フォルダの `isTrashed` を throwOnCall 回目から投げさせる（0・null で戻す）。 */
+    setFolderIsTrashedFailure(id, throwOnCall) {
+      const folder = folders.get(String(id));
+      if (!folder) throw new Error(`Folder not found: ${id}`);
+      folder.trashedCalls = 0;
+      folder.trashedFailureOnCall = throwOnCall === null || throwOnCall === undefined ?
+        0 : Math.max(1, Number(throwOnCall));
+      return folder;
+    },
+    setFolderCreateFileFailure(mode) { folderCreateFileFailure = String(mode || 'none'); },
+    getFolderCreateFileCalls: () => folderCreateFileCalls,
+    setFolderGetFilesByNameFailures(failures) { folderGetFilesByNameFailures = (failures || []).slice(); },
+    setFolderGetFilesByNameFailuresFor(folderId, failures) {
+      folderGetFilesByNameFailuresByFolder[String(folderId)] = (failures || []).slice();
+    },
+    /** 次の `getFilesByName` を、投げずに 0 個で返させる（真の回数ぶん）。 */
+    setFolderGetFilesByNameEmptyFor(folderId, values) {
+      folderGetFilesByNameEmptyByFolder[String(folderId)] = (values || []).slice();
+    },
+    getFolderSharingAccessCalls: () => folderSharingAccessCalls,
+    resetFolderSharingAccessCalls() { folderSharingAccessCalls = 0; },
+    setFileContent(id, content) {
+      const file = files.get(String(id));
+      if (!file) throw new Error(`File not found: ${id}`);
+      file.bytes = toBuffer(content);
+      return file;
+    },
+    setFileLastUpdated(id, value) {
+      const file = files.get(String(id));
+      if (!file) throw new Error(`File not found: ${id}`);
+      file.lastUpdated = value === null || value === undefined ? new Date() : new Date(value);
+      return file;
+    },
+    getFileBlobReads(id) {
+      const file = files.get(String(id));
+      return file ? Number(file.blobReads || 0) : 0;
+    },
+    resetFileBlobReads() {
+      files.forEach((file) => { file.blobReads = 0; });
+    },
+    onDriveOp(fn) { driveOpListener = typeof fn === 'function' ? fn : null; },
+    removeScriptCacheValue(key) { scriptCacheValues.delete(String(key)); },
     setDriveListFailures(failures) { driveListFailures = failures.slice(); },
     setDriveUpdateFailures(failures) { driveUpdateFailures = (failures || []).slice(); },
     setDriveGetHook(fn) { driveGetHook = typeof fn === 'function' ? fn : null; },
@@ -1884,10 +2088,10 @@ function createGasStubs() {
     roundTrips() { return {rangeReads: roundTrips.rangeReads, rangeWrites: roundTrips.rangeWrites, flushes: roundTrips.flushes}; },
     resetRoundTrips() { roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; },
     resetApiCallCounts() { apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; },
-    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; driveUpdateFailures = []; driveGetHook = null; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; }
+    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; driveUpdateFailures = []; driveGetHook = null; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; folderCreateCounter = 0; folderCreateFileCalls = 0; folderCreateFileFailure = 'none'; folderGetFilesByNameFailures = []; folderGetFilesByNameFailuresByFolder = {}; folderGetFilesByNameEmptyByFolder = {}; folderSharingAccessCalls = 0; rootFolderId = 'stub_root'; driveOpListener = null; }
   };
   return {Utilities, SpreadsheetApp, Sheets, DriveApp, Drive, Logger, LockService, Session,
-    PropertiesService, CacheService, ScriptApp, MailApp, HtmlService, UrlFetchApp, control};
+    PropertiesService, CacheService, ScriptApp, MailApp, HtmlService, UrlFetchApp, MimeType, control};
 }
 
 module.exports = {createUtilitiesStub, createGasStubs, columnToNumber, numberToColumn, parseA1};

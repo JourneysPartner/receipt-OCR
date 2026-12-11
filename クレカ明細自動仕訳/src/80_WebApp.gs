@@ -364,7 +364,7 @@ function webAppBootstrap() {
       if (a.customerName !== b.customerName) return a.customerName < b.customerName ? -1 : 1;
       return a.customerId < b.customerId ? -1 : (a.customerId > b.customerId ? 1 : 0);
     });
-    return {
+    var result = {
       actor: scope.userEmail,
       isOwner: scope.isOwner,
       customers: customers,
@@ -372,6 +372,16 @@ function webAppBootstrap() {
       maxFilesPerImport: WEBAPP_MAX_FILES_PER_IMPORT_,
       version: VERSIONS.CODE
     };
+    // 口座明細（freee）の 2 つのプロパティがそろっているときだけ、オーナーに
+    // 印を足す（G9）。読めない・そろっていないときは今の返事のまま。
+    if (scope.isOwner === true) {
+      try {
+        if (freeeBankConfigured_()) result.freeeBank = {configured: true};
+      } catch (ignored) {
+        // プロパティが読めないときは鍵を足さない。
+      }
+    }
+    return result;
   });
 }
 
@@ -576,6 +586,28 @@ function webAppCashStatus(customerId) {
 function webAppStartCashRun(customerId) {
   return webAppInvoke_(function() {
     return startCashRun_(String(customerId));
+  });
+}
+
+/** 口座明細（freee）の一覧（§4.10。本体は 68）。 */
+function webAppFreeeBankOverview() {
+  return webAppInvoke_(function() {
+    return freeeBankOverview_();
+  });
+}
+
+/** 口座明細（freee）の依頼（§4.8。本体は 68）。 */
+function webAppFreeeBankStart(request) {
+  return webAppInvoke_(function() {
+    return freeeBankEnqueue_(request);
+  });
+}
+
+/** 口座明細（freee）の状態（§4.9。本体は 68）。Sheets API を呼ばない。 */
+function webAppFreeeBankStatus(requestId) {
+  return webAppInvoke_(function() {
+    authorizeOwner(FREEE_BANK_OPERATION_.STATUS);
+    return freeeBankStatus_(String(requestId));
   });
 }
 

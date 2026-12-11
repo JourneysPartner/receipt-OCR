@@ -20,6 +20,7 @@ class GasHarness {
       Sheets: stubs.Sheets,
       DriveApp: stubs.DriveApp,
       Drive: stubs.Drive,
+      MimeType: stubs.MimeType,
       Logger: stubs.Logger,
       ScriptApp: stubs.ScriptApp,
       LockService: stubs.LockService,
