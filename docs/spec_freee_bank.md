@@ -1,6 +1,6 @@
 # 口座明細（freee）を「取込・記帳」の画面に統合する（段階 C・画面の側） 仕様・設計
 
-版 1.0（2026-12-11。**利用者が了解した**＝§11。中身は案 0.1 のまま）。
+版 1.1（2026-12-11。版 1.0 を**利用者が了解した**＝§11。1.1 は第 1 歩の実装と監査で、止まる側へ変えた所を本文に写したもの＝§4.8 の 13・§4.12・§4.13・§9 の 9〜12。経緯は §12.1）。
 
 元の設計書は、手元専用の別プロジェクト `freee自動登録` の `docs/05-統合の設計書案.md`（版 0.7。以下「設計書」）。**設計書の §4〜§6 が 2 つのプロジェクトの間の約束**で、この文書はその約束の画面の側（設計書 §8・G1〜G11）を、関数・処理の順・テストまで具体にしたもの。食い違えば設計書の §4〜§6 が勝つ（食い違いを見つけたら実装を止めて報告する）。
 
@@ -242,10 +242,11 @@ FREEE_BANK_OPERATION_ = {OVERVIEW: 'WEBAPP:口座明細の一覧', START: 'WEBAP
 10. **控えを書く**: `state.active = {requestId, token, kind, all, managementId, planId, maxRows, createdAt}`、`state.recent` の終わりに `{token, requestId, kind, createdAt, closed:null}`（20 件を超えた分は頭から捨てる）→ `freeeBankStateWrite_(state)`。投げたら、失敗の監査（`after:{requestId, failed:'FREEE_BANK_WRITE_FAILED'}`・`reason:'WEBAPP_FAILED'`。書けなくても握る）を書いて `FREEE_BANK_WRITE_FAILED`（ファイルは作らない）。
 11. **依頼ファイルを 1 回だけ作る**（F1）: `DriveApp.getFolderById(dirs.requests).createFile(requestId + '.json', text, MimeType.PLAIN_TEXT)`。
 12. 確かめ: `getFilesByName(requestId + '.json')` がちょうど 1 つで、中身が `text` と同じ → `{ok:true, requestId, duplicate:false}`。
-13. 11 が投げた・12 が合わないとき（**作り直さない**）:
-    - `getFilesByName` が 0 個を返した → 依頼は届いていない。控えを戻す（`active = null`、`recent` の今の 1 件の `closed = 'NOT_DELIVERED'`）→ 失敗の監査 → `FREEE_BANK_WRITE_FAILED`。
-    - 1 個あり中身が同じ → 12 と同じく成功。
-    - それ以外（2 個以上・中身が違う・確かめが投げた）→ 控えは**そのまま**にして `{ok:false, code:'FREEE_BANK_START_UNCONFIRMED', requestId}`（画面は動いている依頼として見張る。状態のファイルが出れば普通に進み、出なければ G11 が 12 分後に閉じる）。
+13. 11 が投げた・12 が合わないとき（**作り直さない。控えも戻さない**＝版 1.1）:
+    - 1 個あり中身が同じ → 12 と同じく成功（11 が投げていても）。
+    - それ以外（0 個・2 個以上・中身が違う・確かめが投げた・ごみ箱かどうかが分からない）→ 控えは**そのまま**にして `{ok:false, code:'FREEE_BANK_START_UNCONFIRMED', requestId}`（画面は動いている依頼として見張る。状態のファイルが出れば普通に進み、出なければ G11 が 12 分後に閉じる）。11 が投げていたときは失敗の監査（`after:{requestId, failed:'FREEE_BANK_START_UNCONFIRMED'}`・`reason:'WEBAPP_FAILED'`）も書く。
+    - **理由**: 作る呼び出しは、作れた後に投げることがあり、直後の名前の検索に出ないこともある。「0 個＝届いていない」として控えを戻すと、2 つ目の依頼が出せて、1 つ目も後から動けば、頼んだ件数を超えて登録されうる（版 1.0 は 0 個なら控えを戻す形だった）。`FREEE_BANK_WRITE_FAILED` は `createFile` より前（7・8・10）でだけ返す。
+14. 1 つの依頼の中では、見張り役の ID は `freeeBankDirs_` が読んだ 1 つの値だけを使う（フォルダの確かめ・合図の比べ・まとめの「前に見た」の鍵・依頼の `workerId`。プロパティを読み直さない）。`freeeBankDirs_` は `{ok:true, dirs, workerId}` を返し、`freeeBankWorker_(dirs, nowMs, workerId)`・`freeeBankCustomers_(dirs, state, workerId)`・`freeeBankPhase_(active, dirs, nowMs, workerId)`・`freeeBankSettleLocked_(state, dirs, nowMs, workerId)` はそれを受け取る。
 
 ### 4.9 状態を読む・閉じる
 
@@ -304,13 +305,23 @@ FREEE_BANK_OPERATION_ = {OVERVIEW: 'WEBAPP:口座明細の一覧', START: 'WEBAP
 ### 4.12 運用関数（`clasp run-function`。本番へ書くものは「見るだけ → 利用者の許可 → 書く」）
 
 - **`opsFreeeBankPrepare(folderName, workerId, apply)`**: オーナーだけ。`workerId` は UUID。マイドライブの直下で名前が `folderName` のフォルダ（ごみ箱でない）がちょうど 1 つ → §4.5 の 3〜5 と同じ確かめ → 見るだけの返事 `{ok, missing, action:'SET'|'ALREADY_SET'|'CHANGE'}`（**フォルダ ID を返さない**）。`apply === true` で `ok` のとき、監査（`FREEE_BANK_PREPARE`。`after` に ID を入れない）→ 2 つのプロパティを書く → 読み返す。今の値と同じなら `ALREADY_SET` で何も書かない。値が違う（`CHANGE`）ときは、控えに `active` があれば書かない。**フォルダは作らない**（もうある。無ければ止めて報告）。
-- **`opsFreeeBankCheck()`**: オーナーだけ・読むだけ。`{ready, missing, worker: 状態, customers:{state, current, count}, active: phase か null}`（名前・ID を返さない）。
-- **`opsFreeeBankCloseActive(apply)`**: オーナーだけ。控えの `active` を見せる（依頼 ID・種類・`createdAt`・今の `phase`）。`apply === true` で、監査（`FREEE_BANK_END`・`reason:'OPS'`）→ `closed = 'OPS'`・`active = null`。**依頼ファイルは消さない**（見張り役の側には何もしない。見張り役が動かすかどうかは見張り役の台帳と期限が決める）。状態のファイルが壊れたままなどで画面が詰まったときの出口。使うのは Claude が利用者の許可を得たときだけ。
+- **`opsFreeeBankCheck()`**: オーナーだけ・**読むだけ**（終わりを見つけても控え・監査を書かない。`freeeBankStatus_` でなく `freeeBankPhase_` で見る）。`{ok, ready, missing, worker: 状態, customers:{state, current, count}, active: phase か null}`（名前・ID を返さない）。
+- **`opsFreeeBankCloseActive(expectedRequestId, apply)`**（版 1.1 で引数を足した）: オーナーだけ。見るだけ（`apply !== true`）は控えの `active` を見せる（依頼 ID・種類・`createdAt`・今の `phase`）。`apply === true` は、ロックの中で次の順に:
+  1. 控えを読み直す。`active` が無ければ何もしない。`active.requestId !== expectedRequestId` → `ACTIVE_CHANGED`（**見せた依頼だけを閉じる**）。
+  2. フォルダが読めるなら、先に普通の閉じ方（`freeeBankSettleLocked_`）を試す。それで閉じれば `{ok:true, applied:false, settled: phase}`（見張り役の終わりは `WORKER` として閉じ、`lastWorkerEnded` を残す）。終わりの監査は書けたが控えが書けなかった → `SETTLE_PENDING`。状態が読めて動いている（`RECEIVED`・`LOGIN_WAIT`・`RUNNING`）→ `STILL_RUNNING`。
+  3. `createdAt` から 12 分たっていない → `TOO_EARLY`（まだ見張り役が拾えるので閉じない）。
+  4. 監査（`FREEE_BANK_END`・`reason:'OPS'`）→ `closed = 'OPS'`・`active = null` → `{ok:true, applied:true, closed:{requestId, kind}}`。
+  **依頼ファイルは消さない**（見張り役の側には何もしない）。状態のファイルが壊れたままなどで画面が詰まったときの出口。使うのは Claude が利用者の許可を得たときだけ。
+- `opsFreeeBankPrepare` の書く側は、設定の読み直し・控えの確かめ・監査・2 つのプロパティ・読み返しを 1 つのロックの中で行う。ロックの外で見せた動作（`SET`・`CHANGE`）と中で読み直した動作が違えば `ACTION_CHANGED` で何も書かない。`opsFreeeBankSweep` の書く側は、控えの読み直し（動き出した依頼を外す）と監査をロックの中で行い、ごみ箱へ入れるのはロックを外した後（対象はどれも 90 日より古い）。
 - **`opsFreeeBankSweep(apply)`**（設計書 §4.1 の 90 日）: `requests/`・`status/` の、名前が `<UUID>.json` のファイルのうち、(a) 状態のファイルが終わりの状態で `finishedAt` が 90 日より前の依頼の 2 つのファイル (b) 状態のファイルが無く `createdAt` が 90 日より前の依頼ファイル、を数える。`apply === true` で、監査（件数だけ）→ `setTrashed(true)`。控えの `active` の依頼は触らない。`state/`・`worker/` は触らない。
 
 ### 4.13 返事の `code`（`{ok:false, code}`。エラーのカタログには足さない）
 
 `BAD_REQUEST`・`FREEE_BANK_NOT_READY`（`missing`）・`FREEE_BANK_STATE_INVALID`・`REQUEST_ACTIVE`・`WORKER_NOT_ALIVE`（`worker`）・`WORKER_BUSY`・`CUSTOMERS_UNREADABLE`・`UNKNOWN_CUSTOMER`・`JOURNALS_UNREADABLE`・`CUSTOMERS_NOT_CURRENT`・`NOT_PLANNED`・`OPEN_RECORD`・`STALE_VIEW`・`BAD_COUNT`・`FREEE_BANK_WRITE_FAILED`・`FREEE_BANK_START_UNCONFIRMED`（`requestId`）。
+
+運用関数だけが返すもの（版 1.1）: `ACTIVE_CHANGED`・`TOO_EARLY`・`SETTLE_PENDING`・`STILL_RUNNING`（`opsFreeeBankCloseActive`）・`ACTION_CHANGED`（`opsFreeeBankPrepare`）。
+
+版 1.1 で足した決まり（§4.4・§4.9 に当たる）: ファイル・フォルダの `isTrashed()` が投げたら「無い」でなく「読めない」（`freeeBankReadJson_` は `UNREADABLE`、依頼ファイルの確かめは未確認、子フォルダは null）／終わりの監査は依頼と理由ごとに 1 回（`freeeBankEndAuditOnce_`。書けた印をキャッシュ `FREEE_BANK_SEEN_V1_END_<依頼ID>_<理由>` に 6 時間。控えが書けなかった次の回は監査を繰り返さず控えだけ書き直す。印が読めなければもう 1 回書く）／控えは写しを書いてから手元へ反映する／まとめの「前に見た」の鍵は `'C_' + 見張り役の ID`。
 
 例外にするのは、認可の拒否（今の `AuthorizationError`）・`REQUIRED_LOG_WRITE_FAILED`・ロックが取れない（今の `LEASE_CONFLICT`）だけ。
 
@@ -528,6 +539,10 @@ FREEE_POLL_MS = 15000;  FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;  FREEE_REFRESH_MA
 6. 事業所名は freee の名前のまま出る（クレカの顧客一覧の名前と違うことがある）。
 7. 2 つのプロパティを入れる前に第 2 歩だけを入れても何も出ない（順は §6）。
 8. 起動直後・スリープ明けの同期の遅れは測っていない（設計書 §13.3）。遅れが 3 分を超えると「止まっています」と出て、依頼が出せない（止まる側）。
+9. （監査 L4）掃除（`opsFreeeBankSweep`）は依頼 1 つにつき Drive を数回呼ぶ。依頼が数百たまると、見るだけでも 6 分の上限に届くかもしれない。届いたら、状態のフォルダを 1 回で読む形・1 回の件数の上限を足す。
+10. （監査 L6）画面の側で閉じた依頼（G11・運用）を、見張り役が後から終わらせる（同期が大きく遅れて `EXPIRED` など）と、まとめの `basedOnRequestId` が画面の知らない終わりになり、［登録］が押せないままになる。2 と同じく、**画面から下見を 1 回やり直すと戻る。**
+11. （監査 L7）本物の GAS でしか分からない点。どれも止まる側で、準備の見るだけ（§6 の 2.1）と第 2 歩の試しで分かる: `Folder.getSharingPermission()` が、共有していないマイドライブのフォルダで `NONE` を返すか／`Folder.getEditors()` に持ち主が入らないか（どちらかが違えば、準備がいつも `QUEUE_NOT_PRIVATE`）／`google.script.run` が値 null の鍵（全顧客の下見の `managementId:null`）を落とさないか（落とすなら全顧客の下見がいつも `BAD_REQUEST`）／作った直後の `getFilesByName` に、作ったファイルが出るか（出なければ依頼のたびに `FREEE_BANK_START_UNCONFIRMED`。依頼は届いていて、状態のファイルが出れば普通に進む）。
+12. 作る呼び出しが本当に失敗したとき（ファイルが無い）も、控えは残る。G11 が閉じるまで 12 分ほど、次の依頼が出せない（4 と同じ待ち。§4.8 の 13）。
 
 ## 10. 変えてよいファイル（まとめ）
 
@@ -541,4 +556,16 @@ FREEE_POLL_MS = 15000;  FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;  FREEE_REFRESH_MA
 
 ## 12. 記録
 
-（実装・監査・本番反映・受入の記録をここに足す）
+### 12.1 第 1 歩（サーバー）の実装と監査（2026-12-11）
+
+- worktree `receipt-20261211-freee-bank`・ブランチ `go/freee-bank`（main `d9f1a2c` から）。始める前の全テスト 2574/2671（97 は `test/fixtures/` が無い ENOENT）。
+- go-job 5 回（OpenCode・`opencode-go/deepseek-v4.1-flash`）: 1 回目＝実装とテスト（34 分で報告なしに終わった。変異は未着手）／2 回目＝今あるテスト 2 本の直し（`diag 8`＝偽のファイルに足した欄が見えていた・`pace 3`＝`fb` のテストが時計を戻していなかった。どちらも今あるテストは変えずに直した）とテストの追加・変異 M1〜M13／3 回目＝変異 M14〜M24／4 回目＝監査の直し／5 回目＝再監査の Low の直し。**変異 M1〜M24 は全部、`fb` のテストが赤になった**（M23 は今ある `cashrun 11` も赤＝G9 のとおり）。
+- ブランチのコミット `ebf0a3d`（6 ファイル。新しい `68_FreeeBank.gs` 1,522 行・`freee-bank.test.js` 59 本）。Claude が各回の差分を全部読み、worktree で全テスト **2633/2730**（落ちたのは始める前と同じ 97 件だけ）。`68` に `UrlFetchApp`・`freee.co.jp`・`getLastUpdated` は無い。
+- **Opus 5.5 xhigh 監査**: Critical 0・High 0・Medium 3・Low 7。直しの差分の再監査: Critical・High・Medium 0（前の指摘は全部「直った」）・新しい Low 4。Medium と Low は、次の 3 つを除いて全部直した。直さず記録＝§9 の 9（掃除の時間）・10（閉じた依頼を見張り役が後で終わらせたとき）・11（本物の GAS で確かめる 4 点）。
+- **仕様から変えた所（止まる側へ。版 1.1 の本文に写した）**:
+  1. §4.8 の 13: 依頼ファイルを作る呼び出しの後は、確かめが「1 個・同じ中身」でなければ、**控えを戻さず** `FREEE_BANK_START_UNCONFIRMED`（Claude の判断と監査の Medium。版 1.0 は「0 個なら控えを戻す」）。
+  2. §4.12: `opsFreeeBankCloseActive` に閉じる依頼の ID の引数（見せた依頼だけを閉じる・先に普通の閉じ方・12 分より若い依頼は閉じない・読めて動いている依頼は閉じない）／`opsFreeeBankCheck` は読むだけ／準備と掃除の書き込みはロックの中（掃除のごみ箱入れはロックの外）／準備は見せた動作と違えば書かない。
+  3. 見張り役の ID は 1 つの依頼の中で 1 回だけ読む（§4.8 の 14）。`isTrashed()` が投げたら「読めない」。終わりの監査は依頼と理由ごとに 1 回。
+- 再監査の後に入れた Low 4 つ（5 回目）は、変えた行と関係するテストの確かめだけ（共通の決まりどおり、再々監査はしていない）。
+- 残っている小さいもの（記録だけ）: `fb 9d` の前半（キャッシュの読みが投げる）は、覚えを空にする行が無くても緑（後半の書きが投げる方で守っている）。
+- **まだしていないこと**: main への取り込み・main での全テスト・`clasp push`・`opsFreeeBankPrepare`。どれも利用者の了解を得てから。
