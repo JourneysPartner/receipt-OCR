@@ -277,10 +277,16 @@ for _row, rid, _write in writes:
 - T40 別のファイルの空の `reserved` は、このファイルの判定に効かない。
 - T41 済みの記録の状態が `manual_entry`・`low_confidence`・`written` のそれぞれで、行がリンクを持たなければ止める（§10.1 を `success` 以外でも確かめる。parametrize）。
 - Hypothesis の性質: 済みの記録の G 列が読めないときは飛ばす（`assert done_row is not None` を `continue` に。正しい実装でも落ちうる誤りだった）。上の `u` の条件も 1 つずつ確かめる。
-- 変異: V17 `u` の条件を外す／V18 `u` を全部のファイルで 1 つにする（ファイルを分けない）／V19 `>` を `>=` にする（T38 が赤）。
+- 変異: V17 `u` の条件を外す／V18 `u` を全部のファイルで 1 つにする（ファイルを分けない）／V19 `>` を `>=` にする（**確かめられない変異と分かった**: 拾う候補はリンクを持ち、`u` の行は持たないので、候補が `u` と同じ行になることは無く、結果はどの入力でも同じ。実装は `>` のまま。再監査でも同じ判断）。
 
 記録だけ（§9 に足す）: 状態 `error` で行は書けていた記録（§9 の 1 つ目）がある同じファイルでは、行のずれを見分けられないことがある。
 
+記録だけ（2 回目の再監査の低）: `u` は実行をまたいで数える。前の実行が残した「行を書いていない `reserved`」（期限の前）が小さい行にあると、後の実行で書けた同じファイルの `reserved` も拾わない（その明細は今までどおり読み直されて二重になりうる＝この仕様の前と同じで、悪くはならない。まとめの道では行と状態を同じ 1 回で書くので起きにくい）。直すなら「同じ `processed_at` の `reserved` だけで `u` を数える」。
+
 ## 11. 監査と入れた記録
 
-（ここに書く）
+- 実装（go-job・OpenCode + Go DeepSeek、2026-12-13）: 1 回目（§5・§7）→ fix1（§10.1〜§10.3）→ fix2（§10.5）。計 約 0.16 ドル。
+- 監査（Opus 5.5 xhigh、同じ監査役）: 1 回目 C0・H0・M2・L5 → §10.1〜§10.4 → fix1 の差分 C0・H0・M1・L2（M2 は閉じた・M1 に変形）→ §10.5 → fix2 の差分 **C0・H0・M0**（M1 も閉じた。残る限りは §9 と上の記録）＝監査の出口は満たした。
+- Claude が 3 回とも差分（本体・テスト）を全部読んだ。worktree の sbx で **1573 passed・1 xfailed**（始める前 1516）・`ruff check`・`ruff format --check` とも問題なし。
+- 期待が変わった今あるテスト（`tests/test_sheets_group.py` の 4 本。どれも §5.3・§10.2 の当然の変化で、弱めていない＝監査で確認）: `test_a_missing_and_a_twice_found_id_go_to_the_one_by_one_path`（読み 2 → 3 回＋ログ 1 つ）・`test_row_values_and_written_go_in_one_request`（先頭の F が 2 → 3 つ）・`test_unknown_ids_fall_back_to_the_reading_search_before_the_values` → `test_an_unknown_id_is_looked_up_and_written_in_the_same_batch`・`test_an_unknown_id_failure_stops_before_the_value_batch` → `test_an_unknown_id_read_failure_stops_before_the_value_batch`。
+- main への取り込み・push・§8 の確かめ: （ここに書く）
