@@ -1,0 +1,213 @@
+# レシート OCR: 状態が書けなかった予約で、同じ明細をもう一度記帳しない 仕様 1.0
+
+- 2026-12-13 起こした（種は `docs/spec_review_amount.md` §11.3 の中 2）。利用者の了解待ち。
+- リスク: 高（二重記帳・状態の移り変わり・金額）。監査は Opus 5.5 xhigh。
+- 実装は worktree の go-job（OpenCode + Go）。Claude はコード・テストを書かない。
+
+## 1. 目的
+
+出納帳の行は書けたのに、処理管理の状態が `reserved` のまま残ることがある。`reserved` は処理済みに数えないので、次の実行でそのファイルが読み直され、同じ明細が別の行にもう一度書かれる（金額が二重になる）。これを 2 か所で止める。
+
+1. **元で止める**: 状態 `written` が書けないと分かったら、出納帳の行を書かない。
+2. **始めに拾う**: 実行の始めに、`reserved` のまま残った予約の出納帳の行を見て、その予約のファイルのリンクが入っていれば「書き済み」にする（記帳し直さない）。
+
+## 2. 今の穴（コードで確かめた事実）
+
+`src/sheets/client.py`:
+
+- `update_reservation_status(rid, 状態)` は、予約の行番号を覚えていれば（`_reservation_rows`）その行へ直に書く。覚えていなければ `_read_process_log_all()` で処理管理を読んで探す。
+- `_read_process_log_all()` は `HttpError` を呑んで `[]` を返す。だから読めなかったとき・予約 ID が見つからないとき、`update_reservation_status` は例外を出さずに `False` を返す。**戻り値を見ている呼び出し元は 1 つも無い。**
+- 行番号を覚えないのは、(a) 予約が 3 回ぶつかった後の「確かめをしない最後の予約」、(b) 確かめの読みで自分の予約 ID が 1 行に決まらなかったとき。
+- まとめの道（本番の既定。`write_rows_and_mark_written`）は、覚えの無い予約 ID の `written` を行の値より前に 1 件ずつ書く。ここが `False` でも止まらず、行の値を書く → 行はあるのに状態は `reserved`。後の `update_reservation_statuses` も同じ理由で `False` → `reserved` のまま。
+- 1 明細ずつの道（`_write_item`・`_write_dual_review`・`_write_amount_invalid_as_manual`・`_manual_entry`）は、行を書いた後に `written` を書く。その後の状態の書き込みが全部失敗（例外でも `False` でも）すると、行はあるのに `reserved` のまま。
+- `get_processed_keys()` が数えるのは `success`・`low_confidence`・`manual_entry`・`written`・`duplicate` だけ。**`reserved` は期限（30 分）の前でも処理済みでない** → 次の実行が 30 分以内でも、そのファイルは読み直される。
+- `cleanup_stale_reservations` は、30 分より古い `reserved` を出納帳の行を見ずに `expired` にする。処理管理の読みは `_read_process_log_all()`（読めなければ黙って何もしない）。
+- `recover_stale_written` は、30 分より古い `written` を、出納帳の行が埋まっていれば `success`・空なら `expired` にする（この仕様では変えない）。
+- 出納帳の A 列（`cashbook_column_map["ファイルリンク"]`）には、どの行の書き方でも `DriveFile.drive_link`（`https://drive.google.com/file/d/<ファイル ID>/view`）がそのまま入る。処理管理の A 列はファイル ID、G 列は出納帳の行番号。
+
+## 3. 作業範囲
+
+- 変える: `src/sheets/client.py`（§5）・テスト（§7）・`README.md` の予約の状態の節（477〜489 行あたり。§5.6）。
+- 変えない: `src/processing/manager.py`（呼び出しの順・数え方・ログ）・`recover_stale_written`・`_read_process_log_all`・`_read_process_log_strict`・`_read_occupied_and_log`・`reserve_rows`・`reserve_rows_group`・`update_reservation_statuses`・`get_processed_keys`・`_DONE_STATUSES`・状態の名前・処理管理の列・設定と環境変数・`クレカ明細自動仕訳/` の下。
+- しないこと（記録だけ。§9）: 状態が `error` の行を出納帳から拾うこと・`text_first` の流れで行を書いた後の失敗を `error` にしない直し・`recover_stale_written` をリンクで確かめる形にすること。
+
+## 4. 安全の条件（変えない。すべてテストで確かめる）
+
+- S1 `reserved` を「書き済み」にするのは、出納帳のその行のリンクの欄が、その予約のファイルのリンクと**完全に同じ**ときだけ。空・別のファイル・読めない・決められないときは、今と同じ扱い（期限の後に `expired`）。
+- S2 始めの読みが失敗したら、空として進めない（例外をそのまま上げる）。
+- S3 `expired` にする条件は今と同じ（`reserved`・書き済みでない・`processed_at` が期限より古い）。期限の前の `reserved` を `expired` にしない。
+- S4 まとめの道で、覚えの無い予約 ID の `written` が書けなければ（例外でも `False` でも）、行の値を 1 つも送らない。
+- S5 この変更で増える書き込みは、処理管理の F 列（状態）だけ。出納帳（入力用）・AI 詳細ログ・マスターには 1 字も足さない。
+- S6 `dry_run`・validate では今どおり呼ばれない（`manager.py` は変えない）。
+- S7 ログと例外の文に、予約 ID・ファイル ID・リンク・表の値を出さない（件数と状態の名前だけ）。
+- S8 書き込みの入口の名乗りの確かめ（`_guard_write()`）は今どおり最初に呼ぶ。
+
+## 5. 実装（`src/sheets/client.py`）
+
+### 5.1 例外の型を足す
+
+`ProcessLogHeaderError` の近くに置く。
+
+```python
+class ReservationStatusError(RuntimeError):
+    """予約の状態を書けなかった（処理管理に予約の行が見つからない）。"""
+
+    def __init__(self) -> None:
+        super().__init__("処理管理に予約の行が見つからず、状態を書けません")
+```
+
+### 5.2 `_read_process_log_for_update(self) -> list[list[str]]`（新しい）
+
+処理管理 `A:Q` を `_execute(..., idempotent=True, sleep=self._sleep)` で読み、`r.get("values", [])` を返す。**`try` で囲まない**（`HttpError` はそのまま上げる）。タブの有無は確かめない。
+
+### 5.3 `update_reservation_status(self, reservation_id, new_status) -> bool`
+
+処理の順:
+
+1. `self._guard_write()`。
+2. 行番号を覚えていれば今どおり（その行の F へ 1 回書いて `True`）。**この道は 1 字も変えない。**
+3. 覚えていなければ、最大 2 回くり返す: `_read_process_log_for_update()` で読む → 上から探して最初に予約 ID が合った行の F へ書いて `True`（今と同じ「最初の一致」）。見つからなければもう 1 回だけ読み直す（間に待ちは入れない）。
+4. 2 回とも見つからなければ、`logger.error(f"予約の状態を書けません: 処理管理に予約の行がありません 状態={new_status}", extra={"step": "reservation_status_missing"})` を出して `False`。
+
+変わる点は 2 つだけ: 読みの失敗が `False` でなく例外になる／見つからないとき 1 回読み直してからログを出す。見つかったときの要求（範囲・値・`valueInputOption="RAW"`）は今と同じ。探して見つけた行番号は覚えない（今どおり）。
+
+### 5.4 `write_rows_and_mark_written`
+
+覚えの無い予約 ID の所だけ変える:
+
+```python
+for _row, rid, _write in writes:
+    if remembered.get(rid) is None:
+        if not self.update_reservation_status(rid, ProcessStatus.WRITTEN.value):
+            raise ReservationStatusError()
+```
+
+ほか（知らない `kind` を先に落とす・`written` を先頭に並べる・1 回の `batchUpdate`）は変えない。上がった例外は今の例外と同じ道を通る（`_commit_group` は W5 のとおり外へ出す。予約は `reserved`・行は空のまま残り、期限の後に `expired` → 次の実行で読み直す＝行が無いので正しい）。
+
+### 5.5 始めの拾い直し
+
+#### 5.5.1 `_read_links_and_log(self) -> tuple[dict[int, str] | None, list[list[str]]]`（新しい）
+
+1. `link_col = self._config.cashbook_column_map.get("ファイルリンク")`。`int` でない（`bool` も不可）・負・`protected_columns` に入っている → リンクは確かめられない: `return None, self._read_process_log_for_update()`。
+2. それ以外は 1 回の `values().batchGet` で 2 つの範囲を読む（`_read_occupied_and_log` と同じ作り・同じ `_execute(idempotent=True)`）:
+   - `'<入力用>'!<列><開始行>:<列>`（列は `link_col` の 1 列だけ、開始行は `cashbook_data_start_row`）
+   - `'<処理管理>'!A:Q`
+3. 返事の `valueRanges` が並びでない・長さが 2 でない → `RuntimeError(_MALFORMED_BATCH_GET)`（`_read_occupied_and_log` と同じ）。`values` の鍵が無い範囲は空。
+4. リンクは `{開始行 + i: str(セル).strip()}`（空の行・空のセル・空白だけのセルは入れない）。
+5. 例外はそのまま上げる（S2）。
+
+#### 5.5.2 `_written_reserved_rows(values, links) -> set[int]`（新しい。`@staticmethod`・読み書きをしない）
+
+戻りは「書き済みにする処理管理の行番号（2 始まり）」。
+
+1. `links is None` → 空の集合。
+2. 処理管理の各行（見出しの次から）で、状態が `reserved` か `written`・G 列が整数に読める行を「有効な予約」として、出納帳の行ごとに数える（`_active_from_log` と同じ条件）。
+3. 状態が `reserved` の行のうち、次を**全部**満たすものを戻りに入れる:
+   - A 列（ファイル ID）が空でない（前後の空白を除く）。
+   - G 列（出納帳の行）が整数に読める。
+   - その出納帳の行を指す有効な予約が、この 1 行だけ（2 で数えた数が 1）。
+   - `links.get(出納帳の行)` が、`DriveFile(file_id=<ファイル ID>, file_name="", mime_type="", folder_id="").drive_link` と完全に同じ（リンクの形を文字列で写さない）。
+4. 列の足りない行・読めない値は飛ばす。例外を投げない。
+
+`processed_at`（期限）は見ない。出納帳に自分のファイルのリンクがあることが証拠なので、期限の前でも書き済みにする（§2 のとおり、期限の前でも読み直されるため）。
+
+#### 5.5.3 `cleanup_stale_reservations(self, ttl_minutes: int = 30) -> int`
+
+処理の順:
+
+1. `self._guard_write()`。
+2. `links, values = self._read_links_and_log()`。
+3. `promote = self._written_reserved_rows(values, links)`。
+4. `expire`: 状態が `reserved`・`promote` に無い・`processed_at` が読めて期限より古い行（今の条件のまま。読めない `processed_at` は飛ばす）。
+5. `promote` と `expire` が両方空なら何も送らず `0`。
+6. 1 回の `values().batchUpdate`（`valueInputOption="RAW"`・`_execute(idempotent=True)`）で、行番号の小さい順に `'<処理管理>'!F<行>` へ、`promote` は `written`・`expire` は `expired`。
+7. ログ（件数だけ）: `promote` があれば `logger.warning(f"書き済みの reserved {n} 件を written にしました", extra={"step": "cleanup_promoted"})`。`expire` があれば今の `stale reserved {n} 件回収`（`step: cleanup`）。
+8. 戻りは `expire` の件数（今と同じ意味）。
+
+`written` にした行は、今ある決まりで処理済みに数えられ、期限の後に `recover_stale_written` が `success` にする（`spec_review_amount.md` §11.3 の 2 つ目と同じ姿）。
+
+### 5.6 README
+
+予約の状態の節に 2 行足す: `reserved`（出納帳の行に同じファイルのリンクがある）→ 始めに `written`／状態 `written` が書けないときは行を書かない。
+
+## 6. 入れる順（1 歩。小さいので分けない）
+
+1. worktree `%LOCALAPPDATA%\go-job\worktrees\receipt-20261213-stale-reserved`・ブランチ `go/stale-reserved`（main から。push しない）。`--project` は worktree の根（Python は直下の `src/`）。
+2. go-job の前に worktree で `pytest -q`・`ruff check src/ tests/`・`ruff format --check src/ tests/` を流し、始める前の数を控える。
+3. go-job（§5・§7。依頼書は仕様の節を指す。変異の消し忘れの検索を入れる）。
+4. Claude が差分を全部読む → worktree で pytest・ruff。
+5. Opus 5.5 xhigh 監査（差分と、直に関わる所: `client.py` の予約まわり・`manager.py` の呼び出し元・§4 の条件・テスト）。C/H は直す、M は直すか記録。
+6. 利用者の了解で main へ ff → main で pytest・ruff。
+7. 利用者の了解で GitHub へ push（＝CI・本番ジョブの作り直し）→ §8 の確かめ。
+
+## 7. テスト（pytest。ネットワークを使わない。値はすべて架空）
+
+新しい `tests/test_sheets_stale_reserved.py`（偽の表は `tests/test_sheets_reservation_rows.py` の `FakeSheets` の作りにならう。そのファイルの今あるテストは消さない・弱めない）。
+
+`update_reservation_status`（§5.3）:
+- T1 覚えの無い予約 ID・読みが `HttpError`（500 が続く）→ 例外が上がる・書き込み 0。
+- T2 1 回目の読みに無く 2 回目にある → 書いて `True`・読みはちょうど 2 回。
+- T3 2 回とも無い → `False`・書き込み 0・読みはちょうど 2 回・`reservation_status_missing` のログが 1 つで、文に予約 ID が無い。
+- T4 覚えている予約 ID → 読み 0・今と同じ 1 回の書き込み（今ある T17 が緑のまま）。
+- T5 1 回目で見つかる → 読みは 1 回だけ。
+
+`write_rows_and_mark_written`（§5.4。`tests/test_sheets_group.py` に足してもよい）:
+- T6 覚えの無い予約 ID が処理管理に無い → `ReservationStatusError`・出納帳への値の要求 0（入力用は 1 字も変わらない）。
+- T7 2 つのうち 2 つ目が無い → 1 つ目の `written` は書かれているが、行の値は 1 つも送られない。
+- T8 例外の文に予約 ID が無い。
+
+`_written_reserved_rows`（§5.5.2。Hypothesis の性質も 1 本: 戻りの行はどれも状態 `reserved`・リンクが完全一致・その出納帳の行の有効な予約が 1 つ／例外を投げない）:
+- T9 リンクが同じ → 入る（`processed_at` が今でも・読めない文字でも入る）。
+- T10 出納帳の行が空 → 入らない。
+- T11 別のファイルのリンク・リンクの前後に余分な字・ファイル ID が別の ID の頭の一部 → 入らない。
+- T12 同じ出納帳の行を指す有効な予約が 2 つ（`reserved` と `reserved`／`reserved` と `written`）→ どちらも入らない。同じ行を指す `expired`・`error` は数えない。
+- T13 `links` が `None` → 空。
+- T14 G 列が数字でない・A 列が空・列の足りない行 → 入らず、例外にならない。
+- T15 状態が `written`・`error`・`expired`・`success` の行は、リンクが同じでも入らない。
+
+`cleanup_stale_reservations`（§5.5.3）:
+- T16 書き済み（若い）→ F が `written`。その後 `get_processed_keys()` に `<ファイル ID>:<番号>` が入る。
+- T17 書き済み（古い）→ `written`。続けて `recover_stale_written` → `success`。
+- T18 空の行・古い → `expired`（今どおり）／空の行・若い → `reserved` のまま。
+- T19 別のファイルのリンクの行・古い → `expired`／若い → `reserved` のまま。
+- T20 書き済みと期限切れが混ざる → 書き込みは `values.batchUpdate` 1 回・行番号の小さい順・戻りは期限切れの数だけ。
+- T21 何も無い → 書き込み 0・戻り 0。
+- T22 `batchGet` が `HttpError` → 例外・書き込み 0。返事の形が崩れている → `RuntimeError`。
+- T23 `ファイルリンク` の列が対応に無い／守る列 → 読みは処理管理の `get` 1 回だけ・書き済みにしない・古い `reserved` は `expired`（今どおり）。
+- T24 読みは `batchGet` ちょうど 1 回で、範囲はリンクの 1 列と処理管理 `A:Q` の 2 つ。
+- T25 入力用のタブは 1 字も変わらない（S5）。`_guard_write` が最初に呼ばれる（名乗りが無ければ読みの前に例外）。
+- T26 ログに ID・リンクが出ない（偽の ID の文字列がログのどこにも無い）。
+
+通し（`CashbookClient` と偽の表で。`manager` は使わなくてよい）:
+- T27 処理管理に `reserved`、出納帳のその行に同じファイルの行がある状態から始める → `cleanup_stale_reservations` → `recover_stale_written` → `get_processed_keys()` に印がある → `find_available_rows(1)` がその行を返さない。
+
+変異の確かめ（1 つずつ入れて、名前を挙げたテストが赤になることを確かめ、必ず戻す。終わりに消し忘れを検索する）:
+- V1 `_read_process_log_for_update` で `HttpError` を呑んで `[]`。
+- V2 2 回目の読みをやめる／3 回読む。
+- V3 `write_rows_and_mark_written` で `False` を見ない。
+- V4 リンクの比べを「含む」にする。
+- V5 リンクを見ず、行が埋まっていれば書き済み。
+- V6 有効な予約が 2 つでも書き済みにする。
+- V7 書き済みの行も `expired` にする（`promote` を除かない）。
+- V8 若い空の `reserved` を `expired` にする（期限を見ない）。
+- V9 `promote` を `success` で書く／`written` の行も戻りに入れる。
+- V10 `_guard_write()` を外す。
+- V11 ログに予約 ID を出す。
+
+## 8. 入れた後の確かめ（Claude と利用者）
+
+- CI（pytest・ruff）と Deploy to Cloud Run の成功。
+- validate をテスト顧客で 1 回: エラー 0・今までどおりの数。
+- 利用者の了解で、テスト顧客の記帳を 1 回: 今までどおり書ける・`reservation_status_missing`・`cleanup_promoted` のログが 0（普段は出ないのが正しい）。
+- 本物の障害は起こさない（本番で障害注入はしない）。拾い直しそのものは §7 のテストで確かめる。
+
+## 9. 記録だけ（この仕様では直さない）
+
+- 状態が `error` の行（行を書いた後の失敗で `error` になった行・書き込みが相手側では済んだのに時間切れになった行）は拾わない。`error` の行は出納帳の行を押さえないので、同じファイルの別の明細が後からその行を使うことがあり、リンクだけでは「この明細の行」と決められないため。
+- `text_first` の流れ（本番の既定ではない）で、行を書いた後の失敗を `error` にする所は今のまま。
+- `recover_stale_written` は今どおり「行が埋まっていれば `success`」。リンクでは確かめない。
+- 利用者が記帳の途中で出納帳を並べ替えると、行番号とリンクがずれて拾えない（今と同じ扱いになるだけで、悪くはならない）。
+
+## 10. 監査と入れた記録
+
+（ここに書く）
