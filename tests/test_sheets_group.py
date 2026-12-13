@@ -522,7 +522,11 @@ def _last_appended_row(fake: FakeSheets, index: int) -> list:
 
 
 class TestU4ConflictCleanup:
-    def test_a_missing_and_a_twice_found_id_go_to_the_one_by_one_path(self):
+    def test_a_missing_and_a_twice_found_id_go_to_the_one_by_one_path(self, caplog, monkeypatch):
+        from src.sheets import client as client_module
+
+        monkeypatch.setattr(client_module.logger, "propagate", True)
+        caplog.set_level("ERROR", logger="receipt_ocr")
         fake = FakeSheets()
         current: dict[str, tuple[str, str]] = {"rids": ("", "")}
 
@@ -569,8 +573,15 @@ class TestU4ConflictCleanup:
             (rid1, ProcessStatus.EXPIRED.value),
         ]
         assert _writes(fake, "values.batchUpdate") == []
-        assert fake.gets.count("'処理管理'!A:Q") == 2
+        # 無い ID は 1 回読み直す（2 回）＋ 2 回の ID は 1 回で計 3 回。
+        assert fake.gets.count("'処理管理'!A:Q") == 3
         assert len(reservations) == 2
+        missing_logs = [
+            record
+            for record in caplog.records
+            if getattr(record, "step", None) == "reservation_status_missing"
+        ]
+        assert len(missing_logs) == 1
 
 
 class TestU5ReserveRowsGroupReads:
@@ -737,41 +748,47 @@ class TestU7WriteRowsAndMarkWritten:
         body = calls[0]["body"]
         assert body["valueInputOption"] == "USER_ENTERED"
         data = body["data"]
-        # 先頭は覚えた予約 ID の `written`（`writes` の順）。その後ろが行の値。
-        assert data[:2] == [
+        # 先頭は全部の予約 ID の `written`（`writes` の順。調べた行も同じ要求）。
+        assert data[:3] == [
             {"range": "'処理管理'!F3", "values": [[ProcessStatus.WRITTEN.value]]},
+            {"range": "'処理管理'!F2", "values": [[ProcessStatus.WRITTEN.value]]},
             {"range": "'処理管理'!F4", "values": [[ProcessStatus.WRITTEN.value]]},
         ]
-        assert data[2:] == expected
+        assert data[3:] == expected
         assert all("!D" not in item["range"] and "!N" not in item["range"] for item in data)
 
-    def test_unknown_ids_fall_back_to_the_reading_search_before_the_values(self):
+    def test_an_unknown_id_is_looked_up_and_written_in_the_same_batch(self):
         fake = self._fake()
         cb = _client(fake)
         cb._reservation_rows = self._remembered()
+        expected = self._expected_row_data()
 
         cb.write_rows_and_mark_written(self._writes_list())
 
-        updates = _writes(fake, "update")
-        assert [update["range"] for update in updates] == ["'処理管理'!F2"]
-        assert [update["body"]["values"] for update in updates] == [[[ProcessStatus.WRITTEN.value]]]
-        assert [update["valueInputOption"] for update in updates] == ["RAW"]
+        assert _writes(fake, "update") == []
         assert fake.gets == ["'処理管理'!A:Q"]
-        # 覚えの無い予約 ID の状態は、行の値の要求より前。
-        names = [name for name, _kwargs in fake.calls]
-        assert names.index("update") < names.index("values.batchUpdate")
+        calls = _writes(fake, "values.batchUpdate")
+        assert len(calls) == 1
+        data = calls[0]["body"]["data"]
+        # 先頭は全部の予約 ID の `written`（`writes` の順。調べた行も同じ要求）。
+        assert data[:3] == [
+            {"range": "'処理管理'!F3", "values": [[ProcessStatus.WRITTEN.value]]},
+            {"range": "'処理管理'!F2", "values": [[ProcessStatus.WRITTEN.value]]},
+            {"range": "'処理管理'!F4", "values": [[ProcessStatus.WRITTEN.value]]},
+        ]
+        assert data[3:] == expected
 
-    def test_an_unknown_id_failure_stops_before_the_value_batch(self):
+    def test_an_unknown_id_read_failure_stops_before_the_value_batch(self):
         fake = self._fake()
-        fake.update_failures = [[_http_error(403, "forbidden")]]
+        fake.get_error = _http_error(403, "forbidden")
         cb = _client(fake)
         cb._reservation_rows = self._remembered()
 
         with pytest.raises(HttpError):
             cb.write_rows_and_mark_written(self._writes_list())
 
-        assert _writes(fake, "values.batchUpdate") == []
-        assert [name for name, _kwargs in fake.calls] == ["update"]
+        assert fake.gets == []
+        assert fake.calls == []
 
     def test_an_unknown_kind_is_a_value_error_before_any_request(self):
         fake = FakeSheets()

@@ -477,6 +477,8 @@ CASHBOOK_ACCOUNT_ALIAS_MAP='{"接待交際費":"交際費","外注費":"業務�
 reserved → written → success / low_confidence / manual_entry
 reserved → expired (TTL超過)
 reserved → error (書き込み失敗)
+reserved → written (ジョブ開始時: 出納帳の行に同じファイルのリンクがある)
+written が書けない → 行を書かない (まとめの道のみ。1明細ずつの道は行が先で、次の実行の始めに拾う)
 written  → success (ジョブ復旧: 出納帳に値あり)
 written  → expired (ジョブ復旧: 出納帳に値なし)
 ```

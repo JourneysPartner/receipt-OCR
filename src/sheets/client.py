@@ -25,6 +25,7 @@ from src.models import (
     AiLogRecord,
     CorrectedItem,
     CustomerRow,
+    DriveFile,
     ProcessRecord,
     ProcessStatus,
     ReceiptDetails,
@@ -149,6 +150,14 @@ _DONE_STATUSES = {
     ProcessStatus.DUPLICATE.value,
 }
 
+# 出納帳の行を持つ「済み」の記録（行ずれの確かめ。仕様 §10.1）
+_DONE_WITH_ROW_STATUSES = {
+    ProcessStatus.SUCCESS.value,
+    ProcessStatus.LOW_CONFIDENCE.value,
+    ProcessStatus.MANUAL_ENTRY.value,
+    ProcessStatus.WRITTEN.value,
+}
+
 
 class ProcessLogHeaderError(RuntimeError):
     """処理管理タブの L..Q の見出しが決まった並びと違う（仕様 §6.4・D6）。"""
@@ -157,6 +166,13 @@ class ProcessLogHeaderError(RuntimeError):
         self.expected = list(expected)
         self.actual = list(actual)
         super().__init__("処理管理タブの L..Q の見出しが決まった並びと違います")
+
+
+class ReservationStatusError(RuntimeError):
+    """予約の状態を書けなかった（処理管理に予約の行が見つからない）。"""
+
+    def __init__(self) -> None:
+        super().__init__("処理管理に予約の行が見つからず、状態を書けません")
 
 
 def _log_cell(value) -> str:
@@ -502,6 +518,23 @@ class CashbookClient:
         )
         return r.get("values", [])
 
+    def _read_process_log_for_update(self) -> list[list[str]]:
+        """状態を書く直前に処理管理 A:Q を読む（仕様 §5.2）。
+
+        読めなければ例外をそのまま上げる（空として進めない。S2）。
+        タブの有無は確かめない。
+        """
+        sheet = self._config.process_log_sheet_name
+        r = _execute(
+            self._sheets.values().get(
+                spreadsheetId=self._spreadsheet_id,
+                range=f"'{sheet}'!A:Q",
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
+        return r.get("values", [])
+
     # ── 使用済みの行と処理管理を 1 回で読む（§7.2） ───────────
     def _read_occupied_and_log(self) -> tuple[set[int], list[list[str]]]:
         """「入力用」の使用済みの行と、処理管理 A:Q を 1 回の batchGet で読む。
@@ -541,6 +574,48 @@ class CashbookClient:
         occupied_values = ranges[0].get("values", [])
         log_values = ranges[1].get("values", [])
         return self._occupied_from_values(occupied_values), log_values
+
+    def _read_links_and_log(self) -> tuple[dict[int, str] | None, list[list[str]]]:
+        """「入力用」のファイルリンクの列と処理管理 A:Q を 1 回の batchGet で読む。
+
+        リンクの列を確かめられないときは `None` と処理管理を返す（仕様 §5.5.1）。
+        読めなければ例外をそのまま上げる（空として進めない。S2）。
+        """
+        raw_col = self._config.cashbook_column_map.get("ファイルリンク")
+        if (
+            not isinstance(raw_col, int)
+            or isinstance(raw_col, bool)
+            or raw_col < 0
+            or raw_col in self._config.protected_columns
+        ):
+            return None, self._read_process_log_for_update()
+
+        sheet = self.cashbook_sheet_name
+        start = self._config.cashbook_data_start_row
+        link_col = _col_letter(raw_col)
+        link_range = f"'{sheet}'!{link_col}{start}:{link_col}"
+        log_sheet = self._config.process_log_sheet_name
+        result = _execute(
+            self._sheets.values().batchGet(
+                spreadsheetId=self._spreadsheet_id,
+                ranges=[link_range, f"'{log_sheet}'!A:Q"],
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
+        ranges = result.get("valueRanges", []) or []
+        if not isinstance(ranges, list) or len(ranges) != 2:
+            raise RuntimeError(_MALFORMED_BATCH_GET)
+        link_values = ranges[0].get("values", [])
+        log_values = ranges[1].get("values", [])
+
+        links: dict[int, str] = {}
+        for i, row in enumerate(link_values):
+            cell = row[0] if row else None
+            text = "" if cell is None else str(cell).strip()
+            if text:
+                links[start + i] = text
+        return links, log_values
 
     def _occupied_from_values(self, values: list[list]) -> set[int]:
         """使用済みの行の値を、出納帳の行番号の集合にする。"""
@@ -584,6 +659,89 @@ class CashbookClient:
                 )
             )
         return result
+
+    @staticmethod
+    def _written_reserved_rows(values: list[list[str]], links: dict[int, str] | None) -> set[int]:
+        """出納帳の行に自分のファイルのリンクがある `reserved` の行番号（§5.5.2・§10.1・§10.5）。
+
+        状態 `written` にする処理管理の行番号（2 始まり）を返す。読み書きをせず、
+        例外も投げない。期限（`processed_at`）は見ない。
+
+        そのファイルの「行を持つ済みの記録」が 1 つでも今も自分の行にそのファイルの
+        リンクを持たない（行がずれた）ファイルは、`reserved` を 1 つも書き済みにしない。
+        同じファイルの `reserved` のうちリンクを持たない最も小さい出納帳の行より
+        後ろの `reserved` も書き済みにしない（行はずれの印。§10.5）。
+        """
+        if links is None:
+            return set()
+
+        def expected_link(file_id: str) -> str:
+            return DriveFile(file_id=file_id, file_name="", mime_type="", folder_id="").drive_link
+
+        # 行がずれた印が付いたファイル ID。済みの記録のリンクが自分の行と違えば印。
+        shifted: set[str] = set()
+        for row in values[1:]:
+            if len(row) <= _PL_CASHBOOK_ROW or len(row) <= _PL_STATUS:
+                continue
+            if row[_PL_STATUS] not in _DONE_WITH_ROW_STATUSES:
+                continue
+            raw_file_id = row[_PL_FILE_ID] if len(row) > _PL_FILE_ID else ""
+            file_id = "" if raw_file_id is None else str(raw_file_id).strip()
+            if not file_id:
+                continue
+            try:
+                row_number = int(row[_PL_CASHBOOK_ROW])
+            except (ValueError, TypeError):
+                continue
+            if links.get(row_number) != expected_link(file_id):
+                shifted.add(file_id)
+
+        # 同じファイルの `reserved` のうち、出納帳の行にそのファイルのリンクが無い
+        # 最も小さい行番号（`u`）。これより後ろの `reserved` は書き済みにしない
+        # （§10.5。どの書き方でも行は小さい順に書くので、後ろにリンクがあればずれ）。
+        first_unlinked: dict[str, int] = {}
+        for row in values[1:]:
+            if len(row) <= _PL_CASHBOOK_ROW or len(row) <= _PL_STATUS:
+                continue
+            if row[_PL_STATUS] != ProcessStatus.RESERVED.value:
+                continue
+            raw_file_id = row[_PL_FILE_ID] if len(row) > _PL_FILE_ID else ""
+            file_id = "" if raw_file_id is None else str(raw_file_id).strip()
+            if not file_id:
+                continue
+            try:
+                row_number = int(row[_PL_CASHBOOK_ROW])
+            except (ValueError, TypeError):
+                continue
+            if links.get(row_number) == expected_link(file_id):
+                continue
+            current = first_unlinked.get(file_id)
+            if current is None or row_number < current:
+                first_unlinked[file_id] = row_number
+
+        active = CashbookClient._active_from_log(values)
+        promoted: set[int] = set()
+        for i, row in enumerate(values[1:], start=2):
+            if len(row) <= _PL_CASHBOOK_ROW or len(row) <= _PL_STATUS:
+                continue
+            if row[_PL_STATUS] != ProcessStatus.RESERVED.value:
+                continue
+            raw_file_id = row[_PL_FILE_ID] if len(row) > _PL_FILE_ID else ""
+            file_id = "" if raw_file_id is None else str(raw_file_id).strip()
+            if not file_id or file_id in shifted:
+                continue
+            try:
+                cashbook_row = int(row[_PL_CASHBOOK_ROW])
+            except (ValueError, TypeError):
+                continue
+            limit = first_unlinked.get(file_id)
+            if limit is not None and cashbook_row > limit:
+                continue
+            if len(active.get(cashbook_row, [])) != 1:
+                continue
+            if links.get(cashbook_row) == expected_link(file_id):
+                promoted.add(i)
+        return promoted
 
     # ── 有効予約 ───────────────────────────────────
     def get_active_reservations(self) -> dict[int, list[ActiveReservation]]:
@@ -859,20 +1017,27 @@ class CashbookClient:
                 sleep=self._sleep,
             )
             return True
-        values = self._read_process_log_all()
-        for i, row in enumerate(values[1:], start=2):
-            if len(row) > _PL_RESERVATION_ID and row[_PL_RESERVATION_ID] == reservation_id:
-                _execute(
-                    self._sheets.values().update(
-                        spreadsheetId=self._spreadsheet_id,
-                        range=f"'{sheet}'!F{i}",
-                        valueInputOption="RAW",
-                        body={"values": [[new_status]]},
-                    ),
-                    idempotent=True,
-                    sleep=self._sleep,
-                )
-                return True
+        # 覚えが無ければ読み直して探す。見つからなければ 1 回だけ読み直す
+        # （間に待ちは入れない。仕様 §5.3）。読めないときは例外をそのまま上げる。
+        for _ in range(2):
+            values = self._read_process_log_for_update()
+            for i, row in enumerate(values[1:], start=2):
+                if len(row) > _PL_RESERVATION_ID and row[_PL_RESERVATION_ID] == reservation_id:
+                    _execute(
+                        self._sheets.values().update(
+                            spreadsheetId=self._spreadsheet_id,
+                            range=f"'{sheet}'!F{i}",
+                            valueInputOption="RAW",
+                            body={"values": [[new_status]]},
+                        ),
+                        idempotent=True,
+                        sleep=self._sleep,
+                    )
+                    return True
+        logger.error(
+            f"予約の状態を書けません: 処理管理に予約の行がありません 状態={new_status}",
+            extra={"step": "reservation_status_missing"},
+        )
         return False
 
     # ── 予約ステータス更新（まとめる） ─────────────────
@@ -909,12 +1074,15 @@ class CashbookClient:
     # ── stale reserved 回収 ────────────────────────────
     def cleanup_stale_reservations(self, ttl_minutes: int = 30) -> int:
         self._guard_write()
-        values = self._read_process_log_all()
+        links, values = self._read_links_and_log()
+        promote = self._written_reserved_rows(values, links)
         sheet = self._config.process_log_sheet_name
         cutoff = datetime.now(JST) - timedelta(minutes=ttl_minutes)
-        count = 0
+        expire: set[int] = set()
         for i, row in enumerate(values[1:], start=2):
             if len(row) <= _PL_STATUS or row[_PL_STATUS] != ProcessStatus.RESERVED.value:
+                continue
+            if i in promote:
                 continue
             pa = row[_PL_PROCESSED_AT] if len(row) > _PL_PROCESSED_AT else ""
             try:
@@ -924,20 +1092,39 @@ class CashbookClient:
             except (ValueError, TypeError):
                 continue
             if t < cutoff:
-                _execute(
-                    self._sheets.values().update(
-                        spreadsheetId=self._spreadsheet_id,
-                        range=f"'{sheet}'!F{i}",
-                        valueInputOption="RAW",
-                        body={"values": [[ProcessStatus.EXPIRED.value]]},
-                    ),
-                    idempotent=True,
-                    sleep=self._sleep,
-                )
-                count += 1
-        if count:
-            logger.info(f"stale reserved {count} 件回収", extra={"step": "cleanup"})
-        return count
+                expire.add(i)
+        if not promote and not expire:
+            return 0
+
+        data = [
+            {
+                "range": f"'{sheet}'!F{row_number}",
+                "values": [
+                    [
+                        ProcessStatus.WRITTEN.value
+                        if row_number in promote
+                        else ProcessStatus.EXPIRED.value
+                    ]
+                ],
+            }
+            for row_number in sorted(promote | expire)
+        ]
+        _execute(
+            self._sheets.values().batchUpdate(
+                spreadsheetId=self._spreadsheet_id,
+                body={"valueInputOption": "RAW", "data": data},
+            ),
+            idempotent=True,
+            sleep=self._sleep,
+        )
+        if promote:
+            logger.warning(
+                f"書き済みの reserved {len(promote)} 件を written にしました",
+                extra={"step": "cleanup_promoted"},
+            )
+        if expire:
+            logger.info(f"stale reserved {len(expire)} 件回収", extra={"step": "cleanup"})
+        return len(expire)
 
     # ── stale written 復旧 ─────────────────────────────
     def recover_stale_written(self, ttl_minutes: int = 30) -> int:
@@ -1272,14 +1459,40 @@ class CashbookClient:
             )
         return data
 
+    def _find_reservation_rows(self, reservation_ids: list[str]) -> dict[str, int] | None:
+        """予約 ID の処理管理の行番号を、上から最初の一致で調べる（仕様 §10.2）。
+
+        見つからない ID が 1 つでもあれば、待たずにもう 1 回だけ読み直す。
+        それでも見つからなければ件数だけをログに出して `None` を返す。
+        読みの例外はそのまま上げ、調べた行番号は覚えない。
+        """
+        rows: dict[str, int] = {}
+        for _ in range(2):
+            values = self._read_process_log_for_update()
+            rows = {}
+            for i, row in enumerate(values[1:], start=2):
+                if len(row) <= _PL_RESERVATION_ID:
+                    continue
+                rid = row[_PL_RESERVATION_ID]
+                if rid in reservation_ids and rid not in rows:
+                    rows[rid] = i
+            if all(rid in rows for rid in reservation_ids):
+                return rows
+        missing = sum(1 for rid in reservation_ids if rid not in rows)
+        logger.error(
+            f"予約の状態を書けません: 処理管理に予約の行がありません 状態=written 件数={missing}",
+            extra={"step": "reservation_status_missing"},
+        )
+        return None
+
     # ── 出納帳: 行＋written を 1 回で書く（まとめ） ────────
     def write_rows_and_mark_written(self, writes: list[tuple[int, str, RowWrite]]) -> None:
-        """「入力用」の行の値と状態 `written` を同じ 1 回の要求で書く（仕様 §5.6・W3）。
+        """「入力用」の行の値と状態 `written` を同じ 1 回の要求で書く（仕様 §10.2・§5.6）。
 
-        `writes` は (出納帳の行, 予約 ID, 書く中身)。確かめで行を覚えている予約 ID は
-        F 列に `written` を同じ要求の**先頭**へ入れる（状態が先。仕様 1.1・§5.6）。
-        覚えの無い予約 ID は、行の値より前に `update_reservation_status` で
-        1 件ずつ（W9）。そこでの例外はそのまま上げ、行の値は書かない。
+        `writes` は (出納帳の行, 予約 ID, 書く中身)。覚えの無い予約 ID は、行の値と
+        同じ要求の前に `_find_reservation_rows` で処理管理の行を調べ、1 つでも
+        見つからなければ何も書かずに `ReservationStatusError` にする。状態と行の
+        値は 1 回の `batchUpdate`（全部書けるか、何も書けないか）。
         """
         self._guard_write()
         if not writes:
@@ -1289,28 +1502,36 @@ class CashbookClient:
             if write.kind not in ("item", "manual"):
                 raise ValueError(f"知らない kind: {write.kind}")
 
-        # 行を覚えていない予約 ID の `written` は、行の値より先に 1 件ずつ。
-        # ここで例外なら行の値は書かない（行だけ書けて状態が reserved のまま
-        # 残ると、期限の後に二重になるため。M3）。
+        # 行を覚えていない予約 ID だけ、writes の順（同じ ID は 1 回）に調べる。
+        # 1 つでも見つからなければ、状態も行の値も 1 つも書かない（A1）。
         remembered = getattr(self, "_reservation_rows", {}) or {}
+        unknown: list[str] = []
         for _row, rid, _write in writes:
-            if remembered.get(rid) is None:
-                self.update_reservation_status(rid, ProcessStatus.WRITTEN.value)
+            if remembered.get(rid) is None and rid not in unknown:
+                unknown.append(rid)
+        found: dict[str, int] = {}
+        if unknown:
+            located = self._find_reservation_rows(unknown)
+            if located is None:
+                raise ReservationStatusError()
+            found = located
 
-        # 先頭に、覚えのある予約 ID の `written` を `writes` の順で。その後ろに
-        # `writes` の順で行の値。状態が先なら、途中まで書けて失敗しても期限の後に
-        # `recover_stale_written` が書き直せる（二重にならない。M2）。
+        # 先頭に、全部の予約 ID の `written` を `writes` の順で（覚えた行・調べた行）。
+        # その後ろに `writes` の順で行の値。状態が同じ要求の先頭なら、途中まで
+        # 書けて失敗しても期限の後に `recover_stale_written` が書き直せる
+        # （二重にならない。M2・§10.2）。
         sheet = self._config.process_log_sheet_name
         data: list[dict] = []
         for _row, rid, _write in writes:
             row_number = remembered.get(rid)
-            if row_number is not None:
-                data.append(
-                    {
-                        "range": f"'{sheet}'!F{row_number}",
-                        "values": [[ProcessStatus.WRITTEN.value]],
-                    }
-                )
+            if row_number is None:
+                row_number = found[rid]
+            data.append(
+                {
+                    "range": f"'{sheet}'!F{row_number}",
+                    "values": [[ProcessStatus.WRITTEN.value]],
+                }
+            )
         for row, _rid, write in writes:
             if write.kind == "item":
                 data.extend(
