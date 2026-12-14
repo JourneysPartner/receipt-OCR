@@ -290,4 +290,7 @@ for _row, rid, _write in writes:
 - Claude が 3 回とも差分（本体・テスト）を全部読んだ。worktree の sbx で **1573 passed・1 xfailed**（始める前 1516）・`ruff check`・`ruff format --check` とも問題なし。
 - 期待が変わった今あるテスト（`tests/test_sheets_group.py` の 4 本。どれも §5.3・§10.2 の当然の変化で、弱めていない＝監査で確認）: `test_a_missing_and_a_twice_found_id_go_to_the_one_by_one_path`（読み 2 → 3 回＋ログ 1 つ）・`test_row_values_and_written_go_in_one_request`（先頭の F が 2 → 3 つ）・`test_unknown_ids_fall_back_to_the_reading_search_before_the_values` → `test_an_unknown_id_is_looked_up_and_written_in_the_same_batch`・`test_an_unknown_id_failure_stops_before_the_value_batch` → `test_an_unknown_id_read_failure_stops_before_the_value_batch`。
 - 2026-12-14 利用者の了解（「よい」）で main へ取り込んだ: ブランチへ main を merge（`40f7f9e`）→ main を ff → main で **1573 passed・1 xfailed**・`ruff check`・`ruff format --check` とも問題なし。GitHub へは未 push。
-- push・§8 の確かめ: （ここに書く）
+- 2026-12-14 15:41 利用者の了解（「よい」）で GitHub へ main `b6e765c` を push・CI（pytest・ruff）と Deploy to Cloud Run とも成功（ジョブの最終更新 15:43）。
+- §8 読むだけの確かめ（2026-12-14）: テスト顧客の出納帳「入力用」を表のタブで gviz の CSV（書式つきの値＝文字のセルでは API の既定の読み方と同じ）で読んだ。A 列のリンク 98 個はすべて `https://drive.google.com/file/d/<ID>/view` の形そのまま。処理管理の `success` 70 件のうち 69 件で、`DriveFile.drive_link` と完全に同じ文字列が A 列にあった（残り 1 件は 11-25 の行で、A 列にその ID のリンクが無い＝行が後から変わったもの。形の違いではない）。
+- §8 validate（2026-12-14 15:55、実行 `receipt-ocr-job-w68lx`、`RUN_MODE=validate`・`TARGET_SCOPE=selected`・`TARGET_ROW=2`）: 正常終了（exit 0）。対象 9 ファイル（除外 52）・明細 10・success 予定 1・manual_entry 予定 9・error 予定 0・error_customers 0。ログ 133 件に ERROR・警告・`reservation_status_missing`・`cleanup_promoted` は無い。manual が多いのは残っている 9 本の読みの食い違い（両読みが合わない）で、この変更とは関係しない。
+- §8 テスト顧客の記帳（prod）: 利用者の了解待ち（流すと上の 9 本が出納帳に 10 行書かれ【済】が付く）。
