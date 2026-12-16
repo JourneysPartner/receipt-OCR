@@ -576,6 +576,30 @@ module.exports = ({test, assert, gas}) => {
       '2つ目のヘッダー行は取引に数えない');
   });
 
+  test('two-digit year: an aeon-style sheet without a year in the file name still gets dates', () => {
+    gas.stubs.reset();
+    const sheet = aeonSheet([
+      [260423, '本人', '架空ストアA', '１回', '', '', 4620, '仕入れ'],
+      [260503, '本人', '架空ストアB', '１回', '', '', 5500, '仕入れ']
+    ]);
+    const fileName = '6月支払い分.xlsx';
+    const parsed = plain(gas.call('parseFile', [sheet, aeonFormat,
+      {customerId: 'C001', fileId: 'f1', fileNameOriginal: fileName}]));
+
+    const billingFormat = Object.assign({}, aeonFormat, {
+      billingRule: {sources: [{id: 'fn_ym', kind: 'fileName',
+        pattern: '(20\\d{2})[-_]?(0[1-9]|1[0-2])',
+        groups: {year: 1, month: 2}, yearDigits: 4, means: 'payment', offsetMonths: 1}]}
+    });
+    const billing = plain(gas.call('extractBillingYearMonth', [sheet, fileName, billingFormat]));
+    assert.equal(billing.status, 'NOT_FOUND');
+
+    const inferred = gas.call('inferYearsForFile', [parsed.txs, billing, aeonFormat]);
+    assert.deepEqual(plain(inferred.rowIssues), []);
+    assert.deepEqual(inferred.txs.map((tx) => tx.date ? gas.call('toTokyoDateString_', [tx.date]) : null),
+      ['2025-10-18', '2026-04-23', '2026-05-03']);
+  });
+
   test('INV-12: CSV physical row numbers come from recordStarts, not record index', () => {
     gas.stubs.reset();
     const sheet = Object.assign({}, smbcSheet, {recordStarts: [1, 3, 5, 6]});

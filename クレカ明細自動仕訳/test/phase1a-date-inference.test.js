@@ -281,6 +281,79 @@ module.exports = function registerDateInferenceTests({test, assert, gas}) {
       txs: [dated('tx1', '2025/11/10'), dated('tx2', '2025/12/28')],
       expectedDerived: ['2025-11-10', '2025-12-28'], expectedPlanned: ['2025-11-10', '2025-12-28'],
       expectedIssueCodes: [null, null], expectedAj: false
+    },
+    {
+      id: 21,
+      name: '締め年月が取得できない・2桁年',
+      processingDate: '2026-12-16',
+      base: base('NOT_FOUND'),
+      txs: [
+        Object.assign(twoDigit('tx1', 26, 4, 23), {dateHashKey: '--04-23'}),
+        Object.assign(twoDigit('tx2', 26, 5, 3), {dateHashKey: '--05-03'}),
+        Object.assign(twoDigit('tx3', 26, 5, 6), {dateHashKey: '--05-06'})
+      ],
+      expectedDerived: ['2026-04-23', '2026-05-03', '2026-05-06'],
+      expectedPlanned: ['2026-04-23', '2026-05-03', '2026-05-06'],
+      expectedIssueCodes: [null, null, null], expectedAj: false,
+      assertExtra(actual) {
+        const keys = ['--04-23', '--05-03', '--05-06'];
+        actual.inferred.txs.forEach((tx, index) => {
+          assert.equal(tx.dateInferenceSource, 'TWO_DIGIT_YEAR');
+          assert.equal(tx.dateInferenceBase, null);
+          assert.equal(tx.dateHashKey, keys[index]);
+        });
+      }
+    },
+    {
+      id: 22,
+      name: '締め年月が矛盾・2桁年',
+      base: base('CONFLICT', null, null, ['FILENAME', 'HEADER']),
+      txs: [Object.assign(twoDigit('tx1', 25, 12, 28), {dateHashKey: '--12-28'})],
+      expectedDerived: ['2025-12-28'], expectedPlanned: ['2025-12-28'],
+      expectedIssueCodes: [null], expectedAj: false
+    },
+    {
+      id: 23,
+      name: '締め年月が取得できない・2桁年が実在しない',
+      base: base('NOT_FOUND'),
+      txs: [Object.assign(twoDigit('tx1', 25, 2, 29), {dateHashKey: '--02-29'})],
+      expectedDerived: [null], expectedPlanned: [''],
+      expectedIssueCodes: ['DATE_NOT_EXISTENT'], expectedAj: false,
+      assertExtra(actual) {
+        assert.equal(actual.inferred.rowIssues[0].detail.status,
+          gas.evaluate('DATE_INFERENCE_STATUS.NOT_EXISTENT'));
+      }
+    },
+    {
+      id: 24,
+      name: '締め年月が取得できない・2桁年が数年前',
+      base: base('NOT_FOUND'),
+      txs: [Object.assign(twoDigit('tx1', 19, 1, 5), {dateHashKey: '--01-05'})],
+      expectedDerived: ['2019-01-05'], expectedPlanned: [''],
+      expectedIssueCodes: ['DATE_OUT_OF_EXPECTED_RANGE'], expectedAj: false
+    },
+    {
+      id: 25,
+      name: '締め年月が取得できない・2桁年が処理日より後',
+      base: base('NOT_FOUND'),
+      txs: [Object.assign(twoDigit('tx1', 26, 1, 25), {dateHashKey: '--01-25'})],
+      expectedDerived: ['2026-01-25'], expectedPlanned: [''],
+      expectedIssueCodes: ['DATE_OUT_OF_EXPECTED_RANGE'], expectedAj: false
+    },
+    {
+      id: 26,
+      name: '締め年月が取得できない・2桁年と年なしが混在',
+      base: base('NOT_FOUND'),
+      txs: [
+        Object.assign(twoDigit('tx1', 25, 12, 28), {dateHashKey: '--12-28'}),
+        yearless('tx2', 1, 5)
+      ],
+      expectedDerived: ['2025-12-28', null], expectedPlanned: ['2025-12-28', ''],
+      expectedIssueCodes: [null, 'BILLING_MONTH_NOT_FOUND'], expectedAj: true,
+      assertExtra(actual) {
+        assert.equal(actual.inferred.ambiguous, true);
+        assert.equal(actual.inferred.reason, 'NOT_FOUND');
+      }
     }
   ];
 
@@ -323,12 +396,85 @@ module.exports = function registerDateInferenceTests({test, assert, gas}) {
     assert.deepEqual(JSON.parse(JSON.stringify(later.blankDateTxIds)), []);
   });
 
-  test('5.1 rule 7: a two-digit year is not resolved without a billing month', () => {
+  test('5.1 rule 7: a two-digit year falls back to 2000+yy without a billing month', () => {
     const result = gas.call('inferYearsForFile', [
       [twoDigit('tx1', 25, 12, 28)], base('NOT_FOUND'), DEFAULT_FORMAT
     ]);
-    assert.equal(result.txs[0].date, null);
-    assert.equal(result.rowIssues.length, 1);
-    assert.equal(result.rowIssues[0].reviewType, 'DATE');
+    assert.equal(tokyoString(result.txs[0].date), '2025-12-28');
+    assert.equal(result.txs[0].dateInferenceSource, 'TWO_DIGIT_YEAR');
+    assert.equal(result.rowIssues.length, 0);
+  });
+
+  test('t-a 2-digit fallback: RESOLVED results are unchanged', () => {
+    const result = gas.call('inferYearsForFile', [[
+      Object.assign(twoDigit('tx1', 25, 12, 28), {dateHashKey: '--12-28'}),
+      yearless('tx2', 12, 30)
+    ], base('RESOLVED', 2026, 1, ['HEADER']), DEFAULT_FORMAT]);
+
+    assert.equal(tokyoString(result.txs[0].date), '2025-12-28');
+    assert.equal(result.txs[0].dateInferenceSource, 'HEADER');
+    assert.equal(result.txs[0].dateInferenceBase, '2026-01');
+    assert.equal(result.txs[0].dateHashKey, '2025-12-28');
+
+    assert.equal(tokyoString(result.txs[1].date), '2025-12-30');
+    assert.equal(result.txs[1].dateInferenceSource, 'HEADER');
+    assert.equal(result.txs[1].dateInferenceBase, '2026-01');
+  });
+
+  test('t-b 2-digit fallback: the input objects are not modified', () => {
+    const input = [Object.assign(twoDigit('tx1', 26, 4, 23), {dateHashKey: '--04-23'})];
+    gas.call('inferYearsForFile', [input, base('NOT_FOUND'), DEFAULT_FORMAT]);
+    assert.equal(input[0].date, null);
+    assert.equal(input[0].dateInferenceSource, undefined);
+    assert.equal(input[0].dateHashKey, '--04-23');
+  });
+
+  test('t-c 2-digit fallback: the derived date does not depend on the processing date', () => {
+    const formats = DEFAULT_FORMAT;
+    const vector21 = [
+      Object.assign(twoDigit('tx1', 26, 4, 23), {dateHashKey: '--04-23'}),
+      Object.assign(twoDigit('tx2', 26, 5, 3), {dateHashKey: '--05-03'}),
+      Object.assign(twoDigit('tx3', 26, 5, 6), {dateHashKey: '--05-06'})
+    ];
+    const billingBase = base('NOT_FOUND');
+    const inferred = gas.call('inferYearsForFile', [vector21, billingBase, formats]);
+    const derived = inferred.txs.map((tx) => tx.date ? tokyoString(tx.date) : null);
+    assert.deepEqual(derived, ['2026-04-23', '2026-05-03', '2026-05-06']);
+
+    const triageOn = (processingDate) => gas.call('applyDateTriageChecks', [
+      inferred.txs, billingBase, gas.call('parseDate', [processingDate, 'Asia/Tokyo'])
+    ]);
+    triageOn('2026-12-16');
+    triageOn('2027-03-01');
+    const after = inferred.txs.map((tx) => tx.date ? tokyoString(tx.date) : null);
+    assert.deepEqual(after, derived,
+      'the processing date must not change the derived date');
+  });
+
+  test('t-d 2-digit fallback: content and identity hashes match the pre-fix key', () => {
+    const tx = {
+      transactionId: 'tx1',
+      sourceRow: 1,
+      date: null,
+      dateYearMissing: false,
+      dateYearDigits: 2,
+      dateYear: 26,
+      dateMonthDay: {month: 5, day: 3},
+      dateHashKey: '--05-03',
+      customerId: 'C001',
+      amountBillingJpy: 5500,
+      merchantOriginal: '架空ストア',
+      purpose: '仕入れ',
+      occurrenceIndex: 1
+    };
+    const result = gas.call('inferYearsForFile', [[tx], base('NOT_FOUND'), DEFAULT_FORMAT]);
+    const inferredTx = result.txs[0];
+    assert.equal(inferredTx.dateHashKey, '--05-03');
+
+    const directTx = Object.assign({}, tx, {dateHashKey: '--05-03'});
+    assert.equal(gas.call('generateIdentityHash', [inferredTx]),
+      gas.call('generateIdentityHash', [directTx]));
+    assert.equal(gas.call('generateContentHash', [[inferredTx], 'シート']),
+      gas.call('generateContentHash', [[directTx], 'シート']));
   });
 };

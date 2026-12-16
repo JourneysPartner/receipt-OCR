@@ -1,5 +1,10 @@
 'use strict';
 
+/** 請求月が決まらないとき、2 桁年の世紀として使う年（§5.1 規則 7。2026-12-16）。 */
+var TWO_DIGIT_YEAR_FALLBACK_CENTURY_ = 2000;
+/** そのとき `dateInferenceSource` に残す印。 */
+var TWO_DIGIT_YEAR_FALLBACK_SOURCE_ = 'TWO_DIGIT_YEAR';
+
 /**
  * カード形式ごとの年推定窓を取得する。
  * Y/Z列由来の値が空の場合だけシステム既定値を使う。
@@ -94,6 +99,7 @@ function filterDateCandidates_(candidateYears, month, day, windowStart, windowEn
 
 /**
  * §5.1 規則1〜5・7だけを適用し、処理日に依存しない利用日を導出する。
+ * 請求月が決まらないとき、2 桁年は 2000+yy と読む（規則 7。2026-12-16）。
  * @param {!Array<!Object>} txs
  * @param {!Object} base
  * @param {!Object} cardFormat
@@ -121,6 +127,29 @@ function inferYearsForFile(txs, base, cardFormat) {
     var isTwoDigitYear = tx.dateYearDigits === 2;
     var needsYearInference = tx.dateYearMissing === true || isTwoDigitYear;
     if (!needsYearInference) {
+      return tx;
+    }
+
+    if (!resolved && isTwoDigitYear) {
+      var fallbackMonthDay = tx.dateMonthDay;
+      if (!fallbackMonthDay || !Number.isInteger(fallbackMonthDay.month) ||
+          !Number.isInteger(fallbackMonthDay.day) || !Number.isInteger(tx.dateYear)) {
+        throw new TypeError('A two-digit-year date must contain dateYear and dateMonthDay');
+      }
+      var fallbackYear = TWO_DIGIT_YEAR_FALLBACK_CENTURY_ + tx.dateYear;
+      if (!dateExists(fallbackYear, fallbackMonthDay.month, fallbackMonthDay.day)) {
+        tx.date = null;
+        rowIssues.push(makeDateIssue_(tx, 'DATE_NOT_EXISTENT',
+          DATE_INFERENCE_STATUS.NOT_EXISTENT, base,
+          [{year: fallbackYear, month: fallbackMonthDay.month, day: fallbackMonthDay.day,
+            inWindow: null, exists: false}], window));
+        return tx;
+      }
+      tx.date = tokyoDate_(fallbackYear, fallbackMonthDay.month, fallbackMonthDay.day);
+      tx.dateTimezone = SYSTEM_TIMEZONE;
+      tx.dateInferenceSource = TWO_DIGIT_YEAR_FALLBACK_SOURCE_;
+      tx.dateInferenceBase = null;
+      // dateHashKey は書き換えない（S4）。
       return tx;
     }
 
