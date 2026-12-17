@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {execFileSync} = require('node:child_process');
 
 const WEBAPP_UI_SOURCE = fs.readFileSync(
   path.join(process.cwd(), 'src', '81_WebAppUi.html'), 'utf8');
@@ -419,6 +420,18 @@ module.exports = ({test, assert, gas}) => {
     const sandbox = Object.assign({document: {getElementById() { return {}; }}}, globals);
     vm.runInNewContext(source, sandbox);
     return sandbox.__probe;
+  }
+
+  function asyncClientTest(name, fn) {
+    if (process.argv[2] === '--bulk-case') {
+      if (process.argv[3] === name) test(name, fn);
+    } else {
+      test(name, () => {
+        const output = execFileSync(process.execPath,
+          [__filename, '--bulk-case', name], {encoding: 'utf8', timeout: 30000});
+        assert.match(output, /^CASE_DONE$/m);
+      });
+    }
   }
 
   function clientStoppedByMessage(code) {
@@ -5255,6 +5268,194 @@ module.exports = ({test, assert, gas}) => {
     assert.deepEqual(result, [['a', 'Amazon'], ['b', 'old-b']]);
   });
 
+  test('bulk 20: fillEmptySelectedPartnersは選択の空欄だけをtrimした名前で埋める', () => {
+    const result = clientEval(`(() => {
+      const inputs = new Map([['a', ''], ['b', '  '], ['c', '手入力'], ['d', '']]);
+      const count = fillEmptySelectedPartners(inputs, ['a', 'b', 'c', 'x'], '  ピアゴ  ');
+      return {count, values: Array.from(inputs.entries())};
+    })()`);
+    assert.deepEqual(plain(result), {count: 3,
+      values: [['a', 'ピアゴ'], ['b', 'ピアゴ'], ['c', '手入力'], ['d', ''], ['x', 'ピアゴ']]});
+  });
+
+  test('bulk 21: fillEmptySelectedPartnersは空の一括入力では何も変えない', () => {
+    const result = clientEval(`(() => {
+      const inputs = new Map([['a', ''], ['b', '手入力']]);
+      const count = fillEmptySelectedPartners(inputs, ['a', 'b', 'c'], '   ');
+      return {count, values: Array.from(inputs.entries()), hasC: inputs.has('c')};
+    })()`);
+    assert.deepEqual(plain(result), {count: 0,
+      values: [['a', ''], ['b', '手入力']], hasC: false});
+  });
+
+  test('bulk 22: 確認時は一括入力の名前を空欄の選択行だけに使う', () => {
+    const doc = fakeClientDocument();
+    const result = clientEval(`(() => {
+      let synced = 0;
+      syncPartnerInputsView = function() { synced += 1; };
+      state.selectedCustomerId = 'C001';
+      state.partnerNames = ${clientPartnerState(['ピアゴ', 'Amazon'])};
+      state.reviews = [
+        {reviewId: 'R1', fileId: 'F1', merchantOriginal: '店A', merchantNormalized: '店A',
+          sourceRow: 2, fileName: '明細.csv'},
+        {reviewId: 'R2', fileId: 'F1', merchantOriginal: '店B', merchantNormalized: '店B',
+          sourceRow: 3, fileName: '明細.csv'},
+        {reviewId: 'R3', fileId: 'F1', merchantOriginal: '店C', merchantNormalized: '店C',
+          sourceRow: 4, fileName: '明細.csv'}
+      ];
+      state.selectedReviewIds.add('R1');
+      state.selectedReviewIds.add('R2');
+      state.partnerInputs.set('R1', '');
+      state.partnerInputs.set('R2', '');
+      state.partnerInputs.set('R3', '');
+      el['bulk-partner'].value = 'ピアゴ';
+      openConfirmation();
+      return {opened: el['confirm-dialog'].opened === true, synced: synced,
+        decisions: state.confirmPayload && state.confirmPayload.decisions.map(function(item) {
+          return {reviewId: item.reviewId, partnerName: item.partnerName};
+        }),
+        inputs: Array.from(state.partnerInputs.entries())};
+    })()`, {document: doc.document});
+    const checked = plain(result);
+    assert.equal(checked.opened, true);
+    assert.equal(checked.synced, 1);
+    assert.deepEqual(checked.decisions, [
+      {reviewId: 'R1', partnerName: 'ピアゴ'},
+      {reviewId: 'R2', partnerName: 'ピアゴ'}
+    ]);
+    assert.deepEqual(checked.inputs, [['R1', 'ピアゴ'], ['R2', 'ピアゴ'], ['R3', '']]);
+  });
+
+  test('bulk 23: 確認時は手入力の取引先名を一括入力で上書きしない', () => {
+    const doc = fakeClientDocument();
+    const result = clientEval(`(() => {
+      let synced = 0;
+      syncPartnerInputsView = function() { synced += 1; };
+      state.selectedCustomerId = 'C001';
+      state.partnerNames = ${clientPartnerState(['ピアゴ', '手入力'])};
+      state.reviews = [
+        {reviewId: 'R1', fileId: 'F1', merchantOriginal: '店A', merchantNormalized: '店A',
+          sourceRow: 2, fileName: '明細.csv'},
+        {reviewId: 'R2', fileId: 'F1', merchantOriginal: '店B', merchantNormalized: '店B',
+          sourceRow: 3, fileName: '明細.csv'}
+      ];
+      state.selectedReviewIds.add('R1');
+      state.selectedReviewIds.add('R2');
+      state.partnerInputs.set('R1', '手入力');
+      state.partnerInputs.set('R2', '');
+      el['bulk-partner'].value = 'ピアゴ';
+      openConfirmation();
+      return {opened: el['confirm-dialog'].opened === true, synced: synced,
+        decisions: state.confirmPayload && state.confirmPayload.decisions.map(function(item) {
+          return {reviewId: item.reviewId, partnerName: item.partnerName};
+        }),
+        inputs: Array.from(state.partnerInputs.entries())};
+    })()`, {document: doc.document});
+    const checked = plain(result);
+    assert.equal(checked.opened, true);
+    assert.equal(checked.synced, 1);
+    assert.deepEqual(checked.decisions, [
+      {reviewId: 'R1', partnerName: '手入力'},
+      {reviewId: 'R2', partnerName: 'ピアゴ'}
+    ]);
+    assert.deepEqual(checked.inputs, [['R1', '手入力'], ['R2', 'ピアゴ']]);
+  });
+
+  test('bulk 24: 一括入力が空なら確認時は取引先名が空のまま', () => {
+    const doc = fakeClientDocument();
+    const result = clientEval(`(() => {
+      let synced = 0;
+      syncPartnerInputsView = function() { synced += 1; };
+      state.selectedCustomerId = 'C001';
+      state.partnerNames = ${clientPartnerState(['ピアゴ'])};
+      state.reviews = [
+        {reviewId: 'R1', fileId: 'F1', merchantOriginal: '店A', merchantNormalized: '店A',
+          sourceRow: 2, fileName: '明細.csv'},
+        {reviewId: 'R2', fileId: 'F1', merchantOriginal: '店B', merchantNormalized: '店B',
+          sourceRow: 3, fileName: '明細.csv'}
+      ];
+      state.selectedReviewIds.add('R1');
+      state.selectedReviewIds.add('R2');
+      state.partnerInputs.set('R1', '');
+      state.partnerInputs.set('R2', '');
+      el['bulk-partner'].value = '';
+      openConfirmation();
+      return {opened: el['confirm-dialog'].opened === true, synced: synced,
+        decisions: state.confirmPayload && state.confirmPayload.decisions.map(function(item) {
+          return {reviewId: item.reviewId, partnerName: item.partnerName};
+        }),
+        inputs: Array.from(state.partnerInputs.entries())};
+    })()`, {document: doc.document});
+    const checked = plain(result);
+    assert.equal(checked.opened, true);
+    assert.equal(checked.synced, 0);
+    assert.deepEqual(checked.decisions, [
+      {reviewId: 'R1', partnerName: ''},
+      {reviewId: 'R2', partnerName: ''}
+    ]);
+    assert.deepEqual(checked.inputs, [['R1', ''], ['R2', '']]);
+  });
+
+  test('bulk 25: 処理中はopenConfirmationが一括入力を入れない', () => {
+    const doc = fakeClientDocument();
+    const result = clientEval(`(() => {
+      let synced = 0;
+      syncPartnerInputsView = function() { synced += 1; };
+      state.selectedCustomerId = 'C001';
+      state.partnerNames = ${clientPartnerState(['ピアゴ'])};
+      state.reviews = [
+        {reviewId: 'R1', fileId: 'F1', merchantOriginal: '店A', merchantNormalized: '店A',
+          sourceRow: 2, fileName: '明細.csv'}
+      ];
+      state.selectedReviewIds.add('R1');
+      state.partnerInputs.set('R1', '');
+      state.resolveBusy = true;
+      el['bulk-partner'].value = 'ピアゴ';
+      openConfirmation();
+      return {opened: el['confirm-dialog'].opened === true, synced: synced,
+        payload: state.confirmPayload,
+        inputs: Array.from(state.partnerInputs.entries())};
+    })()`, {document: doc.document});
+    const checked = plain(result);
+    assert.equal(checked.opened, false);
+    assert.equal(checked.synced, 0);
+    assert.equal(checked.payload, null);
+    assert.deepEqual(checked.inputs, [['R1', '']]);
+  });
+
+  asyncClientTest('bulk 26: startResolveは確定したら一括入力の欄を空にする', async () => {
+    const doc = fakeClientDocument();
+    const result = await clientEval(`(async () => {
+      const calls = [];
+      renderSelection = function() {};
+      loadReviews = function() {};
+      startProgressTimer = function() {
+        return {beginCall: function() {}, endCall: function() {},
+          update: function() {}, stop: function() {}};
+      };
+      gasCall = function(name, args) {
+        calls.push({name: name, args: args});
+        return Promise.resolve({resolved: 1, resolvedReviewIds: ['R1'], errors: [],
+          skippedByLeaseReviewIds: []});
+      };
+      state.selectedCustomerId = 'C001';
+      state.viewGeneration = 0;
+      state.confirmPayload = {
+        customerId: 'C001', generation: 0, items: [],
+        decisions: [{reviewId: 'R1', partnerName: 'ピアゴ', scope: 'COMMON',
+          sameMerchantConflict: false}]
+      };
+      el['bulk-partner'].value = 'ピアゴ';
+      await startResolve();
+      return {calls: calls.map(function(call) { return call.name; }),
+        bulkValue: el['bulk-partner'].value,
+        busy: state.resolveBusy};
+    })()`, {document: doc.document});
+    assert.deepEqual(plain(result.calls), ['webAppResolveReviews']);
+    assert.equal(result.bulkValue, '');
+    assert.equal(result.busy, false);
+  });
+
   test('bulk 14: 一覧・確定の上限と不要になった読取見積定数が一致する', () => {
     assert.equal(gas.context.WEBAPP_REVIEW_LIST_LIMIT_, 500);
     assert.equal(gas.context.WEBAPP_MAX_DECISIONS_, gas.context.WEBAPP_REVIEW_LIST_LIMIT_);
@@ -10072,3 +10273,20 @@ module.exports = ({test, assert, gas}) => {
     });
   });
 };
+
+if (require.main === module && process.argv[2] === '--bulk-case') {
+  const {GasHarness} = require('./gas-harness');
+  const assert = require('node:assert/strict');
+  const gas = new GasHarness();
+  gas.loadProject();
+  const cases = [];
+  module.exports({test: (name, fn) => {
+    if (name === process.argv[3]) cases.push({name, fn});
+  }, assert, gas});
+  Promise.resolve().then(() => cases[0].fn()).then(() => {
+    console.log('CASE_DONE');
+  }).catch((error) => {
+    console.error(error && error.stack || error);
+    process.exitCode = 1;
+  });
+}

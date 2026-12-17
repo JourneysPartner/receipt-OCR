@@ -3195,6 +3195,21 @@
       return count;
     }
 
+    function fillEmptySelectedPartners(inputs, ids, value) {
+      var partner = String(value === null || value === undefined ? '' : value).trim();
+      if (!partner) return 0;
+      var count = 0;
+      (ids || []).forEach(function(id) {
+        var key = String(id);
+        var current = inputs.get(key);
+        var text = String(current === null || current === undefined ? '' : current).trim();
+        if (text) return;
+        inputs.set(key, partner);
+        count += 1;
+      });
+      return count;
+    }
+
     /** 取引先欄の値が「取引先不明」の指示か。空白と全角・半角の違いはサーバーと同じく見ない。 */
     function isPartnerUnknownChoice(value) {
       return String(value || '').normalize('NFKC').replace(/\s+/g, '') === TEXT.partnerUnknown;
@@ -3629,6 +3644,7 @@
       state.files = [];
       state.reviews = [];
       state.partnerInputs.clear();
+      if (el['bulk-partner']) el['bulk-partner'].value = '';
       state.customerOnlyInputs.clear();
       state.otherReviews = [];
       state.otherTotal = 0;
@@ -4285,6 +4301,11 @@
     }
 
     function openConfirmation() {
+      if (isMutationBusy()) return;
+      if (fillEmptySelectedPartners(state.partnerInputs, Array.from(state.selectedReviewIds),
+          el['bulk-partner'].value)) {
+        syncPartnerInputsView();
+      }
       var items = collectSelectedReviews();
       if (!items.length) { showNotice(TEXT.chooseReview, 'warning'); return; }
       if (state.reviewLimit > 0 && items.length > state.reviewLimit) {
@@ -4465,6 +4486,8 @@
           if (!pending.length) break;
           if (!progressed) { stopped = true; break; }
         }
+
+        if (resolvedTotal > 0 && el['bulk-partner']) el['bulk-partner'].value = '';
 
         var countedErrors = resultErrors.filter(function(error) {
           return !(error && error.code === 'ALREADY_SETTLED');
