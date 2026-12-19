@@ -86,6 +86,7 @@
 - `AI_FLOW`（`text_first` / `dual`）で本番の流れを選ぶ。既定は `dual`。比較ではこの設定に関係なく、結果に方式 `両読み`（画像からの読みと文字からの読みを照らし、合った明細だけを自動とする）の行も出す
 - `AI_SECOND_READER`（`型名` / `型名@考える量` / `none`）で、両読みで合わない明細があるファイルだけ、もう 1 人が画像から 1 回読む（形 B）。既定は `gemini-3.8-flash`（考える量は `AI_THINKING_LEVEL` の値、既定 `low`）。`none`（大文字小文字を問わない）で切にする。`gemini-` で始まる型だけで、`AI_MODEL` と同じ型は使えない（`AI_MODEL=gemini-3.8-flash` にするときは、`AI_SECOND_READER=none` か別の型も書く。書かなければ起動時に終了コード 1）。表に書く値は主の画像からの読みのまま。`AI_FLOW=text_first` と比較では使わない
 - `AI_THINKING_LEVEL`（`minimal` / `low` / `medium` / `high` / `none`）で考える量を選ぶ。既定は `low`、`none` は考える量（`thinking_config`）を送らない。比較で `COMPARE_MODELS` の要素に `@考える量` が無いときもこの値に従う
+- `AI_MAX_TOKENS`（既定 `32768`、1〜65536）は AI の出力の上限（考える分を含む）で、主ともう 1 人の両方に効く。答えの文が上限で途中で切れて JSON にならないときは失敗の種類が `truncated`（ログの step は `ai_truncated`）になり、明細は作らない（今までどおり要確認）。考える分だけで上限に達して答えの文が無いときは、今までどおり `api_error`。`AI_PDF_MEDIA_RESOLUTION`（`low` / `medium` / `high` / `none`、既定は送らない＝型の既定）は Gemini が PDF を画像から読むときだけの細かさ。比較では出力の上限は今までどおり既定 `2048`、`AI_PDF_MEDIA_RESOLUTION` は読まない
 - 以前の動きに戻すときは `AI_MODEL=gemini-2.5-flash`・`AI_PROMPT_VERSION=v1`・`AI_FLOW=text_first`・`AI_THINKING_LEVEL=none` を渡す。もう 1 人だけ切にして第 2 版に戻すときは `AI_SECOND_READER=none`・`AI_PROMPT_VERSION=v2` を渡す
 - 「答え_複数」タブは、1 つのファイルに複数のレシートが入っているときだけ使う。`fileId` / `ファイル名` / `ファイル` / `番号` / `正解_日付` / `正解_金額` / `正解_税率` / `正解_店名` / `メモ` の見出しで、1 枚 = 1 行（`番号` の順）。1.6 までの `ファイル` の無い 8 列でもよい。`メモ` より右は自由に使ってよく、道具は読まない・書かない。行が無いファイルは「答え」の 1 行を 1 枚分の答えとして使う
 - 「答え」タブは A〜P 列が見出し。P 列より右は自由に列を足してよい（見出しの検査も読み書きも A〜P だけ）
@@ -596,6 +597,9 @@ gcloud run jobs execute receipt-ocr-job --region=asia-northeast1
 | `READ_WORKERS` | | 4 | 読みの並行の本数（1〜8）。`AI_FLOW=dual` のときだけ効き、比較では無視 |
 | `WRITE_GROUP_FILES` | | 10 | 書き込みをまとめるファイル数（1〜20）。`AI_FLOW=dual` かつ `READ_WORKERS` 2 以上のときだけ効き、validate では効かない |
 | `AI_SECOND_READER` | | gemini-3.8-flash | 形 B のもう 1 人の読み手（`gemini-` の型名か `型名@考える量`、`none` で切） |
+| `AI_MAX_TOKENS` | | 32768 | AI の出力の上限（考える分を含む。1〜65536）。主ともう 1 人に効く。比較では既定 2048 |
+| `AI_PDF_MEDIA_RESOLUTION` | | （送らない） | Gemini が PDF を画像から読むときの細かさ（`low` / `medium` / `high` / `none`）。PDF だけに効き、比較では読まない |
+| `OCR_MAX_PDF_PAGES` | | 30 | Vision で読む PDF の上限のページ数（1〜200。1 回の要求は 5 ページまでなので 5 ページずつ読む）。比較では既定 5 |
 | `AI_CONFIDENCE_THRESHOLD` | | 0.7 | 信頼度閾値 |
 | `RESERVATION_TTL_MINUTES` | | 30 | 予約有効期限(分) |
 | `DRY_RUN` | | false | 書き込みスキップ |
