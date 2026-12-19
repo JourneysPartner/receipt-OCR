@@ -19,6 +19,12 @@ RETRY_SUPPORTED_MIMES = _RETRY_SUPPORTED_MIMES
 
 logger = setup_logger()
 
+_MEDIA_RESOLUTION = {
+    "low": types.MediaResolution.MEDIA_RESOLUTION_LOW,
+    "medium": types.MediaResolution.MEDIA_RESOLUTION_MEDIUM,
+    "high": types.MediaResolution.MEDIA_RESOLUTION_HIGH,
+}
+
 # 今までの名前を残す（第 1 版の指示文）。
 SYSTEM_INSTRUCTION = prompts.SYSTEM_INSTRUCTION_V1
 # 今までの名前を残す（テストが `src.ai.gemini` から読む）。
@@ -40,7 +46,9 @@ class GeminiExtractor(AiExtractor):
     def _prompt_version(self) -> str:
         return getattr(self._config, "prompt_version", "v1")
 
-    def _generate_config(self) -> types.GenerateContentConfig:
+    def _generate_config(
+        self, *, media_resolution: str | None = None
+    ) -> types.GenerateContentConfig:
         kwargs: dict = {
             "system_instruction": prompts.system_instruction(self._prompt_version()),
             "max_output_tokens": self._config.max_tokens,
@@ -51,6 +59,8 @@ class GeminiExtractor(AiExtractor):
             kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_level=self._config.thinking_level
             )
+        if media_resolution is not None:
+            kwargs["media_resolution"] = _MEDIA_RESOLUTION[media_resolution]
         return types.GenerateContentConfig(**kwargs)
 
     def _generate_content(self, **kwargs):
@@ -107,8 +117,8 @@ class GeminiExtractor(AiExtractor):
             items = self._parse_response(resp.text.strip(), file_name)
             if not items:
                 # _parse_response 内で last_extraction_error が parse_error or zero_items に
-                # セットされている。ここでは何もしない。
-                pass
+                # セットされている。出力の上限で切れていたら種類を truncated にする。
+                self._mark_truncated(file_name)
             else:
                 self.last_extraction_error = None
             logger.info(
@@ -147,6 +157,11 @@ class GeminiExtractor(AiExtractor):
             return []
 
         user_msg = prompts.image_user_message(self._prompt_version(), file.file_name)
+        media = (
+            getattr(self._config, "pdf_media_resolution", None)
+            if file.mime_type == "application/pdf"
+            else None
+        )
         try:
             resp = self._generate_content(
                 model=self._config.model,
@@ -154,9 +169,11 @@ class GeminiExtractor(AiExtractor):
                     types.Part.from_bytes(data=file.content, mime_type=file.mime_type),
                     user_msg,
                 ],
-                config=self._generate_config(),
+                config=self._generate_config(media_resolution=media),
             )
             items = self._parse_response(resp.text.strip(), file.file_name)
+            if not items:
+                self._mark_truncated(file.file_name)
             if items:
                 self.last_extraction_error = None
             logger.info(
@@ -172,6 +189,22 @@ class GeminiExtractor(AiExtractor):
             )
             self.last_extraction_error = "api_error"
             return []
+
+    def _mark_truncated(self, file_name: str) -> None:
+        """parse_error で、応答が出力の上限で止まっていたら種類を truncated にする。"""
+        if self.last_extraction_error != "parse_error":
+            return
+        info = self.last_call_info
+        if not isinstance(info, dict):
+            return
+        if info.get("finish_reason") != "MAX_TOKENS":
+            return
+        self.last_extraction_error = "truncated"
+        logger.warning(
+            f"出力の上限で途切れました: {file_name} 上限={self._config.max_tokens} "
+            f"出力={info.get('output_tokens')} 考え={info.get('thinking_tokens')}",
+            extra={"step": "ai_truncated"},
+        )
 
     def _parse_response(self, raw: str, file_name: str) -> list[ReceiptItem]:
         items, error = parse_receipt_items(

@@ -38,7 +38,7 @@ class TestDefaults:
         config = call["config"]
         assert config.temperature == 0.1
         assert config.thinking_config is None
-        assert config.max_output_tokens == 2048
+        assert config.max_output_tokens == 32768
 
     def test_env_restore_to_previous_config_sends_no_thinking(self, monkeypatch):
         monkeypatch.setenv("AI_MODEL", "gemini-2.5-flash")

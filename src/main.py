@@ -87,7 +87,9 @@ def main() -> int:
             f"AI 設定: 型={config.ai.model}@{config.ai.thinking_level or 'none'} "
             f"指示文={config.ai.prompt_version} 流れ={config.ai.flow} "
             f"もう1人={second_reader} 並行={config.read_workers} "
-            f"まとめ={config.write_group_files}",
+            f"まとめ={config.write_group_files} "
+            f"出力上限={config.ai.max_tokens} PDF解像度={config.ai.pdf_media_resolution or '既定'} "
+            f"OCRページ={config.ocr.max_pdf_pages}",
             extra={"step": "ai_config"},
         )
 

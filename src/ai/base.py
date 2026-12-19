@@ -8,6 +8,7 @@ from src.models import DriveFile, OcrResult, ReceiptItem
 # - "parse_error": レスポンスを JSON にパースできなかった
 # - "zero_items":  パースは成功したが配列が空だった
 # - "api_error":   API 呼び出し自体が例外を投げた
+# - "truncated":   出力の上限（max_output_tokens）で答えが途中で切れた
 # - None:          成功（items が1件以上取れた）
 ExtractionErrorType = str  # 上記のいずれか
 

@@ -1,5 +1,6 @@
 """設定読み込みのテスト"""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -267,7 +268,7 @@ class TestAiDefaults:
             monkeypatch.delenv(name, raising=False)
         c = load_config()
         assert c.ai.engine == "gemini"
-        assert c.ai.max_tokens == 2048
+        assert c.ai.max_tokens == 32768
         assert c.ai.temperature == 0.1
         assert c.ai.confidence_threshold == 0.7
         assert c.ai.enable_amount_validation_retry is True
@@ -605,6 +606,103 @@ class TestWriteGroupFiles:
 
         assert c.write_group_files == 1
         assert c.runtime.is_compare
+
+
+class TestOutputLimitPdfResolutionAndOcrPages:
+    """C1〜C6: 出力の上限・PDF の細かさ・OCR のページ上限（仕様 §7.1）。"""
+
+    def test_c1_defaults(self, monkeypatch):
+        _clear_ai_and_ocr_env(monkeypatch)
+        c = load_config()
+        assert c.ai.max_tokens == 32768
+        assert c.ai.pdf_media_resolution is None
+        assert c.ocr.max_pdf_pages == 30
+
+    @pytest.mark.parametrize(("raw", "expected"), [("4096", 4096), (" 65536 ", 65536), ("1", 1)])
+    def test_c2_ai_max_tokens_values(self, monkeypatch, raw, expected):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("AI_MAX_TOKENS", raw)
+        assert load_config().ai.max_tokens == expected
+
+    @pytest.mark.parametrize("raw", ["0", "65537", "abc", "1.5"])
+    def test_c2_ai_max_tokens_invalid(self, monkeypatch, raw):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("AI_MAX_TOKENS", raw)
+        with pytest.raises(ValueError) as e:
+            load_config()
+        assert "AI_MAX_TOKENS" in str(e.value)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [("HIGH", "high"), ("medium", "medium"), ("low", "low"), ("none", None), ("", None)],
+    )
+    def test_c3_pdf_media_resolution_values(self, monkeypatch, raw, expected):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("AI_PDF_MEDIA_RESOLUTION", raw)
+        assert load_config().ai.pdf_media_resolution == expected
+
+    @pytest.mark.parametrize("raw", ["ultra_high", "x"])
+    def test_c3_pdf_media_resolution_invalid(self, monkeypatch, raw):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("AI_PDF_MEDIA_RESOLUTION", raw)
+        with pytest.raises(ValueError) as e:
+            load_config()
+        assert "AI_PDF_MEDIA_RESOLUTION" in str(e.value)
+
+    @pytest.mark.parametrize(("raw", "expected"), [("12", 12), ("200", 200)])
+    def test_c4_ocr_max_pdf_pages_values(self, monkeypatch, raw, expected):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("OCR_MAX_PDF_PAGES", raw)
+        assert load_config().ocr.max_pdf_pages == expected
+
+    @pytest.mark.parametrize("raw", ["0", "201", "x"])
+    def test_c4_ocr_max_pdf_pages_invalid(self, monkeypatch, raw):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("OCR_MAX_PDF_PAGES", raw)
+        with pytest.raises(ValueError) as e:
+            load_config()
+        assert "OCR_MAX_PDF_PAGES" in str(e.value)
+
+    def test_c5_compare_ignores_pdf_media_resolution_and_defaults_to_five_pages(self, monkeypatch):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("RUN_MODE", "compare")
+        monkeypatch.setenv("AI_PDF_MEDIA_RESOLUTION", "high")
+        c = load_config()
+        assert c.runtime.is_compare
+        assert c.ai.pdf_media_resolution is None
+        assert c.ocr.max_pdf_pages == 5
+
+    def test_c5_compare_does_not_validate_pdf_media_resolution(self, monkeypatch):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("RUN_MODE", "compare")
+        monkeypatch.setenv("AI_PDF_MEDIA_RESOLUTION", "x")
+        c = load_config()
+        assert c.runtime.is_compare
+        assert c.ai.pdf_media_resolution is None
+
+    def test_c6_second_reader_inherits_max_tokens_and_pdf_media_resolution(self, monkeypatch):
+        _clear_ai_and_ocr_env(monkeypatch)
+        monkeypatch.setenv("AI_MAX_TOKENS", "4096")
+        monkeypatch.setenv("AI_PDF_MEDIA_RESOLUTION", "high")
+        c = load_config()
+        second = replace(c.ai, model="gemini-3.8-flash", thinking_level="low")
+        assert second.max_tokens == c.ai.max_tokens == 4096
+        assert second.pdf_media_resolution == "high"
+
+
+AI_AND_OCR_ENV = (
+    "RUN_MODE",
+    "TARGET_SCOPE",
+    "TARGET_ROW",
+    "AI_MAX_TOKENS",
+    "AI_PDF_MEDIA_RESOLUTION",
+    "OCR_MAX_PDF_PAGES",
+)
+
+
+def _clear_ai_and_ocr_env(monkeypatch):
+    for name in AI_AND_OCR_ENV:
+        monkeypatch.delenv(name, raising=False)
 
 
 class TestAppConfigDefaults:

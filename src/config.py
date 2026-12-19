@@ -145,18 +145,21 @@ class OcrConfig:
     fallback_engine: str | None = None
     # primary の confidence がこの値未満なら fallback を試す
     fallback_confidence_threshold: float = 0.6
-    max_pdf_pages: int = 5
+    max_pdf_pages: int = 30
 
 
 # もう 1 人の読み手（形 B）の既定の型。AI_SECOND_READER が無い・空のとき使う。
 DEFAULT_SECOND_READER_MODEL = "gemini-3.8-flash"
+# 主ともう 1 人の読み手の出力の上限（考える分を含む）。型の上限は 65,536（2026-12-19 公式）。
+DEFAULT_AI_MAX_TOKENS = 32768
+AI_MAX_TOKENS_LIMIT = 65536
 
 
 @dataclass(frozen=True)
 class AiConfig:
     engine: str = "gemini"
     model: str = "gemini-3.5-flash-lite"
-    max_tokens: int = 2048
+    max_tokens: int = DEFAULT_AI_MAX_TOKENS
     confidence_threshold: float = 0.7
     # 金額検証 NG（digit_inflation / missing_in_ocr）の時に
     # Gemini multimodal で画像/PDF から再抽出するか
@@ -180,6 +183,8 @@ class AiConfig:
     second_reader_model: str | None = DEFAULT_SECOND_READER_MODEL
     # もう 1 人の考える量。None なら thinking_config を送らない。
     second_reader_thinking_level: str | None = "low"
+    # PDF を読むときの細かさ（"low" | "medium" | "high"）。None なら送らない（既定）。
+    pdf_media_resolution: str | None = None
 
 
 @dataclass(frozen=True)
@@ -373,6 +378,7 @@ def _build_runtime_config() -> RuntimeConfig:
 THINKING_LEVELS = ("minimal", "low", "medium", "high")
 PROMPT_VERSIONS = ("v1", "v2", "v3")
 AI_FLOWS = ("text_first", "dual")
+PDF_MEDIA_RESOLUTIONS = ("low", "medium", "high")
 
 
 def _parse_ai_temperature(raw: str | None) -> float | None:
@@ -472,6 +478,59 @@ def _parse_ai_second_reader(
             f"{' / '.join(THINKING_LEVELS)} / none のいずれか (received={thinking_raw!r})"
         )
     return model, thinking_value
+
+
+def _parse_ai_max_tokens(raw: str | None) -> int:
+    """AI_MAX_TOKENS。無い・空は 32768。1〜65536 の整数だけ。"""
+    if raw is None or not raw.strip():
+        return DEFAULT_AI_MAX_TOKENS
+    try:
+        value = int(raw.strip())
+    except ValueError as e:
+        raise ValueError(
+            f"AI_MAX_TOKENS は 1〜{AI_MAX_TOKENS_LIMIT} の整数でなければなりません "
+            f"(received={raw!r})"
+        ) from e
+    if not 1 <= value <= AI_MAX_TOKENS_LIMIT:
+        raise ValueError(
+            f"AI_MAX_TOKENS は 1〜{AI_MAX_TOKENS_LIMIT} の整数でなければなりません "
+            f"(received={raw!r})"
+        )
+    return value
+
+
+def _parse_ai_pdf_media_resolution(raw: str | None) -> str | None:
+    """AI_PDF_MEDIA_RESOLUTION。無い・空・none は None。
+
+    low / medium / high（大文字小文字を問わない）。
+    """
+    if raw is None or not raw.strip():
+        return None
+    value = raw.strip().lower()
+    if value == "none":
+        return None
+    if value not in PDF_MEDIA_RESOLUTIONS:
+        raise ValueError(
+            f"AI_PDF_MEDIA_RESOLUTION は low / medium / high / none のいずれか (received={raw!r})"
+        )
+    return value
+
+
+def _parse_ocr_max_pdf_pages(raw: str | None, *, is_compare: bool) -> int:
+    """OCR_MAX_PDF_PAGES。無い・空は 30（比較では今までの 5）。1〜200 の整数だけ。"""
+    if raw is None or not raw.strip():
+        return 5 if is_compare else 30
+    try:
+        value = int(raw.strip())
+    except ValueError as e:
+        raise ValueError(
+            f"OCR_MAX_PDF_PAGES は 1〜200 の整数でなければなりません (received={raw!r})"
+        ) from e
+    if not 1 <= value <= 200:
+        raise ValueError(
+            f"OCR_MAX_PDF_PAGES は 1〜200 の整数でなければなりません (received={raw!r})"
+        )
+    return value
 
 
 def _parse_ai_request_timeout(raw: str | None) -> int | None:
@@ -617,12 +676,14 @@ def load_config() -> AppConfig:
             fallback_confidence_threshold=float(
                 os.environ.get("OCR_FALLBACK_CONFIDENCE_THRESHOLD", "0.6")
             ),
-            max_pdf_pages=int(os.environ.get("OCR_MAX_PDF_PAGES", "5")),
+            max_pdf_pages=_parse_ocr_max_pdf_pages(
+                os.environ.get("OCR_MAX_PDF_PAGES"), is_compare=runtime.is_compare
+            ),
         ),
         ai=AiConfig(
             engine=os.environ.get("AI_ENGINE", "gemini"),
             model=ai_model,
-            max_tokens=int(os.environ.get("AI_MAX_TOKENS", "2048")),
+            max_tokens=_parse_ai_max_tokens(os.environ.get("AI_MAX_TOKENS")),
             confidence_threshold=float(os.environ.get("AI_CONFIDENCE_THRESHOLD", "0.7")),
             enable_amount_validation_retry=os.environ.get(
                 "ENABLE_AMOUNT_VALIDATION_RETRY", "true"
@@ -639,6 +700,12 @@ def load_config() -> AppConfig:
             flow=_parse_ai_flow(os.environ.get("AI_FLOW")),
             second_reader_model=second_reader_model,
             second_reader_thinking_level=second_reader_thinking_level,
+            # 比較（RUN_MODE=compare）では読まない・検査しない（§5.3）。
+            pdf_media_resolution=(
+                None
+                if runtime.is_compare
+                else _parse_ai_pdf_media_resolution(os.environ.get("AI_PDF_MEDIA_RESOLUTION"))
+            ),
         ),
         google_credentials_path=os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"),
         gemini_api_key=os.environ.get("GEMINI_API_KEY"),
