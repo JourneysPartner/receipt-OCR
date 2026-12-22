@@ -1,7 +1,8 @@
-# クレカ明細: 管理者がファイルを「取り込み直す」 仕様 1.2（案）
+# クレカ明細: 管理者がファイルを「取り込み直す」 仕様 1.3
 
 - 2026-12-17 起こした（1.0 案）。発端: 2 桁年の不具合（gas-push-173 で直した）より前に記帳したイオンカード 4 本が、日付の空いた行を書いたまま【処理中】になった。直したプログラムで読み直したいが、画面から戻す道が無い。
 - 2026-12-20 1.1 案: Codex のレビュー（`docs/review_spec_card_reimport_codex_20261217.md`。Critical 4・High 12・Medium 7・Low 1）を受けて書き直した。対応は §11。
+- 2026-12-22 1.3: 第 1 歩の実装を読んで見つけた食い違いを 2 つ直した（§5.7 F6 の印の消す行・§5.10 の 4 の索引に無い行・§5.8 C1 の止まり方）。テスト T6・T32 を足した。記録は §10。
 - 2026-12-20 1.2 案: Opus 5.5 xhigh のレビュー（`docs/review_spec_card_reimport_opus_20261220.md`。Critical 0・High 1・Medium 3・Low 10）を受けて直した。いちばん大きな変更は**順番**: 取引ログ・要確認を先に無効にし、転記先の行はその後で取引 ID を頼りに消す（§5 の頭）。対応は §13。
 - 利用者の決定:
   - （12-17）戻せるのは【処理中】（`REVIEW_WAIT`）と【済】（`COMPLETED`）。
@@ -235,7 +236,7 @@ REIMPORT_CLEAR_MAX_RANGES_ = 5000   // 転記先の消去 1 回の範囲の上�
 - F3. 以下を `var keepLease = false; try { … } finally { if (!keepLease) releaseLeaseById(leaseId, 'REIMPORT_DONE'); }` の中で行う。**印を書いた瞬間から `keepLease = true`**（完了の手順 §5.12 の 6 で自分で外すまで）。
 - F4. `plan = reimportPlan_(customerId, fileId, context)`（リースを持ってから読む）。`plan.ok` が偽ならそれを返す。`plan.token !== request.token` → `CHANGED_SINCE_PREVIEW`。`plan.blockers` があれば `{ok: false, code: blockers[0].code, blockers}`。`plan.state === 'COMPLETED'` で `request.notImportedToFreee !== true` → `FREEE_CONFIRMATION_REQUIRED`。ここまで何も書かない（リースの行だけ）。
 - F5. 経過が `REIMPORT_START_BUDGET_MS_` を超えていれば `{ok: false, code: 'TIME_BUDGET'}`（何も書かない）。
-- F6. 印を作る（まだ書かない）: §5.2 の形。`runningSince = nowIso_()`・`step = 'LOG'`・`cols = dest ? excludeBatchClearColumns_(destCustomer) の column の昇順 : []`・`tx` は `plan.targets` を取引ログの行番号（`tx._rowNumber`）の昇順に `[行番号, clearRow（CLEAR 以外は AE の数、AE が空なら 0）, 状態の添字]`・`counts = {transactions, rowsToClear, openReviews}`・`done = {rowsCleared: 0, reviewsClosed: 0}`・`processRunId = null`・`actor`・`role` は `context` から。
+- F6. 印を作る（まだ書かない）: §5.2 の形。`runningSince = nowIso_()`・`step = 'LOG'`・`cols = dest ? excludeBatchClearColumns_(destCustomer) の column の昇順 : []`・`tx` は `plan.targets` を取引ログの行番号（`tx._rowNumber`）の昇順に `[行番号, CLEAR の取引だけ消す行（clearRow）・ほかの分類（ALREADY_EMPTY・NO_ROW）は 0, 状態の添字]`（1.3: 1.2 は「CLEAR 以外は AE の数」だったが、それだと NO_ROW の終端の取引の AE の行に ID の無い値があるとき ROWS が `DESTINATION_VALUE_MISMATCH` で止まり、「その行には触らない」（§5.3 の 7）と食い違う。§10 の 1.3）・`counts = {transactions, rowsToClear, openReviews}`・`done = {rowsCleared: 0, reviewsClosed: 0}`・`processRunId = null`・`actor`・`role` は `context` から。
 - F7. **確かめと段階 LOG（1 つの `withScriptLock_` の中）**:
   1. `assertLeaseHeldForWrite(fileId, leaseId)`（リースと詰めの印の門）。
   2. `dest` があれば `fresh = buildIndex(destCustomer, {valuesOnly: true})` を読み直し、**全部の取引**を §5.3 の 7 の表でもう一度分類する。分類・消す行・`snapshot` のどれか 1 つでも計画と違えば、何も書かずに `{ok: false, code: 'CHANGED_SINCE_PREVIEW'}`（ロックを出て F3 の `finally` でリースを外す）。
@@ -253,6 +254,7 @@ REIMPORT_CLEAR_MAX_RANGES_ = 5000   // 転記先の消去 1 回の範囲の上�
   - `activeLeases_()` のうちこのファイルのもの: `runId === marker.opId` のリースがあれば、それを `leaseId` にする。ほかの `runId` のリースがあれば `{ok: false, code: 'LEASE_CONFLICT'}`。
   - `marker.runningSince = nowIso_()`・`marker.lastCode = null` にして書く。
   - ここで返すときは何も書かない（印を書く前に返す）。
+  - **C1 のロックが時間切れになった・C1 の中で例外が出たときも、印を書かない（共通の出口を使わない）**（1.3）。ロックの時間切れ（`withScriptLock_` の `LEASE_CONFLICT`）は `{ok: false, code: 'LEASE_CONFLICT', waitMinutes: 1, staleLease: false}` を返し、ほかの例外はそのまま投げる。理由: 共通の出口は `runningSince` を `null` に書く。ほかの実行が進めている最中（ロックを長く持っている）にそれをすると、三つ目の押下が `STILL_RUNNING` をすり抜け、同じ `opId` のリースを自分のものとして二重に進める。
 - C2. `leaseId` が無ければ（前の実行のリースが外された・完了の手順でリースだけ外して止まった）`acquireLease(customerId, fileId, marker.opId, context.actor, LEASE_PURPOSE.WRITE_ONLY)`。衝突 → 共通の出口（`detailCode: 'LEASE_CONFLICT'`）。
 - C3. 以後は共通の出口を使う（リースは完了の手順でだけ外す）。`resumed = true`。
 - C4. 状態の確かめ: `state = getFileState(fileId)`（例外 → BROKEN）。`step` が `LOG`・`ROWS`・`HASH` なら `state === marker.fromState` でなければ BROKEN。`STATE` は §5.12 が自分で見る。
@@ -289,7 +291,7 @@ REIMPORT_CLEAR_MAX_RANGES_ = 5000   // 転記先の消去 1 回の範囲の上�
 4. 印の各取引について（`c` ＝ 印の転記先の行）:
    - `before` で ID が 1 か所（行 R）→ R を消す（場所は問わない。ID がその取引の持ち主の証拠。行は並べ替え・詰めで動いていてもよい）。
    - 2 か所以上 → BROKEN（`DUPLICATE_ROW`）。
-   - 0 か所で `c > 0`: 行 `c` が空（`excludeBatchRowIsClear_(getAllValuesByRow(before, c), 印の cols の形)`）→ 済み。行 `c` にほかの ID がある → 済み（空けた後にほかの取込が使った。触らない）。行 `c` に ID が無く値がある → `DESTINATION_VALUE_MISMATCH`（`rows` に `c`。人が書いた値を消さない）。
+   - 0 か所で `c > 0`: 行 `c` が索引に無い（`getAllValuesByRow(before, c)` が `null`。人が下の行を消して表が縮んだなど）→ 済み（1.3）。行 `c` が空（`excludeBatchRowIsClear_(getAllValuesByRow(before, c), 印の cols の形)`）→ 済み。行 `c` にほかの ID がある → 済み（空けた後にほかの取込が使った。触らない）。行 `c` に ID が無く値がある → `DESTINATION_VALUE_MISMATCH`（`rows` に `c`。人が書いた値を消さない）。
    - 0 か所で `c === 0` → 済み。
    - `DESTINATION_VALUE_MISMATCH` が 1 つでもあれば、何も書かずに共通の出口。
 5. 消す: 行ごとに印の `cols` の各列へ `a1Range_(dest.sheet, 行, 列, 列)`・`[['']]` を積み、`Sheets.Spreadsheets.Values.batchUpdate({valueInputOption: 'RAW', data}, dest.id)`。範囲が `REIMPORT_CLEAR_MAX_RANGES_` を超えるときは行の境で分けて複数回。消す行が 0 なら書かない。
@@ -456,6 +458,8 @@ REIMPORT_CLEAR_MAX_RANGES_ = 5000   // 転記先の消去 1 回の範囲の上�
 | T29 | **リースを外されても壊れない（S7）**: `REIMPORT_AFTER_AUDIT`（LOG の後・ROWS の前）で止め、ハーネスでリースの行を消す（開発者用の関数で外された形）。続けて、このファイルの要確認の確定（取引先の確定・対象外）を呼ぶ → 要確認は閉じているので書かずに止まり、転記先・取引ログは 1 セルも変わらない。別のファイルの取込を走らせても、ID の残る行は予約されない。その後に続きを押すと T2 と同じ終わり |
 | T30 | **人の並べ替え（S5 (a)(c)）**: ROWS で転記先を読んだ後・消す前に（`batchUpdate` の前の受け手で）、ハーネスで 2 行を入れ替える → `INTERRUPTED`・`DESTINATION_ROW_MOVED`。続きを押すと、残った自分の ID の行を消して T2 と同じ終わり（入れ替わった先のほかの取引の行が消えたことは、この戻り値で知らせる） |
 | T31 | 時間: 入口の `startedAt` を 181 秒前にして実行 → 印を書く前に `TIME_BUDGET`・書込 0（リース以外）。LOG の後で経過が 241 秒になるよう時計を進める → `INTERRUPTED`（`TIME_BUDGET`）、続きで T2 と同じ終わり |
+| T6 の追加（1.3） | 終端の取引（`CANCELED`、人が対象外にした形）の AE の行に、ID は無いが値がある（人が手で書いた行）→ 確認は止めず `NO_ROW`・実行は最後まで終わり（`ok: true`）、その行は 1 セルも変わらない。印の `tx` の 2 つ目は、`CLEAR` の取引だけ行番号、ほかは 0。`CLEAR` の行が続きの時に索引の外（表が縮んだ）→ 済みとして進む |
+| T32（1.3） | 続き（印あり）の C1 で `withScriptLock_` がロックの時間切れ（`LEASE_CONFLICT`）を投げる → `{ok: false, code: 'LEASE_CONFLICT', waitMinutes: 1, staleLease: false}`・印は 1 バイトも変わらない（`runningSince` を含む）・書込 0。C1 の中で別の例外 → 例外がそのまま出て、印は変わらない |
 
 画面（`test/phase8-webapp.test.js` に足す）:
 
@@ -484,6 +488,15 @@ REIMPORT_CLEAR_MAX_RANGES_ = 5000   // 転記先の消去 1 回の範囲の上�
 ## 10. 記録
 
 （実装・監査・本番の結果をここに書く）
+
+### 10.1 第 1 歩（サーバー。2026-12-21〜22）
+
+- worktree `%LOCALAPPDATA%\go-job\worktrees\receipt-20261221-card-reimport`・ブランチ `go/card-reimport`（main `dc6cb95` から）。始める前の worktree の全テストは 2782 件（97 件は fixtures が無いための `ENOENT`、`ac 6` は前から不安定）。この PC では全テストに約 20 分かかる（sbx の既定 900 秒では途中で止まる → `SBX_TIMEOUT_SEC` を延ばして流す）。
+- go-job 1 回（2026-12-22 0:13〜0:55・42 分・約 $0.32。最初の起動は PC のスリープで止まり、起き直してから流し直した）で `src/69_FileReimport.gs`（新規・1568 行）と `test/file-reimport.test.js`（新規・T1〜T31）。新しいテスト 31/31、近いテスト（`exclude-compaction`・`phase3-cancel`・`phase4-lease-recovery`）と合わせて 96/96。ブランチに `4b15d94`。
+- Claude が `69` を全部読んだ。見つけた食い違い（1.3 で仕様を直した）:
+  - 印の消す行を「CLEAR 以外は AE の数」で持つと、終端の取引の AE の行に ID の無い値（人が手で書いた行）があるとき、ROWS が `DESTINATION_VALUE_MISMATCH` で止まり、画面が人の書いた値を消すよう求める（データは消えないが、取引ログを無効にしたまま止まる）。→ CLEAR だけ行番号、ほかは 0。索引の外の行は済み。
+  - 続きの C1 のロックの時間切れで共通の出口を通ると、ほかの実行が進めている印の `runningSince` を `null` にしうる。→ C1 では印を書かない。
+- 直さず記録（Low）: 続きの時、前の実行が要確認を閉じた後・行を消した後（印を書く前）に止まっていると、その分は「済み」として数えられず、ファイルの監査の `after` と画面の知らせの `rowsCleared`・`reviewsClosed` が実際より小さくなる（書く中身は正しい。数の表示だけ）。T13 は監査の ID・種別・重複なし・連鎖で確かめている。
 
 ## 11. レビュー（Codex 2026-12-17）への対応
 
