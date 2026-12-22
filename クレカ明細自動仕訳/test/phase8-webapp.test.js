@@ -10259,6 +10259,648 @@ module.exports = ({test, assert, gas}) => {
     }
   });
 
+  // ================= 取り込み直し（仕様 §6 / U1〜U6） =================
+  function reimportReadyWorld(options = {}) {
+    const seeded = setupWorld(options.world || {knownMerchant: true});
+    const fileId = putCsv(seeded.customer, {fileId: options.fileId || 'ri_file',
+      rows: options.rows || ['2025/12/10,既知店,1000,仕入れ']});
+    const result = webImport(seeded.customer, {});
+    return Object.assign(seeded, {fileId, importResult: result});
+  }
+
+  test('reimport U1: preview and run reject REVIEWER and admit SYSTEM_ADMIN/OWNER_ADMIN; components are private', () => {
+    requireWebFunction('webAppPreviewReimport');
+    requireWebFunction('webAppReimportFile');
+    const seeded = setupWorld({knownMerchant: false,
+      customer: {admins: 'sysadmin@example.com'}});
+    const fileId = putCsv(seeded.customer, {fileId: 'ri_u1',
+      rows: ['2025/12/10,未登録店,1000,仕入れ']});
+    webImport(seeded.customer, {});
+    const {customer} = seeded;
+    const args = [customer.customerId, customer.cardId, fileId];
+
+    gas.stubs.setActiveUser('reviewer@example.com');
+    let error = caught(() => call('webAppPreviewReimport', args));
+    assert.equal(error.name, 'AuthorizationError');
+    error = caught(() => call('webAppReimportFile',
+      [...args, {token: 'x', notImportedToFreee: false}]));
+    assert.equal(error.name, 'AuthorizationError');
+
+    gas.stubs.setActiveUser('sysadmin@example.com');
+    const adminPreview = call('webAppPreviewReimport', args);
+    assert.equal(adminPreview.ok, true, JSON.stringify(adminPreview.blockers));
+    const adminRun = call('webAppReimportFile',
+      [...args, {token: 'wrong-token', notImportedToFreee: false}]);
+    assert.equal(adminRun.ok, false);
+    assert.equal(adminRun.code, 'CHANGED_SINCE_PREVIEW');
+
+    gas.stubs.setActiveUser('owner@example.com');
+    const ownerPreview = call('webAppPreviewReimport', args);
+    assert.equal(ownerPreview.ok, true, JSON.stringify(ownerPreview.blockers));
+    const ownerRun = call('webAppReimportFile',
+      [...args, {token: 'wrong-token', notImportedToFreee: false}]);
+    assert.equal(ownerRun.ok, false);
+    assert.equal(ownerRun.code, 'CHANGED_SINCE_PREVIEW');
+
+    ['reimportPreview_', 'reimportRun_', 'reimportPlan_'].forEach((name) => {
+      assert.equal(typeof gas.context[name], 'function', name);
+      assert.equal(typeof gas.context[name.slice(0, -1)], 'undefined',
+        name + ' must not have a non-underscore function');
+    });
+  });
+
+  test('reimport U2: wrong folder/customer are rejected, request extras are ignored, and a null request is a Japanese TypeError', () => {
+    requireWebFunction('webAppPreviewReimport');
+    requireWebFunction('webAppReimportFile');
+    const seeded = setupWorld({knownMerchant: false,
+      customer: {admins: 'sysadmin@example.com'}});
+    const fileId = putCsv(seeded.customer, {fileId: 'ri_u2',
+      rows: ['2025/12/10,未登録店,1000,仕入れ']});
+    webImport(seeded.customer, {});
+    const {customer} = seeded;
+    gas.stubs.setActiveUser('sysadmin@example.com');
+
+    // 同じ顧客の別のカードフォルダ
+    const otherCard = gas.stubs.createFolder('u2_other_card',
+      {name: '別カード', fileIds: [], subFolderIds: []});
+    customer.rootFolder.subFolderIds.push(otherCard.id);
+    let error = caught(() => call('webAppPreviewReimport', ['C001', otherCard.id, fileId]));
+    assert.equal(error.name, 'AuthorizationError');
+    // 別の顧客のフォルダに、この顧客のファイル
+    const other = addCustomer(seeded.world, {suffix: '2', customerId: 'C002',
+      customerName: '顧客二', reviewers: 'other-reviewer@example.com',
+      admins: 'sysadmin@example.com'});
+    error = caught(() => call('webAppPreviewReimport', ['C002', other.cardId, fileId]));
+    assert.equal(error.name, 'AuthorizationError');
+    error = caught(() => call('webAppPreviewReimport', ['C002', customer.cardId, fileId]));
+    assert.equal(error.name, 'AuthorizationError');
+    // 別の顧客のファイルを、この顧客のフォルダで
+    const otherFileId = putCsv(other, {fileId: 'ri_u2_other',
+      rows: ['2025/12/10,既知店,1000,仕入れ']});
+    error = caught(() => call('webAppPreviewReimport',
+      ['C001', customer.cardId, otherFileId]));
+    assert.equal(error.name, 'AuthorizationError');
+
+    // 画面から渡した actor・role・customer は使われず、認可の結果が使われる。
+    const p = call('webAppPreviewReimport', [customer.customerId, customer.cardId, fileId]);
+    assert.equal(p.ok, true, JSON.stringify(p.blockers));
+    gas.stubs.setActiveUser('reviewer@example.com');
+    error = caught(() => call('webAppReimportFile', [customer.customerId, customer.cardId,
+      fileId, {token: p.token, notImportedToFreee: false,
+        actor: 'owner@example.com', role: 'SYSTEM_ADMIN', customer: {customerId: 'C001'}}]));
+    assert.equal(error.name, 'AuthorizationError');
+    gas.stubs.setActiveUser('sysadmin@example.com');
+    const run = call('webAppReimportFile', [customer.customerId, customer.cardId, fileId,
+      {token: p.token, notImportedToFreee: false,
+        actor: 'spoof@example.com', role: 'REVIEWER', customer: {customerId: 'C999'}}]);
+    assert.equal(run.ok, true, JSON.stringify(run));
+    const audits = gas.call('auditSheet_').getDataRange().getValues()
+      .filter((row) => row[2] === 'REVIEW_RESOLVE' && String(row[7]) === fileId);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0][3], 'sysadmin@example.com', 'audit actor must come from authorize');
+    assert.equal(audits[0][11], 'WEBAPP');
+
+    // request が null でも TypeError が日本語の文に包まれる。
+    error = caught(() => gas.call('webAppReimportFile',
+      [customer.customerId, customer.cardId, fileId, null]));
+    assert.equal(error.name, 'TypeError');
+    assert.match(error.message, /エラー: TypeError/);
+    assert.match(error.message, /管理者へ連絡してください/);
+  });
+
+  test('reimport U3: list flags follow role/state/format/marker, add no extra Sheets reads, and survive a pending-ids failure', () => {
+    requireWebFunction('webAppListFolder');
+    const seeded = setupWorld({knownMerchant: true,
+      customer: {admins: 'sysadmin@example.com'}});
+    const {customer} = seeded;
+    let destId = null;
+    function importOne(fileId, rows) {
+      putCsv(customer, {fileId, rows});
+      const options = {fileIds: [fileId]};
+      if (destId) options.destinationSpreadsheetId = destId;
+      const result = webImport(customer, options);
+      if (!destId) destId = result.destinationSpreadsheetId;
+      return result;
+    }
+    const reviewWait = 'u3_rw';
+    const completed = 'u3_done';
+    const marked = 'u3_marked';
+    const formatFile = 'u3_fmt';
+    const discovered = 'u3_disc';
+    const unregistered = 'u3_unreg';
+    importOne(reviewWait, ['2025/12/10,未登録店,1000,仕入れ']);
+    importOne(completed, ['2025/12/10,既知店,1000,仕入れ']);
+    importOne(marked, ['2025/12/10,未登録店,1000,仕入れ']);
+    importOne(formatFile, ['2025/12/10,未登録店,1000,仕入れ']);
+    importOne(discovered, ['2025/12/10,既知店,1000,仕入れ']);
+    forceFileState(discovered, 'DISCOVERED');
+    putCsv(customer, {fileId: unregistered, rows: ['2025/12/10,既知店,1000,仕入れ']});
+
+    const reviewSheet = gas.stubs.getSpreadsheet('master').getSheetByName('要確認');
+    const formatReview = blank(32);
+    formatReview[0] = 'RV_U3_FMT';
+    formatReview[1] = 'OPEN';
+    formatReview[2] = 'FORMAT_UNKNOWN';
+    formatReview[3] = 'FORMAT_UNKNOWN:' + formatFile;
+    formatReview[6] = 'C001';
+    formatReview[8] = formatFile;
+    formatReview[9] = '架空.csv';
+    reviewSheet.appendRow(formatReview);
+
+    const markerKey = 'CARD_REIMPORT_PENDING:' + marked;
+    const props = gas.context.PropertiesService.getScriptProperties();
+    props.setProperty(markerKey, JSON.stringify({v: 2}));
+
+    gas.stubs.setActiveUser('owner@example.com');
+    const listed = call('webAppListFolder', [customer.customerId, customer.cardId]);
+    const byId = Object.create(null);
+    listed.files.forEach((file) => { byId[file.fileId] = file; });
+    assert.equal(byId[reviewWait].canReimport, true);
+    assert.equal(byId[reviewWait].reimportPending, false);
+    assert.equal(byId[completed].canReimport, true);
+    assert.equal(byId[completed].reimportPending, false);
+    assert.equal(byId[marked].reimportPending, true);
+    assert.equal(byId[marked].canReimport, false);
+    assert.equal(byId[formatFile].formatReviewId, 'RV_U3_FMT');
+    assert.equal(byId[formatFile].canReimport, false);
+    assert.equal(byId[discovered].state, 'DISCOVERED');
+    assert.equal(byId[discovered].canReimport, false);
+    assert.equal(byId[unregistered].state, null);
+    assert.equal(byId[unregistered].canReimport, false);
+
+    gas.stubs.setActiveUser('sysadmin@example.com');
+    const adminList = call('webAppListFolder', [customer.customerId, customer.cardId]);
+    const adminById = Object.create(null);
+    adminList.files.forEach((file) => { adminById[file.fileId] = file; });
+    assert.equal(adminById[reviewWait].canReimport, true);
+    assert.equal(adminById[marked].reimportPending, true);
+
+    gas.stubs.setActiveUser('reviewer@example.com');
+    const reviewerList = call('webAppListFolder', [customer.customerId, customer.cardId]);
+    reviewerList.files.forEach((file) => {
+      assert.equal(file.canReimport, false, file.fileId);
+      assert.equal(file.reimportPending, false, file.fileId);
+    });
+
+    // 一覧 1 回について reimportPendingFileIds_ は 1 回だけ。
+    gas.stubs.setActiveUser('sysadmin@example.com');
+    const realPending = gas.context.reimportPendingFileIds_;
+    let pendingCalls = 0;
+    withMocks({reimportPendingFileIds_() {
+      pendingCalls += 1;
+      return realPending.apply(this, arguments);
+    }}, () => { call('webAppListFolder', [customer.customerId, customer.cardId]); });
+    assert.equal(pendingCalls, 1);
+
+    // 印の有無で Sheets の読取回数は変わらない。
+    gas.stubs.resetApiCallCounts();
+    call('webAppListFolder', [customer.customerId, customer.cardId]);
+    const readsWithMarker = gas.stubs.getApiCallCounts().batchGet;
+    props.deleteProperty(markerKey);
+    gas.stubs.resetApiCallCounts();
+    call('webAppListFolder', [customer.customerId, customer.cardId]);
+    const readsWithoutMarker = gas.stubs.getApiCallCounts().batchGet;
+    assert.equal(readsWithMarker, readsWithoutMarker);
+
+    // reimportPendingFileIds_ が例外でも一覧は返り、両方偽。
+    const failedList = withMocks({
+      reimportPendingFileIds_() { throw new Error('properties unavailable'); }
+    }, () => call('webAppListFolder', [customer.customerId, customer.cardId]));
+    assert.equal(failedList.kind, 'FILES');
+    assert.equal(failedList.files.length, listed.files.length);
+    failedList.files.forEach((file) => {
+      assert.equal(file.canReimport, false, file.fileId);
+      assert.equal(file.reimportPending, false, file.fileId);
+    });
+  });
+
+  function reimportBrowserWorld(responses = {}) {
+    const allResponses = Object.assign({
+      webAppListFolder: () => ({kind: 'FILES', files: []}),
+      webAppListDestinations: () => ({destinations: []})
+    }, responses);
+    class Node {
+      constructor(tag = 'div') {
+        this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null;
+        this.listeners = {}; this._text = ''; this.value = ''; this.checked = false;
+        this.disabled = false; this.hidden = false; this.className = '';
+        this.dataset = {}; this.attributes = {};
+      }
+      set textContent(value) {
+        this.children.forEach((child) => { child.parentNode = null; });
+        this.children = []; this._text = '';
+        if (this.tagName === '#TEXT') this._text = String(value);
+        else if (String(value)) {
+          const child = new Node('#text'); child._text = String(value);
+          child.parentNode = this; this.children.push(child);
+        }
+      }
+      get textContent() { return this._text + this.children.map((child) => child.textContent).join(''); }
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child; }
+      removeChild(child) {
+        const index = this.children.indexOf(child);
+        if (index >= 0) { this.children.splice(index, 1); child.parentNode = null; }
+        return child;
+      }
+      get firstChild() { return this.children[0] || null; }
+      get lastChild() { return this.children[this.children.length - 1] || null; }
+      addEventListener(name, listener) { (this.listeners[name] ||= []).push(listener); }
+      fire(name) {
+        if (this.disabled) return [];
+        return (this.listeners[name] || []).map((listener) => listener({target: this, preventDefault() {}}));
+      }
+      focus() {}
+      blur() {}
+      setAttribute(name, value) { this.attributes[name] = String(value); }
+      getAttribute(name) { return this.attributes[name] || null; }
+      removeAttribute(name) { delete this.attributes[name]; }
+      scrollIntoView() { this.scrolled = true; }
+      showModal() { this.open = true; }
+      close() { this.open = false; }
+      querySelector(selector) { return find(this, selector)[0] || null; }
+      querySelectorAll(selector) { return find(this, selector); }
+      closest(tag) {
+        let node = this;
+        while (node && node.tagName.toLowerCase() !== tag.toLowerCase()) node = node.parentNode;
+        return node;
+      }
+    }
+    function find(root, selector) {
+      const parts = selector.split(',').map((part) => part.trim());
+      const matches = (node, part) => {
+        if (part[0] === '.') {
+          const [name, pseudo] = part.slice(1).split(':');
+          return node.className.split(/\s+/).includes(name) && (!pseudo || pseudo !== 'checked' || node.checked);
+        }
+        if (part[0] === '#') return node.id === part.slice(1);
+        if (part[0] === '[') return Object.hasOwn(node.attributes, part.slice(1, -1));
+        return node.tagName.toLowerCase() === part.toLowerCase();
+      };
+      const result = [];
+      function visit(node) {
+        node.children.forEach((child) => {
+          if (parts.some((part) => matches(child, part))) result.push(child);
+          visit(child);
+        });
+      }
+      visit(root); return result;
+    }
+    const root = new Node('body');
+    const ids = {};
+    const document = {
+      activeElement: null,
+      createElement(tag) { return new Node(tag); },
+      getElementById(id) {
+        if (!ids[id]) { ids[id] = new Node(); ids[id].id = id; root.appendChild(ids[id]); }
+        return ids[id];
+      },
+      querySelector(selector) { return root.querySelector(selector); },
+      querySelectorAll(selector) { return root.querySelectorAll(selector); }
+    };
+    const calls = [];
+    const pending = [];
+    const runner = {
+      withSuccessHandler(success) { this.success = success; return this; },
+      withFailureHandler(failure) { this.failure = failure; return this; }
+    };
+    for (const name of ['webAppPreviewReimport', 'webAppReimportFile',
+      'webAppListFolder', 'webAppListDestinations']) {
+      runner[name] = (...args) => {
+        calls.push({name, args});
+        const success = runner.success, failure = runner.failure;
+        try {
+          const reply = typeof allResponses[name] === 'function' ?
+            allResponses[name](...args) : allResponses[name];
+          if (reply && reply.defer === true) {
+            pending.push({name, args, reply(value) { success(value); },
+              reject(error) { failure(error); }});
+          } else if (reply instanceof Error) failure(reply);
+          else success(reply);
+        } catch (error) { failure(error); }
+      };
+    }
+    const source = fs.readFileSync(path.join(__dirname, '..', 'src', '81_WebAppUi.html'), 'utf8');
+    const script = /<script>([\s\S]*?)<\/script>/.exec(source)[1].replace(
+      '    bootstrap();',
+      '    globalThis.__ui = {state, el, window, renderFiles, formatSetBusy, loadFiles, reimportFileFlow: typeof reimportFileFlow === "function" ? reimportFileFlow : null, reimportConfirm: typeof reimportConfirm === "function" ? reimportConfirm : null};');
+    const sandbox = {document, google: {script: {run: runner}}, window: {open() { return {}; }},
+      setTimeout, clearTimeout, setInterval() { return 1; }, clearInterval() {}, console};
+    vm.runInNewContext(script, sandbox);
+    return {ui: sandbox.__ui, document, calls, pending, ids, root, Node, runner};
+  }
+
+  function reimportUiWorld(files, responses = {}) {
+    const world = reimportBrowserWorld(Object.assign({
+      webAppListFolder: () => ({kind: 'FILES', files: files.slice()})
+    }, responses));
+    world.ui.state.customers = [{customerId: 'C001', customerName: '顧客一'}];
+    world.ui.state.selectedCustomerId = 'C001';
+    world.ui.state.selectedFolderId = 'card';
+    world.ui.state.viewGeneration = 1;
+    world.ui.state.files = files.slice();
+    world.ui.renderFiles();
+    return world;
+  }
+  function reimportButtons(world, text) {
+    return world.ids['file-list'].querySelectorAll('button')
+      .filter((node) => node.textContent === text);
+  }
+  const uiFlush = async () => {
+    for (let index = 0; index < 6; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  function uiPreview(overrides = {}) {
+    return Object.assign({
+      ok: true, resume: false, state: 'REVIEW_WAIT', fileName: 'A.csv',
+      counts: {transactions: 1, rowsToClear: 1, openReviews: 0, personDecisions: 0,
+        reviewerExcluded: 0, terminalRows: 0, manualEdits: 0, uncheckedRows: 0},
+      blockers: [], token: 'tok-u6', requiresFreeeConfirmation: false
+    }, overrides);
+  }
+  function uiFile(overrides = {}) {
+    return Object.assign({fileId: 'a', fileName: 'A.csv', state: 'REVIEW_WAIT',
+      stateLabel: '要確認', lastUpdated: '2026-01-01T00:00:00Z', size: 1,
+      canReimport: true, reimportPending: false}, overrides);
+  }
+
+  asyncClientTest('reimport U4: buttons open the confirmation and stop on blockers or a running preview', async () => {
+    const files = [
+      uiFile({fileId: 'a', fileName: 'A.csv', canReimport: true, reimportPending: false}),
+      uiFile({fileId: 'b', fileName: 'B.csv', canReimport: false, reimportPending: true}),
+      uiFile({fileId: 'c', fileName: 'C.csv', state: 'DISCOVERED', stateLabel: '取込待ち',
+        canReimport: false, reimportPending: false})
+    ];
+    let world = reimportUiWorld(files);
+    assert.equal(reimportButtons(world, '取り込み直す').length, 1);
+    assert.equal(reimportButtons(world, '取り込み直しの続き').length, 1);
+    const rows = world.ids['file-list'].querySelectorAll('tr')
+      .filter((row) => row.children.some((cell) => cell.tagName === 'TD'));
+    const rowA = rows.find((row) => row.textContent.includes('A.csv'));
+    const rowB = rows.find((row) => row.textContent.includes('B.csv'));
+    assert.equal(rowA.textContent.includes('取り込み直しが途中です'), false);
+    assert.equal(rowB.textContent.includes('取り込み直しが途中です'), true);
+    const buttonA = reimportButtons(world, '取り込み直す')[0];
+    const buttonB = reimportButtons(world, '取り込み直しの続き')[0];
+    [buttonA, buttonB].forEach((button) => {
+      assert.equal(button.type, 'button');
+      assert.equal(button.className, 'button');
+      assert.equal(button.disabled, false);
+    });
+    for (const busy of ['importBusy', 'resolveBusy', 'formatBusy']) {
+      world.ui.state[busy] = true;
+      world.ui.renderFiles();
+      reimportButtons(world, '取り込み直す').concat(reimportButtons(world, '取り込み直しの続き'))
+        .forEach((button) => {
+          assert.equal(button.disabled, true);
+          button.fire('click');
+        });
+      assert.equal(world.calls.length, 0);
+      world.ui.state[busy] = false;
+    }
+
+    // 続きボタンから確認を呼ぶ。
+    world = reimportUiWorld([files[1]], {
+      webAppPreviewReimport: () => uiPreview({resume: true, step: 'ROWS', fileName: 'B.csv'})
+    });
+    let pending = reimportButtons(world, '取り込み直しの続き')[0].fire('click')[0];
+    await uiFlush();
+    assert.equal(world.calls[0].name, 'webAppPreviewReimport');
+    assert.deepEqual(plain(world.calls[0].args), ['C001', 'card', 'b']);
+    assert.equal(world.ids['reimport-dialog'].open, true);
+    assert.equal(world.ids['reimport-title'].textContent, '取り込み直しの続き');
+    world.ids['reimport-cancel'].fire('click');
+    await pending;
+
+    // blockers があれば実行を呼ばずに理由を出す。
+    world = reimportUiWorld([files[0]], {
+      webAppPreviewReimport: () => uiPreview({blockers: [{code: 'FREEE_IMPORTED', count: 2}]})
+    });
+    pending = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+    await uiFlush();
+    await pending;
+    assert.equal(world.calls.filter((entry) => entry.name === 'webAppReimportFile').length, 0);
+    assert.equal(world.ids.notice.textContent,
+      'freee に取り込み済みの印がある取引が 2 件あります。取り込み直すと freee と帳簿が食い違うので、画面からは戻せません。');
+    assert.equal(world.ids.notice.className, 'notice visible error');
+    assert.notEqual(world.ids['reimport-dialog'].open, true);
+
+    // running なら実行を呼ばない。
+    world = reimportUiWorld([files[0]], {
+      webAppPreviewReimport: () => uiPreview({resume: true, running: true, waitMinutes: 5})
+    });
+    pending = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+    await uiFlush();
+    await pending;
+    assert.equal(world.calls.filter((entry) => entry.name === 'webAppReimportFile').length, 0);
+    assert.equal(world.ids.notice.textContent,
+      '別の画面で取り込み直しが進んでいます。あと 5 分たってから、もう一度押してください。');
+    assert.equal(world.ids.notice.className, 'notice visible warning');
+  });
+
+  asyncClientTest('reimport U5: dialog lines, zero-count omissions, freee checkbox and resume wording', async () => {
+    const file = uiFile();
+    // 全部の数が入る新規（REVIEW_WAIT）。
+    let world = reimportUiWorld([file]);
+    const rich = uiPreview({state: 'REVIEW_WAIT', requiresFreeeConfirmation: false,
+      counts: {transactions: 5, rowsToClear: 3, openReviews: 2, personDecisions: 1,
+        reviewerExcluded: 4, terminalRows: 2, manualEdits: 1, uncheckedRows: 3}});
+    let promise = world.ui.reimportConfirm(rich, file);
+    assert.equal(world.ids['reimport-title'].textContent, '取り込み直す');
+    assert.equal(world.ids['reimport-submit'].textContent, '取り込み直す');
+    assert.equal(world.ids['reimport-submit'].disabled, false);
+    assert.equal(world.ids['reimport-ack-row'].hidden, true);
+    assert.deepEqual(Array.from(world.ids['reimport-lines'].querySelectorAll('li'))
+      .map((node) => node.textContent), [
+      '「A.csv」を取り込み直します。転記先の行を 3 行空にし、このファイルの取引 5 件を無効にします。',
+      '開いている要確認 2 件を閉じます。',
+      '人が確定・対象外にした要確認 1 件の判断は消えます。取り込み直したとき、もう一度聞かれるものと、自動で記帳されるものがあります。',
+      '人が対象外にした取引が 4 件あります。取り込み直すと、聞かれずに記帳されることがあります。取込後に確かめてください。',
+      '対象外・削除済みのはずなのに転記先に残っていた行が 2 行あります。これも空にします。',
+      '転記先で手で直した跡のある行が 1 行あります。直した内容は消えます。',
+      '手で直したかを確かめられない行が 3 行あります。',
+      'freee 取込用 Excel を作って freee に取り込んでいたら、freee 側も直す必要があります。',
+      '取り込み直すと、行はそのときの空いた行に上から入ります（元の位置に戻るとは限りません）。',
+      '元に戻す操作はありません。取り込むのは［記帳を実行］を押したときです。'
+    ]);
+    world.ids['reimport-submit'].fire('click');
+    assert.deepEqual(plain(await promise), {go: true, notImportedToFreee: false});
+
+    // 0 件の項は出ない。
+    world = reimportUiWorld([file]);
+    const zero = uiPreview({state: 'REVIEW_WAIT', counts: {transactions: 0, rowsToClear: 0,
+      openReviews: 0, personDecisions: 0, reviewerExcluded: 0, terminalRows: 0,
+      manualEdits: 0, uncheckedRows: 0}});
+    promise = world.ui.reimportConfirm(zero, file);
+    const zeroLines = Array.from(world.ids['reimport-lines'].querySelectorAll('li'))
+      .map((node) => node.textContent);
+    assert.deepEqual(zeroLines, [
+      '「A.csv」を取り込み直します。転記先の行を 0 行空にし、このファイルの取引 0 件を無効にします。',
+      'freee 取込用 Excel を作って freee に取り込んでいたら、freee 側も直す必要があります。',
+      '取り込み直すと、行はそのときの空いた行に上から入ります（元の位置に戻るとは限りません）。',
+      '元に戻す操作はありません。取り込むのは［記帳を実行］を押したときです。'
+    ]);
+    assert.equal(zeroLines.some((line) => line.includes('人が対象外にした取引')), false);
+    assert.equal(zeroLines.some((line) => line.includes('開いている要確認')), false);
+    world.ids['reimport-cancel'].fire('click');
+    assert.deepEqual(plain(await promise), {go: false});
+
+    // COMPLETED: チェックの行が出て、チェックするまで押せない。開き直すと外れている。
+    world = reimportUiWorld([file]);
+    const completed = uiPreview({state: 'COMPLETED', requiresFreeeConfirmation: true,
+      counts: {transactions: 1, rowsToClear: 1, openReviews: 0, personDecisions: 0,
+        reviewerExcluded: 0, terminalRows: 0, manualEdits: 0, uncheckedRows: 0}});
+    promise = world.ui.reimportConfirm(completed, file);
+    assert.equal(world.ids['reimport-ack-row'].hidden, false);
+    assert.equal(world.ids['reimport-submit'].disabled, true);
+    assert.equal(world.ids['reimport-ack'].checked, false);
+    assert.deepEqual(world.ids['reimport-submit'].fire('click'), []);
+    assert.equal(world.ids['reimport-lines'].querySelectorAll('li')
+      .some((node) => node.textContent.includes('【済】のファイルです。freee に取り込んでいないことを確かめてから、下にチェックを入れてください。')), true);
+    world.ids['reimport-ack'].checked = true;
+    world.ids['reimport-ack'].fire('change');
+    assert.equal(world.ids['reimport-submit'].disabled, false);
+    world.ids['reimport-submit'].fire('click');
+    assert.deepEqual(plain(await promise), {go: true, notImportedToFreee: true});
+    promise = world.ui.reimportConfirm(completed, file);
+    assert.equal(world.ids['reimport-ack'].checked, false);
+    assert.equal(world.ids['reimport-submit'].disabled, true);
+    world.ids['reimport-cancel'].fire('click');
+    await promise;
+
+    // 続き: 段階の名前と「続きを実行する」。
+    const stageNames = {LOG: '取引の記録を無効にするところ', ROWS: '転記先の行を空にするところ',
+      HASH: '取込待ちに戻すところ', STATE: '取込待ちに戻すところ'};
+    for (const step of Object.keys(stageNames)) {
+      world = reimportUiWorld([file]);
+      const resume = uiPreview({resume: true, step: step,
+        counts: {transactions: 4, rowsToClear: 2, rowsCleared: 1, reviewsClosed: 0}});
+      promise = world.ui.reimportConfirm(resume, file);
+      assert.equal(world.ids['reimport-title'].textContent, '取り込み直しの続き');
+      assert.equal(world.ids['reimport-submit'].textContent, '続きを実行する');
+      assert.deepEqual(Array.from(world.ids['reimport-lines'].querySelectorAll('li'))
+        .map((node) => node.textContent), [
+        '「A.csv」の取り込み直しが途中で止まっています（' + stageNames[step] + '）。続きから実行します。',
+        '取引 4 件・転記先の行 2 行のうち、1 行は空にしてあります。',
+        '元に戻す操作はありません。取り込むのは［記帳を実行］を押したときです。'
+      ]);
+      world.ids['reimport-cancel'].fire('click');
+      await promise;
+    }
+  });
+
+  asyncClientTest('reimport U6: confirmation payloads, cancellation and every result message refresh the list', async () => {
+    // やめれば実行を呼ばない。
+    {
+      const world = reimportUiWorld([uiFile()], {webAppPreviewReimport: () => uiPreview()});
+      const pending = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+      await uiFlush();
+      world.ids['reimport-cancel'].fire('click');
+      await pending;
+      assert.deepEqual(world.calls.map((entry) => entry.name),
+        ['webAppPreviewReimport', 'webAppListFolder', 'webAppListDestinations']);
+    }
+
+    async function acceptAndReply(options) {
+      const world = reimportUiWorld([uiFile({state: options.state || 'REVIEW_WAIT'})], {
+        webAppPreviewReimport: () => uiPreview({
+          state: options.state || 'REVIEW_WAIT',
+          requiresFreeeConfirmation: options.state === 'COMPLETED'
+        }),
+        webAppReimportFile: {defer: true}
+      });
+      const pending = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+      await uiFlush();
+      if (options.state === 'COMPLETED') {
+        world.ids['reimport-ack'].checked = true;
+        world.ids['reimport-ack'].fire('change');
+      }
+      world.ids['reimport-submit'].fire('click');
+      await uiFlush();
+      const request = world.pending.shift();
+      assert.equal(request.name, 'webAppReimportFile');
+      const requestArgs = plain(request.args);
+      assert.equal(requestArgs[0], 'C001');
+      assert.equal(requestArgs[1], 'card');
+      assert.equal(requestArgs[2], 'a');
+      assert.equal(requestArgs[3].token, 'tok-u6');
+      assert.equal(requestArgs[3].notImportedToFreee, options.state === 'COMPLETED');
+      if (options.reject) request.reject(options.result);
+      else request.reply(options.result);
+      await pending;
+      await uiFlush();
+      return world;
+    }
+
+    // COMPLETED でチェックしたときだけ true、REVIEW_WAIT は false。
+    let world = await acceptAndReply({state: 'REVIEW_WAIT',
+      result: {ok: true, fileName: 'A.csv', rowsCleared: 1, reviewsClosed: 0, renameState: 'OK', waitMinutes: 0}});
+    assert.deepEqual(world.calls.map((entry) => entry.name),
+      ['webAppPreviewReimport', 'webAppReimportFile', 'webAppListFolder', 'webAppListDestinations']);
+    world = await acceptAndReply({state: 'COMPLETED',
+      result: {ok: true, fileName: 'A.csv', rowsCleared: 1, reviewsClosed: 0, renameState: 'OK', waitMinutes: 0}});
+
+    const baseOk = '「A.csv」を取込待ちに戻しました（行 3 行を空にし、要確認 2 件を閉じました）。［記帳を実行］で取り込みます。';
+    const cases = [
+      {label: 'ok', result: {ok: true, fileName: 'A.csv', rowsCleared: 3, reviewsClosed: 2,
+        renameState: 'OK', waitMinutes: 0}, kind: 'success', text: baseOk},
+      {label: 'ok-pending-rename', result: {ok: true, fileName: 'A.csv', rowsCleared: 3,
+        reviewsClosed: 2, renameState: 'PENDING_RETRY', waitMinutes: 0}, kind: 'success',
+        text: baseOk + 'ファイル名の【処理中】／【済】は少し後で外れます。'},
+      {label: 'ok-failed-rename', result: {ok: true, fileName: 'A.csv', rowsCleared: 3,
+        reviewsClosed: 2, renameState: 'FAILED_MAX_RETRY', waitMinutes: 7}, kind: 'success',
+        text: baseOk + 'ファイル名の【処理中】／【済】を外せませんでした。開発者へ連絡してください。' +
+          'Drive で最近更新されたため、取り込めるのはあと 7 分たってからです。'},
+      {label: 'already-done', result: {ok: true, code: 'ALREADY_DONE', fileName: 'A.csv'},
+        kind: 'success',
+        text: '「A.csv」の取り込み直しは前に終わっていました。記録を片付けました。'},
+      {label: 'changed', result: {ok: false, code: 'CHANGED_SINCE_PREVIEW'},
+        kind: 'warning',
+        text: '確認の後にこのファイルの取引・要確認・転記先の行が変わりました。もう一度押してください。'},
+      {label: 'freee-confirm', result: {ok: false, code: 'FREEE_CONFIRMATION_REQUIRED'},
+        kind: 'warning', text: 'freee に取り込んでいないことのチェックが必要です。'},
+      {label: 'lease-conflict', result: {ok: false, code: 'LEASE_CONFLICT', staleLease: false},
+        kind: 'warning',
+        text: 'このファイルは別の処理が使っています。少し待ってからもう一度押してください。'},
+      {label: 'lease-stale', result: {ok: false, code: 'LEASE_CONFLICT', staleLease: true},
+        kind: 'error',
+        text: '前の処理が止まったまま、このファイルを使っています。開発者へ連絡してください。'},
+      {label: 'still-running', result: {ok: false, code: 'STILL_RUNNING', waitMinutes: 4},
+        kind: 'warning',
+        text: '別の画面で取り込み直しが進んでいます。あと 4 分たってから、もう一度押してください。'},
+      {label: 'time-budget', result: {ok: false, code: 'TIME_BUDGET'}, kind: 'warning',
+        text: '時間内に終わりませんでした。何も変えていません。もう一度押してください。'},
+      {label: 'interrupted', result: {ok: false, code: 'INTERRUPTED', fileName: 'A.csv',
+        detailCode: 'UNEXPECTED'}, kind: 'warning',
+        text: '「A.csv」の取り込み直しが途中で止まりました。［取り込み直しの続き］を押すと続きから実行します。'},
+      {label: 'value-mismatch', result: {ok: false, code: 'INTERRUPTED', fileName: 'A.csv',
+        detailCode: 'DESTINATION_VALUE_MISMATCH', rows: [3, 5]}, kind: 'error',
+        text: '転記先の 3・5 行目に、手で書いた値が残っています。その行を確かめて片付けてから、［取り込み直しの続き］を押してください。'},
+      {label: 'row-moved', result: {ok: false, code: 'INTERRUPTED', fileName: 'A.csv',
+        detailCode: 'DESTINATION_ROW_MOVED', rows: [2]}, kind: 'error',
+        text: '操作中に転記先の行が動きました（並べ替えなど）。ほかの取引の行を消した可能性があります。続きを押す前に開発者へ連絡してください（スプレッドシートの版の履歴で戻せます）。'},
+      {label: 'broken', result: {ok: false, code: 'REIMPORT_PENDING_BROKEN'}, kind: 'error',
+        text: '取り込み直しの記録が食い違っています。続きは実行できません。開発者へ連絡してください。'},
+      {label: 'state-changed', result: {ok: false, code: 'STATE_CHANGED', fileName: 'A.csv',
+        stateLabel: '完了 (COMPLETED)'}, kind: 'warning',
+        text: '「A.csv」は状態が変わっています（現在: 完了 (COMPLETED)）。一覧を読み直しました。'},
+      {label: 'blocker', result: {ok: false, code: 'FREEE_IMPORTED',
+        blockers: [{code: 'FREEE_IMPORTED', count: 2}]}, kind: 'error',
+        text: 'freee に取り込み済みの印がある取引が 2 件あります。取り込み直すと freee と帳簿が食い違うので、画面からは戻せません。'},
+      {label: 'blocker-no-count', result: {ok: false, code: 'DESTINATION_ROW_CONFLICT'},
+        kind: 'error', text: '同じ転記先の行を指す取引が 2 つあります。開発者へ連絡してください。'},
+      {label: 'exception', result: new Error('サーバーで停止'), reject: true, kind: 'error',
+        text: 'サーバーで停止'}
+    ];
+    for (const entry of cases) {
+      const resultWorld = await acceptAndReply({state: 'REVIEW_WAIT', result: entry.result,
+        reject: entry.reject === true});
+      assert.equal(resultWorld.ids.notice.textContent, entry.text, entry.label);
+      assert.equal(resultWorld.ids.notice.className, 'notice visible ' + entry.kind, entry.label);
+      assert.deepEqual(resultWorld.calls.map((call) => call.name),
+        ['webAppPreviewReimport', 'webAppReimportFile', 'webAppListFolder', 'webAppListDestinations'],
+        entry.label);
+    }
+  });
+
   test('wait 6: IMPORT_CALL には待ちの本数だけを出し、ファイル名・ID・時刻を出さない', () => {
     const seeded = setupWorld();
     waitPut(seeded.customer, 'w6_a', 2);

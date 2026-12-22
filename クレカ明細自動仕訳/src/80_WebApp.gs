@@ -240,6 +240,48 @@ function webAppRecoverStuckFile(customerId, folderId, fileId) {
   });
 }
 
+/** 管理者がカードのファイルを取り込み直すときの、入口の認可とフォルダ・ファイルの確かめ（§6.1）。 */
+function webAppReimportContext_(customerId, folderId, fileId, operation, startedAt) {
+  var scope = authorize(ROLE.SYSTEM_ADMIN, String(customerId), {operation: operation});
+  var customer = scope.customers[0];
+  var folder = webAppDirectChildFolder_(customer, folderId);
+  var file = webAppCardFolderFiles_(folder).filter(function(item) {
+    return String(item.getId()) === String(fileId);
+  })[0];
+  if (!file) throw new AuthorizationError('選択されたファイルはこのフォルダにありません。');
+  return {customer: customer, actor: scope.userEmail, role: scope.role,
+    startedAt: startedAt, file: file};
+}
+
+function webAppPreviewReimport(customerId, folderId, fileId) {
+  var startedAt = partnerBatchClockNow_();
+  return webAppInvoke_(function() {
+    var ctx = webAppReimportContext_(customerId, folderId, fileId,
+      'WEBAPP:取り込み直しの確認', startedAt);
+    return reimportPreview_(String(customerId), String(fileId), ctx);
+  });
+}
+
+function webAppReimportFile(customerId, folderId, fileId, request) {
+  var startedAt = partnerBatchClockNow_();
+  return webAppInvoke_(function() {
+    var ctx = webAppReimportContext_(customerId, folderId, fileId,
+      'WEBAPP:取り込み直し', startedAt);
+    var result = reimportRun_(String(customerId), String(fileId), ctx, {
+      token: request && typeof request.token === 'string' ? request.token : '',
+      notImportedToFreee: Boolean(request && request.notImportedToFreee === true)
+    });
+    if (result && result.ok === true) {
+      // ショートカットなら指す先の最後の更新者で待ちを決める（§6.3）。
+      var waitLookupId = String(ctx.file.getMimeType()) === DRIVE_SHORTCUT_MIME_ ?
+        (String(ctx.file.getTargetId() || '') || null) : String(fileId);
+      result.waitMinutes = webAppWaitMinutesForFile_(ctx.file.getLastUpdated().getTime(),
+        Date.now(), waitLookupId);
+    }
+    return result;
+  });
+}
+
 function webAppWithdrawFormat(customerId, formatId) {
   return webAppInvoke_(function() {
     var scope = authorize(ROLE.SYSTEM_ADMIN, customerId, {operation: 'WEBAPP:形式取消し'});
@@ -733,6 +775,19 @@ function webAppListFolder(customerId, folderId) {
     }
     files.forEach(function(file) {
       file.formatReviewId = reviewsByFile[file.fileId] || null;
+    });
+    var isAdmin = hasRole(selected.scope.role, ROLE.SYSTEM_ADMIN);
+    var pending = null;
+    try {
+      pending = reimportPendingFileIds_();
+    } catch (error) {
+      pending = null;
+    }
+    files.forEach(function(file) {
+      file.reimportPending = Boolean(isAdmin && pending !== null && pending[file.fileId] === true);
+      file.canReimport = Boolean(isAdmin && pending !== null && !file.reimportPending &&
+        (file.state === FILE_STATE.REVIEW_WAIT || file.state === FILE_STATE.COMPLETED) &&
+        !file.formatReviewId);
     });
     var reasonFiles = files.filter(function(file) {
       return file.state === FILE_STATE.CUSTOMER_FIX_REQUIRED || file.state === FILE_STATE.FAILED;

@@ -913,6 +913,74 @@ module.exports = ({test, assert, gas}) => {
     expectPreviewBlocker(world, 'DESTINATION_ROW_CONFLICT');
   });
 
+  // ================= T6b =================
+  test('reimport T6b: terminal NO_ROW rows with hand-written values stay untouched; marker tx rows only for CLEAR; rows outside the index are done', () => {
+    // 終端の取引（CANCELED・人が対象外にした形）の AE の行に ID は無いが値がある。
+    // 同じ世界に CLEAR の取引も置き、印の tx の 2 つ目が CLEAR だけ行番号になることを見る。
+    let world = oneTxWorld({tx: {status: 'CANCELED', destRow: 2},
+      destRow: {txId: '', b: '2025-12-10', f: DICT_PARTNER, i: '仕入れ',
+        k: '架空ストアA', m: 1000, g: '課税10%', l: '人が書いたメモ', c: 'A001'}});
+    const rowBNumber = addTx({id: TXB, status: 'COMMITTED', destRow: 3, sourceRow: 3});
+    setDestRow(3, {txId: TXB, b: '2025-12-10', f: DICT_PARTNER, i: '仕入れ',
+      k: '架空ストアA', m: 1000, g: '課税10%', l: '', c: 'A001'});
+    addIndexRow(TXB, 'C001', 'file1', 2026, {freeeStatus: 'NOT_IMPORTED'});
+    const row2Before = sheetValues(destSheet('dest1'))[1];
+    let p = preview(world);
+    assert.equal(p.ok, true, JSON.stringify(p.blockers));
+    assert.deepEqual(p.blockers, []);
+    assert.equal(p.counts.noRow, 1);
+    assert.equal(p.counts.rowsToClear, 1);
+    let stopped = withFault({REIMPORT_AFTER_TXLOG: true}, () => runReimport(world, p.token));
+    assert.equal(stopped.ok, false);
+    assert.equal(stopped.code, 'INTERRUPTED');
+    const firstMarker = parseMarker('file1');
+    assert.equal(firstMarker.tx.length, 2);
+    const markerByRow = Object.create(null);
+    firstMarker.tx.forEach(function(entry) { markerByRow[entry[0]] = entry; });
+    assert.equal(markerByRow[world.txRow][1], 0,
+      'terminal NO_ROW transaction must store 0, not its AE row');
+    assert.equal(markerByRow[rowBNumber][1], 3, 'CLEAR transaction stores its destination row');
+    const resumed = runReimport(world, firstMarker.opId);
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+    assert.equal(resumed.resumed, true);
+    assert.deepEqual(sheetValues(destSheet('dest1'))[1], row2Before,
+      'hand-written terminal row must not change by one cell');
+    assert.deepEqual(reachableRowValues(destSheet('dest1'), 3, [2, 3, 4, 5, 6, 7, 8, 9, 10]),
+      blank(9));
+    assert.equal(cell(masterSheet('クレカ取引ログ'), world.txRow, 42), false);
+    assert.equal(call('getFileState', ['file1']), 'DISCOVERED');
+
+    // CLEAR の行が続きの時に索引の外（表が縮んだ）→ 済みとして進む。
+    world = oneTxWorld();
+    p = preview(world);
+    assert.equal(p.ok, true, JSON.stringify(p.blockers));
+    assert.equal(p.counts.rowsToClear, 1);
+    stopped = withFault({REIMPORT_AFTER_AUDIT: true}, () => runReimport(world, p.token));
+    assert.equal(stopped.code, 'INTERRUPTED');
+    const shrunkMarker = parseMarker('file1');
+    assert.equal(shrunkMarker.tx[0][1], 2, 'CLEAR row is in the marker before shrinking');
+    const dest = destSheet('dest1');
+    dest.deleteRows(2, dest.getMaxRows() - 1);
+    assert.equal(dest.getMaxRows(), 1);
+    let destWrites = 0;
+    let afterShrink;
+    try {
+      gas.stubs.onValuesBatchUpdate((request, spreadsheetId) => {
+        if (String(spreadsheetId) === world.destId) destWrites += 1;
+      });
+      afterShrink = runReimport(world, shrunkMarker.opId);
+    } finally {
+      gas.stubs.onValuesBatchUpdate(null);
+    }
+    assert.equal(afterShrink.ok, true, JSON.stringify(afterShrink));
+    assert.equal(afterShrink.resumed, true);
+    assert.equal(afterShrink.rowsCleared, 0);
+    assert.equal(destWrites, 0,
+      'a row outside the index must be treated as done, without clearing');
+    assert.equal(readMarkerRaw('file1'), null);
+    assert.equal(call('getFileState', ['file1']), 'DISCOVERED');
+  });
+
   // ================= T7 =================
   test('reimport T7: destination rules stop unrecorded/mismatched and read no destination for terminal-only files', () => {
     // AC あり AD 空
@@ -2779,6 +2847,71 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(r3.fileResults[0].outcome, 'NO_WRITE', JSON.stringify(r3.fileResults[0]));
     assert.equal(r3.fileResults[0].written, 0, JSON.stringify(r3.fileResults[0]));
     assert.deepEqual(call('getTransactionsForFile_', [fileB]), []);
+  });
+
+  // ================= T32 =================
+  test('reimport T32: a lock timeout in C1 returns LEASE_CONFLICT without changing the marker; another C1 error propagates', () => {
+    const threshold = evaluate('leaseForceReleaseMinSeconds_()');
+    const oldRunningSince = new Date(Date.now() - (threshold + 60) * 1000).toISOString();
+    function prepareResumeWorld() {
+      const world = twoTxWorld();
+      const p = preview(world);
+      const first = withFault({REIMPORT_AFTER_AUDIT: true}, () => runReimport(world, p.token));
+      assert.equal(first.ok, false);
+      assert.equal(first.code, 'INTERRUPTED');
+      const marker = parseMarker('file1');
+      // 印の runningSince を古い時刻にする。C1 は通り、もし共通の出口を通れば
+      // runningSince が null に書き換わるので、1 バイトも変わらないことを確かめられる。
+      marker.runningSince = oldRunningSince;
+      setMarkerRaw('file1', JSON.stringify(marker));
+      return {world: world, marker: marker};
+    }
+
+    // C1 の withScriptLock_ がロックの時間切れ（LEASE_CONFLICT）を投げる。
+    {
+      const prepared = prepareResumeWorld();
+      const rawBefore = String(readMarkerRaw('file1'));
+      const tablesBefore = captureTables({destIds: [prepared.world.destId]});
+      const leasesBefore = call('activeLeases_', []);
+      gas.stubs.clearLogs();
+      gas.stubs.resetPropertyCallCounts();
+      gas.stubs.resetApiCallCounts();
+      gas.stubs.getScriptLock().setTryLockResults([false]);
+      const result = runReimport(prepared.world, prepared.marker.opId);
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'LEASE_CONFLICT');
+      assert.equal(result.waitMinutes, 1);
+      assert.equal(result.staleLease, false);
+      assert.equal(readMarkerRaw('file1'), rawBefore, 'marker must stay byte-for-byte identical');
+      assert.deepEqual(captureTables({destIds: [prepared.world.destId]}), tablesBefore);
+      assert.deepEqual(call('activeLeases_', []), leasesBefore);
+      assert.equal(gas.stubs.getPropertyWrites().length, 0);
+      assert.equal(gas.stubs.getApiCallCounts().batchUpdate, 0);
+      const logged = gas.stubs.getLogs().filter((line) => line.startsWith('REIMPORT '));
+      assert.equal(logged.length, 1);
+      assert.equal(JSON.parse(logged[0].slice('REIMPORT '.length)).code, 'LEASE_CONFLICT');
+    }
+
+    // C1 の中で別の例外 → 例外がそのまま出て、印は変わらない。
+    {
+      const prepared = prepareResumeWorld();
+      const rawBefore = String(readMarkerRaw('file1'));
+      const tablesBefore = captureTables({destIds: [prepared.world.destId]});
+      gas.stubs.resetPropertyCallCounts();
+      gas.stubs.resetApiCallCounts();
+      const error = withMocks({
+        activeLeases_() {
+          const boom = new Error('C1 exploded');
+          boom.code = 'BOOM';
+          throw boom;
+        }
+      }, () => caught(() => runReimport(prepared.world, prepared.marker.opId)));
+      assert.equal(error.code, 'BOOM');
+      assert.equal(error.message, 'C1 exploded');
+      assert.equal(readMarkerRaw('file1'), rawBefore, 'marker must stay byte-for-byte identical');
+      assert.deepEqual(captureTables({destIds: [prepared.world.destId]}), tablesBefore);
+      assert.equal(gas.stubs.getPropertyWrites().length, 0);
+    }
   });
 
 };

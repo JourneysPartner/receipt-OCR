@@ -263,7 +263,8 @@ function reimportMarkerTx_(plan) {
   return plan.targets.slice().sort(function(a, b) {
     return Number(a.tx._rowNumber) - Number(b.tx._rowNumber);
   }).map(function(target) {
-    return [Number(target.tx._rowNumber), Number(target.clearRow) || 0,
+    return [Number(target.tx._rowNumber),
+      String(target.kind) === 'CLEAR' ? (Number(target.clearRow) || 0) : 0,
       REIMPORT_STATUS_CODES_.indexOf(String(target.tx.transactionStatus))];
   });
 }
@@ -957,7 +958,11 @@ function reimportResumeRun_(run, customerId, fileId, context, request, initialMa
       c1.marker = m;
     });
   } catch (error) {
-    return reimportExit_(run, marker, context, fileId, leaseId, error);
+    if (String(error && error.code || '') === 'LEASE_CONFLICT') {
+      return reimportEmit_(run, {ok: false, code: 'LEASE_CONFLICT',
+        waitMinutes: 1, staleLease: false}, 'LEASE_CONFLICT', null);
+    }
+    throw error;
   }
   if (c1.result) return reimportEmit_(run, c1.result, c1.result.code, null);
   marker = c1.marker;
@@ -1310,6 +1315,7 @@ function reimportRows_(run, marker, context, fileId, leaseId, dest, destCustomer
         }
         if (clearRowFromPlan <= 0) return;
         var rowValues = getAllValuesByRow(before, clearRowFromPlan);
+        if (rowValues === null) return;
         if (excludeBatchRowIsClear_(rowValues, colsShape)) return;
         var txIdColumn = Number(destCustomer.columnMapping.txId) - 1;
         var existingId = rowValues ? rowValues[txIdColumn] : '';

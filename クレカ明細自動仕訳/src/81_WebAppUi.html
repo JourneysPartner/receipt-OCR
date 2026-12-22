@@ -679,6 +679,21 @@
     </div>
   </dialog>
 
+  <dialog id="reimport-dialog" aria-labelledby="reimport-title">
+    <div class="dialog-header"><h2 id="reimport-title"></h2></div>
+    <div class="dialog-body">
+      <ul id="reimport-lines"></ul>
+      <label id="reimport-ack-row" hidden>
+        <input id="reimport-ack" type="checkbox">
+        このファイルの取引は、freee にまだ取り込んでいません。
+      </label>
+    </div>
+    <div class="dialog-actions">
+      <button id="reimport-cancel" type="button" class="button">やめる</button>
+      <button id="reimport-submit" type="button" class="button danger"></button>
+    </div>
+  </dialog>
+
   <script>
   (function() {
     'use strict';
@@ -1443,6 +1458,8 @@
       formatSelectedIds: [],
       formatRequeueRemaining: false,
       formatConfirmResolve: null,
+      reimportConfirmResolve: null,
+      reimportConfirmRequiresAck: false,
       formatMessage: null,
       confirmPayload: null,
       // 設定（顧客一覧への登録）。呼出し中だけ registrationBusy が true。
@@ -1587,6 +1604,8 @@
       , 'freee-plan-all', 'freee-refresh', 'freee-plan-all-reason', 'freee-empty', 'freee-table', 'freee-rows'
       , 'freee-confirm', 'freee-confirm-title', 'freee-confirm-lines', 'freee-count-row', 'freee-count'
       , 'freee-count-note', 'freee-confirm-message', 'freee-confirm-cancel', 'freee-confirm-submit'
+      , 'reimport-dialog', 'reimport-title', 'reimport-lines', 'reimport-ack-row', 'reimport-ack'
+      , 'reimport-cancel', 'reimport-submit'
     ].forEach(function(id) { el[id] = document.getElementById(id); });
     var activeProgressTimers = Object.create(null);
 
@@ -1618,6 +1637,8 @@
         else if (name === 'webAppReturnFileToCustomer') runner.webAppReturnFileToCustomer(args[0], args[1], args[2], args[3], args[4]);
         else if (name === 'webAppRecheckCustomerFixFile') runner.webAppRecheckCustomerFixFile(args[0], args[1], args[2]);
         else if (name === 'webAppRecoverStuckFile') runner.webAppRecoverStuckFile(args[0], args[1], args[2]);
+        else if (name === 'webAppPreviewReimport') runner.webAppPreviewReimport(args[0], args[1], args[2]);
+        else if (name === 'webAppReimportFile') runner.webAppReimportFile(args[0], args[1], args[2], args[3]);
         else if (name === 'webAppWithdrawFormat') runner.webAppWithdrawFormat(args[0], args[1]);
         else if (name === 'webAppCashOverview') runner.webAppCashOverview(args[0]);
         else if (name === 'webAppCashStatus') runner.webAppCashStatus(args[0]);
@@ -2750,6 +2771,12 @@
                 td.appendChild(reason);
               });
             }
+            if (index === 3 && file.reimportPending === true) {
+              var pendingNote = document.createElement('div');
+              pendingNote.className = 'reimport-pending';
+              pendingNote.textContent = '取り込み直しが途中です';
+              td.appendChild(pendingNote);
+            }
             row.appendChild(td);
           });
         if (file.recoverable === true && !file.formatReviewId) {
@@ -2791,6 +2818,26 @@
           formatButton.addEventListener('click', function() { openFormat(file.fileId); });
           actionCell.appendChild(document.createElement('br'));
           actionCell.appendChild(formatButton);
+        }
+        if (file.canReimport === true) {
+          var reimportButton = document.createElement('button');
+          reimportButton.type = 'button';
+          reimportButton.className = 'button';
+          reimportButton.textContent = '取り込み直す';
+          reimportButton.disabled = isMutationBusy();
+          reimportButton.addEventListener('click', function() { return reimportFileFlow(file); });
+          row.lastChild.appendChild(document.createElement('br'));
+          row.lastChild.appendChild(reimportButton);
+        }
+        if (file.reimportPending === true) {
+          var reimportResumeButton = document.createElement('button');
+          reimportResumeButton.type = 'button';
+          reimportResumeButton.className = 'button';
+          reimportResumeButton.textContent = '取り込み直しの続き';
+          reimportResumeButton.disabled = isMutationBusy();
+          reimportResumeButton.addEventListener('click', function() { return reimportFileFlow(file); });
+          row.lastChild.appendChild(document.createElement('br'));
+          row.lastChild.appendChild(reimportResumeButton);
         }
         tbody.appendChild(row);
       });
@@ -6295,6 +6342,209 @@
       await loadFiles(state.selectedCustomerId, state.selectedFolderId, state.viewGeneration);
     }
 
+    var REIMPORT_BLOCKER_TEXT = {
+      FREEE_IMPORTED: function(count) { return 'freee に取り込み済みの印がある取引が ' +
+        count + ' 件あります。取り込み直すと freee と帳簿が食い違うので、画面からは戻せません。'; },
+      DATA_MISMATCH: function() { return 'このファイルの取引か要確認の記録が食い違っています（顧客・状態・freee の状態）。開発者へ連絡してください。'; },
+      TOO_MANY_TRANSACTIONS: function() { return '取引が多すぎて（300 件まで）、画面からは取り込み直せません。開発者へ連絡してください。'; },
+      FORMAT_UNKNOWN: function() { return '形式が分からないファイルです。先に「形式を登録」から扱ってください。'; },
+      UNRECORDED_DESTINATION: function() { return '古い取込のため、転記先の行を確かめられません。画面からは戻せません。開発者へ連絡してください。'; },
+      DESTINATION_MISMATCH: function() { return 'このファイルの取引が 2 つ以上の転記先に分かれています。開発者へ連絡してください。'; },
+      DESTINATION_ROW_MISMATCH: function() { return '転記先の行が取引の記録と合いません（行が動いたか、手で消した・書き換えた可能性があります）。開発者へ連絡してください。'; },
+      DESTINATION_ROW_CONFLICT: function() { return '同じ転記先の行を指す取引が 2 つあります。開発者へ連絡してください。'; },
+      TX_INDEX_MISMATCH: function() { return '取引インデックスの記録が取引ログと合いません。開発者へ連絡してください。'; }
+    };
+
+    function reimportBlockerText(blocker) {
+      var code = String(blocker && blocker.code || '');
+      var factory = REIMPORT_BLOCKER_TEXT[code];
+      if (!factory) return code;
+      return factory(Number(blocker && blocker.count) || 0);
+    }
+
+    function closeReimportDialog() {
+      if (typeof el['reimport-dialog'].close === 'function') el['reimport-dialog'].close();
+      else el['reimport-dialog'].removeAttribute('open');
+    }
+
+    function reimportConfirm(preview, file) {
+      return new Promise(function(resolve) {
+        state.reimportConfirmResolve = resolve;
+        state.reimportConfirmRequiresAck = Boolean(preview && preview.requiresFreeeConfirmation === true);
+        var fileName = String((file && file.fileName) || (preview && preview.fileName) || '');
+        var counts = (preview && preview.counts) || {};
+        var lines = [];
+        if (preview && preview.resume === true) {
+          var stepNames = {
+            LOG: '取引の記録を無効にするところ',
+            ROWS: '転記先の行を空にするところ',
+            HASH: '取込待ちに戻すところ',
+            STATE: '取込待ちに戻すところ'
+          };
+          el['reimport-title'].textContent = '取り込み直しの続き';
+          el['reimport-submit'].textContent = '続きを実行する';
+          lines.push('「' + fileName + '」の取り込み直しが途中で止まっています（' +
+            (stepNames[String(preview.step)] || String(preview.step || '')) + '）。続きから実行します。');
+          lines.push('取引 ' + (Number(counts.transactions) || 0) + ' 件・転記先の行 ' +
+            (Number(counts.rowsToClear) || 0) + ' 行のうち、' + (Number(counts.rowsCleared) || 0) +
+            ' 行は空にしてあります。');
+        } else {
+          el['reimport-title'].textContent = '取り込み直す';
+          el['reimport-submit'].textContent = '取り込み直す';
+          lines.push('「' + fileName + '」を取り込み直します。転記先の行を ' +
+            (Number(counts.rowsToClear) || 0) + ' 行空にし、このファイルの取引 ' +
+            (Number(counts.transactions) || 0) + ' 件を無効にします。');
+          if (Number(counts.openReviews) > 0) {
+            lines.push('開いている要確認 ' + Number(counts.openReviews) + ' 件を閉じます。');
+          }
+          if (Number(counts.personDecisions) > 0) {
+            lines.push('人が確定・対象外にした要確認 ' + Number(counts.personDecisions) +
+              ' 件の判断は消えます。取り込み直したとき、もう一度聞かれるものと、自動で記帳されるものがあります。');
+          }
+          if (Number(counts.reviewerExcluded) > 0) {
+            lines.push('人が対象外にした取引が ' + Number(counts.reviewerExcluded) +
+              ' 件あります。取り込み直すと、聞かれずに記帳されることがあります。取込後に確かめてください。');
+          }
+          if (Number(counts.terminalRows) > 0) {
+            lines.push('対象外・削除済みのはずなのに転記先に残っていた行が ' + Number(counts.terminalRows) +
+              ' 行あります。これも空にします。');
+          }
+          if (Number(counts.manualEdits) > 0) {
+            lines.push('転記先で手で直した跡のある行が ' + Number(counts.manualEdits) +
+              ' 行あります。直した内容は消えます。');
+          }
+          if (Number(counts.uncheckedRows) > 0) {
+            lines.push('手で直したかを確かめられない行が ' + Number(counts.uncheckedRows) + ' 行あります。');
+          }
+          if (preview && preview.state === 'REVIEW_WAIT') {
+            lines.push('freee 取込用 Excel を作って freee に取り込んでいたら、freee 側も直す必要があります。');
+          } else if (preview && preview.state === 'COMPLETED') {
+            lines.push('【済】のファイルです。freee に取り込んでいないことを確かめてから、下にチェックを入れてください。');
+          }
+          lines.push('取り込み直すと、行はそのときの空いた行に上から入ります（元の位置に戻るとは限りません）。');
+        }
+        lines.push('元に戻す操作はありません。取り込むのは［記帳を実行］を押したときです。');
+        var list = el['reimport-lines'];
+        list.textContent = '';
+        lines.forEach(function(line) {
+          var item = document.createElement('li');
+          item.textContent = line;
+          list.appendChild(item);
+        });
+        el['reimport-ack'].checked = false;
+        el['reimport-ack-row'].hidden = !state.reimportConfirmRequiresAck;
+        el['reimport-submit'].disabled = state.reimportConfirmRequiresAck;
+        if (typeof el['reimport-dialog'].showModal === 'function') el['reimport-dialog'].showModal();
+        else el['reimport-dialog'].setAttribute('open', 'open');
+      });
+    }
+
+    async function reimportFileAttempt(file) {
+      var preview = await gasCall('webAppPreviewReimport',
+        [state.selectedCustomerId, state.selectedFolderId, file.fileId]);
+      if (!preview || preview.ok !== true) {
+        var previewCode = preview && preview.code;
+        if (previewCode === 'STATE_CHANGED') {
+          showNotice('「' + (preview.fileName || file.fileName) + '」は状態が変わっています（現在: ' +
+            preview.stateLabel + '）。一覧を読み直しました。', 'warning');
+        } else if (previewCode === 'REIMPORT_PENDING_BROKEN') {
+          showNotice('取り込み直しの記録が食い違っています。続きは実行できません。開発者へ連絡してください。',
+            'error');
+        } else {
+          showNotice(TEXT.unknownFailure, 'error');
+        }
+        return;
+      }
+      if (preview.running === true) {
+        showNotice('別の画面で取り込み直しが進んでいます。あと ' + preview.waitMinutes +
+          ' 分たってから、もう一度押してください。', 'warning');
+        return;
+      }
+      if (Array.isArray(preview.blockers) && preview.blockers.length) {
+        showNotice(preview.blockers.map(reimportBlockerText).join('\n'), 'error');
+        return;
+      }
+      var answer = await reimportConfirm(preview, file);
+      if (!answer || answer.go !== true) return;
+      var result = await gasCall('webAppReimportFile', [state.selectedCustomerId,
+        state.selectedFolderId, file.fileId,
+        {token: preview.token, notImportedToFreee: answer.notImportedToFreee === true}]);
+      if (result && result.ok === true && result.code === 'ALREADY_DONE') {
+        showNotice('「' + result.fileName + '」の取り込み直しは前に終わっていました。記録を片付けました。',
+          'success');
+      } else if (result && result.ok === true) {
+        var message = '「' + result.fileName + '」を取込待ちに戻しました（行 ' + result.rowsCleared +
+          ' 行を空にし、要確認 ' + result.reviewsClosed + ' 件を閉じました）。［記帳を実行］で取り込みます。';
+        if (result.renameState === 'PENDING_RETRY') {
+          message += 'ファイル名の【処理中】／【済】は少し後で外れます。';
+        } else if (result.renameState === 'FAILED_MAX_RETRY') {
+          message += 'ファイル名の【処理中】／【済】を外せませんでした。開発者へ連絡してください。';
+        }
+        if (result.waitMinutes > 0) {
+          message += 'Drive で最近更新されたため、取り込めるのはあと ' +
+            result.waitMinutes + ' 分たってからです。';
+        }
+        showNotice(message, 'success');
+      } else if (result && result.code === 'CHANGED_SINCE_PREVIEW') {
+        showNotice('確認の後にこのファイルの取引・要確認・転記先の行が変わりました。もう一度押してください。',
+          'warning');
+      } else if (result && result.code === 'FREEE_CONFIRMATION_REQUIRED') {
+        showNotice('freee に取り込んでいないことのチェックが必要です。', 'warning');
+      } else if (result && result.code === 'LEASE_CONFLICT') {
+        if (result.staleLease === true) {
+          showNotice('前の処理が止まったまま、このファイルを使っています。開発者へ連絡してください。', 'error');
+        } else {
+          showNotice('このファイルは別の処理が使っています。少し待ってからもう一度押してください。', 'warning');
+        }
+      } else if (result && result.code === 'STILL_RUNNING') {
+        showNotice('別の画面で取り込み直しが進んでいます。あと ' + result.waitMinutes +
+          ' 分たってから、もう一度押してください。', 'warning');
+      } else if (result && result.code === 'TIME_BUDGET') {
+        showNotice('時間内に終わりませんでした。何も変えていません。もう一度押してください。', 'warning');
+      } else if (result && result.code === 'INTERRUPTED') {
+        if (result.detailCode === 'DESTINATION_VALUE_MISMATCH') {
+          showNotice('転記先の ' + (Array.isArray(result.rows) ? result.rows.join('・') :
+            String(result.rows || '')) +
+            ' 行目に、手で書いた値が残っています。その行を確かめて片付けてから、［取り込み直しの続き］を押してください。',
+            'error');
+        } else if (result.detailCode === 'DESTINATION_ROW_MOVED') {
+          showNotice('操作中に転記先の行が動きました（並べ替えなど）。ほかの取引の行を消した可能性があります。続きを押す前に開発者へ連絡してください（スプレッドシートの版の履歴で戻せます）。',
+            'error');
+        } else {
+          showNotice('「' + result.fileName + '」の取り込み直しが途中で止まりました。［取り込み直しの続き］を押すと続きから実行します。',
+            'warning');
+        }
+      } else if (result && result.code === 'REIMPORT_PENDING_BROKEN') {
+        showNotice('取り込み直しの記録が食い違っています。続きは実行できません。開発者へ連絡してください。',
+          'error');
+      } else if (result && result.code === 'STATE_CHANGED') {
+        showNotice('「' + result.fileName + '」は状態が変わっています（現在: ' +
+          result.stateLabel + '）。一覧を読み直しました。', 'warning');
+      } else if (result && result.code && REIMPORT_BLOCKER_TEXT[result.code]) {
+        var matched = (Array.isArray(result.blockers) ? result.blockers : []).filter(function(item) {
+          return item && item.code === result.code;
+        })[0] || {code: result.code, count: 1};
+        showNotice(reimportBlockerText(matched), 'error');
+      } else if (result && result.code) {
+        showNotice(reimportBlockerText({code: result.code, count: 1}), 'error');
+      } else {
+        showNotice(TEXT.unknownFailure, 'error');
+      }
+    }
+
+    async function reimportFileFlow(file) {
+      if (isMutationBusy()) return;
+      formatSetBusy(true);
+      try {
+        await reimportFileAttempt(file);
+      } catch (error) {
+        showNotice(failureMessage(error), 'error');
+      } finally {
+        formatSetBusy(false);
+      }
+      await loadFiles(state.selectedCustomerId, state.selectedFolderId, state.viewGeneration);
+    }
+
     async function returnFormatToCustomer() {
       var d = state.formatDiagnosis;
       if (isMutationBusy() || !d || state.formatSaved) return;
@@ -8907,6 +9157,31 @@
       state.freee.dialog = null;
       renderFreeePanel();
       if (dialog.request !== null && dialog.message !== '') loadFreeeOverview();
+    });
+    el['reimport-cancel'].addEventListener('click', function() {
+      if (!state.reimportConfirmResolve) return;
+      var resolve = state.reimportConfirmResolve;
+      state.reimportConfirmResolve = null;
+      closeReimportDialog();
+      resolve({go: false});
+    });
+    el['reimport-submit'].addEventListener('click', function() {
+      if (!state.reimportConfirmResolve) return;
+      if (state.reimportConfirmRequiresAck === true && !el['reimport-ack'].checked) return;
+      var resolve = state.reimportConfirmResolve;
+      var notImported = state.reimportConfirmRequiresAck === true && el['reimport-ack'].checked === true;
+      state.reimportConfirmResolve = null;
+      closeReimportDialog();
+      resolve({go: true, notImportedToFreee: notImported});
+    });
+    el['reimport-ack'].addEventListener('change', function() {
+      el['reimport-submit'].disabled = state.reimportConfirmRequiresAck === true && !el['reimport-ack'].checked;
+    });
+    el['reimport-dialog'].addEventListener('cancel', function() {
+      if (!state.reimportConfirmResolve) return;
+      var resolve = state.reimportConfirmResolve;
+      state.reimportConfirmResolve = null;
+      resolve({go: false});
     });
     document.querySelectorAll('[data-coming-soon]').forEach(function(button) {
       button.addEventListener('click', function() { showNotice(TEXT.comingSoon, 'info'); });
