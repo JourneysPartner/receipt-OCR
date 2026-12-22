@@ -306,12 +306,9 @@ module.exports = ({test, assert, gas}) => {
   });
 
   // ================= wsl 5: S1 の網羅 =================
-  function firstStatement(lines, headerIndex) {
-    let index = headerIndex;
-    while (index < lines.length && lines[index].indexOf('{') < 0) index += 1;
-    index += 1;
+  function statementAt(lines, startIndex) {
     let inBlock = false;
-    for (; index < lines.length; index += 1) {
+    for (let index = startIndex; index < lines.length; index += 1) {
       const line = lines[index].trim();
       if (!line) continue;
       if (inBlock) {
@@ -323,9 +320,25 @@ module.exports = ({test, assert, gas}) => {
         continue;
       }
       if (line.indexOf('//') === 0) continue;
-      return line;
+      return {index: index, text: line};
     }
-    return '';
+    return {index: -1, text: ''};
+  }
+
+  function firstStatementInfo(lines, headerIndex) {
+    let index = headerIndex;
+    while (index < lines.length && lines[index].indexOf('{') < 0) index += 1;
+    return statementAt(lines, index + 1);
+  }
+
+  function firstStatement(lines, headerIndex) {
+    return firstStatementInfo(lines, headerIndex).text;
+  }
+
+  function secondStatement(lines, headerIndex) {
+    const first = firstStatementInfo(lines, headerIndex);
+    if (first.index < 0) return '';
+    return statementAt(lines, first.index + 1).text;
   }
 
   function entryFunctions() {
@@ -337,17 +350,19 @@ module.exports = ({test, assert, gas}) => {
       lines.forEach((line, index) => {
         const match = /^function (doGet|webApp[A-Za-z0-9]+)\(/.exec(line);
         if (!match) return;
-        entries.push({file, lines, name: match[1], first: firstStatement(lines, index)});
+        entries.push({file, lines, name: match[1], first: firstStatement(lines, index),
+          second: secondStatement(lines, index)});
       });
     });
     return entries;
   }
 
-  test('wsl 5: 画面の入口 36 個はすべて webAppInvoke_ を通る', () => {
+  test('wsl 5: 画面の入口 38 個はすべて webAppInvoke_ を通る', () => {
     const entries = entryFunctions();
-    assert.equal(entries.length, 36, '入口の数が変わった: ' +
+    assert.equal(entries.length, 38, '入口の数が変わった: ' +
       entries.map((entry) => entry.name).join(', '));
     const exceptions = ['webAppRunImport', 'webAppPrepareImport'];
+    const clockExceptions = ['webAppPreviewReimport', 'webAppReimportFile'];
     const direct = entries.filter((entry) => entry.first.indexOf('return webAppInvoke_(') === 0)
       .map((entry) => entry.name).sort();
     const indirect = entries.filter((entry) => exceptions.indexOf(entry.name) >= 0);
@@ -356,9 +371,18 @@ module.exports = ({test, assert, gas}) => {
       assert.equal(entry.first.indexOf('return webAppImportCall_('), 0,
         entry.name + ' が webAppImportCall_ を通っていない');
     });
+    const clocked = entries.filter((entry) => clockExceptions.indexOf(entry.name) >= 0);
+    assert.equal(clocked.length, 2, '時計を先に取る入口が 2 つでない');
+    clocked.forEach((entry) => {
+      assert.equal(entry.first, 'var startedAt = partnerBatchClockNow_();',
+        entry.name + ' が最初に時計を取っていない');
+      assert.equal(entry.second.indexOf('return webAppInvoke_('), 0,
+        entry.name + ' が webAppInvoke_ を通っていない');
+    });
     assert.equal(direct.length, 34, 'webAppInvoke_ を直に呼ばない入口がある: ' +
       entries.filter((entry) => direct.indexOf(entry.name) < 0 &&
-        exceptions.indexOf(entry.name) < 0).map((entry) => entry.name).join(', '));
+        exceptions.indexOf(entry.name) < 0 &&
+        clockExceptions.indexOf(entry.name) < 0).map((entry) => entry.name).join(', '));
 
     const webAppFile = path.join(__dirname, '..', 'src', '80_WebApp.gs');
     const source = fs.readFileSync(webAppFile, 'utf8');

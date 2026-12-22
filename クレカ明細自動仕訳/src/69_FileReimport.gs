@@ -66,9 +66,12 @@ function reimportMarkerShapeValid_(marker, fileId) {
   }
   if (!reimportCountsShapeValid_(marker.counts, ['transactions', 'rowsToClear', 'openReviews'])) return false;
   if (!reimportCountsShapeValid_(marker.done, ['rowsCleared', 'reviewsClosed'])) return false;
-  if (!reimportNullableString_(marker.runningSince)) return false;
+  if (!(marker.runningSince === null ||
+      (typeof marker.runningSince === 'string' &&
+        isFinite(new Date(marker.runningSince).getTime())))) return false;
   if (!reimportNullableString_(marker.lastCode)) return false;
   if (!reimportNullableString_(marker.processRunId)) return false;
+  if (marker.step === 'STATE' && typeof marker.processRunId !== 'string') return false;
   return true;
 }
 
@@ -580,7 +583,7 @@ function reimportPreview_(customerId, fileId, context) {
     var running = false;
     var waitMinutes = 0;
     if (typeof marker.runningSince === 'string' && marker.runningSince !== '') {
-      var elapsed = (Date.now() - new Date(marker.runningSince).getTime()) / 1000;
+      var elapsed = Math.max(0, (Date.now() - new Date(marker.runningSince).getTime()) / 1000);
       if (isFinite(elapsed) && elapsed <= threshold) {
         running = true;
         waitMinutes = Math.max(1, Math.ceil((threshold - elapsed) / 60));
@@ -859,6 +862,10 @@ function reimportFreshRun_(run, customerId, fileId, context, request) {
     var markerWritten = false;
     try {
       withScriptLock_(function() {
+        if (reimportElapsedMs_(run) > REIMPORT_START_BUDGET_MS_) {
+          f7Result = {timeBudget: true};
+          return;
+        }
         assertLeaseHeldForWrite(fileId, leaseId);
         if (plan.dest) {
           var freshIndex = buildIndex(plan.destCustomer, {valuesOnly: true});
@@ -887,8 +894,17 @@ function reimportFreshRun_(run, customerId, fileId, context, request) {
         }
       });
     } catch (error) {
-      if (markerWritten) postMarkerError = error;
-      else throw error;
+      if (markerWritten) {
+        postMarkerError = error;
+      } else if (String(error && error.code || '') === 'LEASE_CONFLICT') {
+        return reimportEmit_(run, {ok: false, code: 'LEASE_CONFLICT',
+          waitMinutes: 1, staleLease: false}, 'LEASE_CONFLICT', null);
+      } else {
+        throw error;
+      }
+    }
+    if (f7Result && f7Result.timeBudget) {
+      return reimportEmit_(run, {ok: false, code: 'TIME_BUDGET'}, 'TIME_BUDGET', null);
     }
     if (f7Result && f7Result.changed) {
       return reimportEmit_(run, {ok: false, code: 'CHANGED_SINCE_PREVIEW'},
@@ -931,7 +947,7 @@ function reimportResumeRun_(run, customerId, fileId, context, request, initialMa
       }
       var threshold = leaseForceReleaseMinSeconds_();
       if (typeof m.runningSince === 'string' && m.runningSince !== '') {
-        var elapsed = (Date.now() - new Date(m.runningSince).getTime()) / 1000;
+        var elapsed = Math.max(0, (Date.now() - new Date(m.runningSince).getTime()) / 1000);
         if (isFinite(elapsed) && elapsed <= threshold) {
           c1.result = {ok: false, code: 'STILL_RUNNING',
             waitMinutes: Math.max(1, Math.ceil((threshold - elapsed) / 60))};
@@ -998,9 +1014,15 @@ function reimportResumeRun_(run, customerId, fileId, context, request, initialMa
   // C5：列対応が途中で変わっていないか。
   var destCustomer = null;
   if (marker.dest) {
-    destCustomer = Object.assign({}, context.customer, {
-      destinationSpreadsheetId: marker.dest.id, destinationSheetName: marker.dest.sheet});
-    if (!reimportSameNumberArray_(reimportSortedCols_(destCustomer), marker.cols)) {
+    var columnsMatch = false;
+    try {
+      destCustomer = Object.assign({}, context.customer, {
+        destinationSpreadsheetId: marker.dest.id, destinationSheetName: marker.dest.sheet});
+      columnsMatch = reimportSameNumberArray_(reimportSortedCols_(destCustomer), marker.cols);
+    } catch (error) {
+      columnsMatch = false;
+    }
+    if (!columnsMatch) {
       return reimportExit_(run, marker, context, fileId, leaseId,
         reimportStop_('COLUMNS', null, 'REIMPORT_PENDING_BROKEN'));
     }
@@ -1015,6 +1037,9 @@ function reimportResumeRun_(run, customerId, fileId, context, request, initialMa
       }
       try {
         withScriptLock_(function() {
+          if (reimportElapsedMs_(run) > REIMPORT_TIME_BUDGET_MS_) {
+            throw reimportStop_('TIME_BUDGET');
+          }
           assertLeaseHeldForWrite(fileId, leaseId);
           reimportLogLocked_(marker, context, {resumed: true});
         });
@@ -1270,6 +1295,9 @@ function reimportRows_(run, marker, context, fileId, leaseId, dest, destCustomer
   var colsShape = marker.cols.map(function(column) { return {column: Number(column)}; });
   try {
     withScriptLock_(function() {
+      if (reimportElapsedMs_(run) > REIMPORT_TIME_BUDGET_MS_) {
+        throw reimportStop_('TIME_BUDGET');
+      }
       assertLeaseHeldForWrite(fileId, leaseId);
       // 2：取引ログの行を読む（§5.9 の 2 と同じ読み方）。
       var markerRows = marker.tx.map(function(entry) { return Number(entry[0]); });

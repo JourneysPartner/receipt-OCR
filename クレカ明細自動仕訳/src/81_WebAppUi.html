@@ -6362,6 +6362,20 @@
       return factory(Number(blocker && blocker.count) || 0);
     }
 
+    function reimportMessageFileName(result, file) {
+      if (result && typeof result.fileName === 'string' && result.fileName !== '') {
+        return result.fileName;
+      }
+      return String((file && file.fileName) || '');
+    }
+
+    function reimportMessageStateLabel(result) {
+      if (result && typeof result.stateLabel === 'string' && result.stateLabel !== '') {
+        return result.stateLabel;
+      }
+      return '不明';
+    }
+
     function closeReimportDialog() {
       if (typeof el['reimport-dialog'].close === 'function') el['reimport-dialog'].close();
       else el['reimport-dialog'].removeAttribute('open');
@@ -6371,7 +6385,7 @@
       return new Promise(function(resolve) {
         state.reimportConfirmResolve = resolve;
         state.reimportConfirmRequiresAck = Boolean(preview && preview.requiresFreeeConfirmation === true);
-        var fileName = String((file && file.fileName) || (preview && preview.fileName) || '');
+        var fileName = reimportMessageFileName(preview, file);
         var counts = (preview && preview.counts) || {};
         var lines = [];
         if (preview && preview.resume === true) {
@@ -6445,8 +6459,8 @@
       if (!preview || preview.ok !== true) {
         var previewCode = preview && preview.code;
         if (previewCode === 'STATE_CHANGED') {
-          showNotice('「' + (preview.fileName || file.fileName) + '」は状態が変わっています（現在: ' +
-            preview.stateLabel + '）。一覧を読み直しました。', 'warning');
+          showNotice('「' + reimportMessageFileName(preview, file) + '」は状態が変わっています（現在: ' +
+            reimportMessageStateLabel(preview) + '）。一覧を読み直しました。', 'warning');
         } else if (previewCode === 'REIMPORT_PENDING_BROKEN') {
           showNotice('取り込み直しの記録が食い違っています。続きは実行できません。開発者へ連絡してください。',
             'error');
@@ -6470,10 +6484,10 @@
         state.selectedFolderId, file.fileId,
         {token: preview.token, notImportedToFreee: answer.notImportedToFreee === true}]);
       if (result && result.ok === true && result.code === 'ALREADY_DONE') {
-        showNotice('「' + result.fileName + '」の取り込み直しは前に終わっていました。記録を片付けました。',
+        showNotice('「' + reimportMessageFileName(result, file) + '」の取り込み直しは前に終わっていました。記録を片付けました。',
           'success');
       } else if (result && result.ok === true) {
-        var message = '「' + result.fileName + '」を取込待ちに戻しました（行 ' + result.rowsCleared +
+        var message = '「' + reimportMessageFileName(result, file) + '」を取込待ちに戻しました（行 ' + result.rowsCleared +
           ' 行を空にし、要確認 ' + result.reviewsClosed + ' 件を閉じました）。［記帳を実行］で取り込みます。';
         if (result.renameState === 'PENDING_RETRY') {
           message += 'ファイル名の【処理中】／【済】は少し後で外れます。';
@@ -6511,15 +6525,15 @@
           showNotice('操作中に転記先の行が動きました（並べ替えなど）。ほかの取引の行を消した可能性があります。続きを押す前に開発者へ連絡してください（スプレッドシートの版の履歴で戻せます）。',
             'error');
         } else {
-          showNotice('「' + result.fileName + '」の取り込み直しが途中で止まりました。［取り込み直しの続き］を押すと続きから実行します。',
+          showNotice('「' + reimportMessageFileName(result, file) + '」の取り込み直しが途中で止まりました。［取り込み直しの続き］を押すと続きから実行します。',
             'warning');
         }
       } else if (result && result.code === 'REIMPORT_PENDING_BROKEN') {
         showNotice('取り込み直しの記録が食い違っています。続きは実行できません。開発者へ連絡してください。',
           'error');
       } else if (result && result.code === 'STATE_CHANGED') {
-        showNotice('「' + result.fileName + '」は状態が変わっています（現在: ' +
-          result.stateLabel + '）。一覧を読み直しました。', 'warning');
+        showNotice('「' + reimportMessageFileName(result, file) + '」は状態が変わっています（現在: ' +
+          reimportMessageStateLabel(result) + '）。一覧を読み直しました。', 'warning');
       } else if (result && result.code && REIMPORT_BLOCKER_TEXT[result.code]) {
         var matched = (Array.isArray(result.blockers) ? result.blockers : []).filter(function(item) {
           return item && item.code === result.code;

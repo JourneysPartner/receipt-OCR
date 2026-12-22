@@ -1949,6 +1949,111 @@ module.exports = ({test, assert, gas}) => {
     }
   });
 
+  // ================= T20b (L1) =================
+  test('reimport T20b: a columns exception on resume gives REIMPORT_PENDING_BROKEN and clears runningSince', () => {
+    const world = twoTxWorld();
+    setMarkerRaw('file1', validMarker({step: 'ROWS',
+      runningSince: '2026-01-01T00:00:00+09:00'}));
+    const before = captureTables({destIds: [world.destId]});
+    const realSorted = gas.context.reimportSortedCols_;
+    let first;
+    let second;
+    try {
+      gas.context.reimportSortedCols_ = function() {
+        throw new TypeError('mapped column missing');
+      };
+      const p = preview(world);
+      assert.equal(p.ok, true, JSON.stringify(p));
+      assert.equal(p.resume, true);
+      assert.equal(p.step, 'ROWS');
+      gas.stubs.resetPropertyCallCounts();
+      gas.stubs.resetApiCallCounts();
+      first = runReimport(world, p.token);
+      assert.equal(first.ok, false);
+      assert.equal(first.code, 'REIMPORT_PENDING_BROKEN');
+      assert.equal(first.detailCode, 'COLUMNS');
+      const stored = parseMarker('file1');
+      assert.equal(stored.runningSince, null);
+      assert.equal(stored.lastCode, 'COLUMNS');
+      assert.deepEqual(captureTables({destIds: [world.destId]}), before);
+      assert.equal(gas.stubs.getApiCallCounts().batchUpdate, 0);
+      second = runReimport(world, p.token);
+    } finally {
+      gas.context.reimportSortedCols_ = realSorted;
+    }
+    assert.equal(second.ok, false);
+    assert.notEqual(second.code, 'STILL_RUNNING');
+    assert.equal(second.code, 'REIMPORT_PENDING_BROKEN');
+    assert.equal(second.detailCode, 'COLUMNS');
+  });
+
+  // ================= T20c (L6) =================
+  test('reimport T20c: STATE with null processRunId, an invalid runningSince, and a future runningSince', () => {
+    const world = twoTxWorld();
+    const context = makeContext(world);
+    const before = captureTables({destIds: [world.destId]});
+
+    // (a) step STATE なのに processRunId が null → broken。状態も印も変えない。
+    {
+      const marker = validMarker({step: 'STATE', runningSince: null, processRunId: null});
+      setMarkerRaw('file1', marker);
+      const rawBefore = String(readMarkerRaw('file1'));
+      gas.stubs.resetPropertyCallCounts();
+      const p = call('reimportPreview_', ['C001', 'file1', context]);
+      assert.equal(p.ok, false);
+      assert.equal(p.code, 'REIMPORT_PENDING_BROKEN');
+      const r = call('reimportRun_', ['C001', 'file1', context,
+        {token: 'x', notImportedToFreee: false}]);
+      assert.equal(r.ok, false);
+      assert.equal(r.code, 'REIMPORT_PENDING_BROKEN');
+      assert.equal(call('getFileState', ['file1']), 'REVIEW_WAIT');
+      assert.equal(readMarkerRaw('file1'), rawBefore);
+      assert.equal(gas.stubs.getPropertyWrites().length, 0);
+      assert.deepEqual(captureTables({destIds: [world.destId]}), before);
+    }
+
+    // (b) runningSince が日付でない → broken。
+    {
+      setMarkerRaw('file1', validMarker({step: 'LOG', runningSince: 'not-a-date'}));
+      const rawBefore = String(readMarkerRaw('file1'));
+      gas.stubs.resetPropertyCallCounts();
+      const p = call('reimportPreview_', ['C001', 'file1', context]);
+      assert.equal(p.ok, false);
+      assert.equal(p.code, 'REIMPORT_PENDING_BROKEN');
+      const r = call('reimportRun_', ['C001', 'file1', context,
+        {token: 'x', notImportedToFreee: false}]);
+      assert.equal(r.ok, false);
+      assert.equal(r.code, 'REIMPORT_PENDING_BROKEN');
+      assert.equal(readMarkerRaw('file1'), rawBefore);
+      assert.equal(gas.stubs.getPropertyWrites().length, 0);
+      assert.deepEqual(captureTables({destIds: [world.destId]}), before);
+    }
+
+    // (c) runningSince が 1 時間先 → 待ちは threshold / 60 分以内。
+    {
+      const threshold = evaluate('leaseForceReleaseMinSeconds_()');
+      const maxWait = Math.ceil(threshold / 60);
+      const future = new Date(Date.now() + 3600 * 1000).toISOString();
+      setMarkerRaw('file1', validMarker({step: 'LOG', runningSince: future}));
+      gas.stubs.resetPropertyCallCounts();
+      gas.stubs.resetApiCallCounts();
+      const p = call('reimportPreview_', ['C001', 'file1', context]);
+      assert.equal(p.ok, true);
+      assert.equal(p.resume, true);
+      assert.equal(p.running, true);
+      assert.ok(p.waitMinutes >= 1 && p.waitMinutes <= maxWait, 'wait ' + p.waitMinutes);
+      const r = call('reimportRun_', ['C001', 'file1', context,
+        {token: p.token, notImportedToFreee: false}]);
+      assert.equal(r.ok, false);
+      assert.equal(r.code, 'STILL_RUNNING');
+      assert.ok(r.waitMinutes >= 1 && r.waitMinutes <= maxWait, 'wait ' + r.waitMinutes);
+      assert.equal(r.waitMinutes, p.waitMinutes);
+      assert.equal(gas.stubs.getPropertyWrites().length, 0);
+      assert.equal(gas.stubs.getApiCallCounts().batchUpdate, 0);
+      assert.deepEqual(captureTables({destIds: [world.destId]}), before);
+    }
+  });
+
   // ================= T21 =================
   test('reimport T21: a stale STATE marker after the file was reimported is cleaned up as ALREADY_DONE', () => {
     // (a) 状態 REVIEW_WAIT・有効な取引あり・runId が変わった形
@@ -2140,6 +2245,100 @@ module.exports = ({test, assert, gas}) => {
       }
       // 印が消えれば続きから終わる。
       const p3 = preview(world);
+      const third = runReimport(world, p3.token);
+      assertTwoTxReimported(world, third, {resumed: true});
+    }
+  });
+
+  // ================= T23b (M1) =================
+  test('reimport T23b: the lease gate stops the resume at LOG, HASH and STATE', () => {
+    for (const step of ['LOG', 'HASH', 'STATE']) {
+      const world = twoTxWorld();
+      const p = preview(world);
+      let first;
+      if (step === 'LOG') {
+        first = withFault({REIMPORT_AFTER_MARKER: true}, () => runReimport(world, p.token));
+        assert.equal(first.ok, false, step);
+        assert.equal(first.code, 'INTERRUPTED', step);
+      } else {
+        const realClock = gas.context.partnerBatchClockNow_;
+        const realWrite = gas.context.writeReimportMarker_;
+        let now = 1000000;
+        let advanced = false;
+        try {
+          gas.context.partnerBatchClockNow_ = () => now;
+          gas.context.writeReimportMarker_ = function(marker) {
+            const result = realWrite.call(this, marker);
+            if (!advanced && marker && marker.step === step) {
+              advanced = true;
+              now += 241000;
+            }
+            return result;
+          };
+          const context = makeContext(world, {startedAt: now});
+          first = gas.call('reimportRun_', ['C001', 'file1', context,
+            {token: p.token, notImportedToFreee: false}]);
+        } finally {
+          gas.context.partnerBatchClockNow_ = realClock;
+          gas.context.writeReimportMarker_ = realWrite;
+        }
+        assert.equal(advanced, true, step);
+        assert.equal(first.ok, false, step);
+        assert.equal(first.code, 'INTERRUPTED', step);
+        assert.equal(first.detailCode, 'TIME_BUDGET', step);
+        assert.equal(first.step, step, step);
+      }
+      const marker = parseMarker('file1');
+      assert.equal(marker.step, step, step + ' marker step');
+      assert.equal(marker.runningSince, null, step + ' runningSince');
+      assert.equal(marker.lastCode, step === 'LOG' ? 'FAULT_INJECTED' : 'TIME_BUDGET', step);
+      const fileStateBefore = call('getFileState', ['file1']);
+      const driveNameBefore = gas.stubs.getFile('file1').getName();
+      if (step === 'STATE') {
+        assert.equal(fileStateBefore, 'REVIEW_WAIT', 'STATE first stop must keep state');
+        assert.equal(driveNameBefore, PREFIXED_NAME, 'STATE first stop must keep name');
+      }
+      if (step === 'HASH') {
+        assert.equal(cell(masterSheet('クレカ処理ログ'), 2, 13), 'submitted-hash-old');
+        assert.equal(cell(masterSheet('恒久ファイルインデックス'), 2, 6), 'submitted-hash-old');
+      }
+
+      setProperty('DESTINATION_COMPACTION_PENDING', JSON.stringify({customerId: 'C001'}));
+      try {
+        const before = captureTables({destIds: [world.destId]});
+        gas.stubs.resetApiCallCounts();
+        const p2 = preview(world);
+        assert.equal(p2.ok, true, step + ' preview');
+        assert.equal(p2.resume, true, step + ' preview');
+        assert.equal(p2.step, step, step + ' preview step');
+        const second = runReimport(world, p2.token);
+        assert.equal(second.ok, false, step);
+        assert.equal(second.code, 'INTERRUPTED', step);
+        assert.equal(second.detailCode, 'DESTINATION_COMPACTION_PENDING', step);
+        assert.equal(second.step, step, step);
+        assert.deepEqual(captureTables({destIds: [world.destId]}), before,
+          step + ' must not write business tables');
+        assert.equal(gas.stubs.getApiCallCounts().batchUpdate, 0, step + ' batchUpdate');
+        const stored = parseMarker('file1');
+        assert.equal(stored.step, step, step + ' stored step');
+        assert.equal(stored.runningSince, null, step + ' stored runningSince');
+        assert.equal(stored.lastCode, 'DESTINATION_COMPACTION_PENDING', step);
+        assert.equal(gas.stubs.getFile('file1').getName(), driveNameBefore,
+          step + ' drive name must not change');
+        if (step === 'STATE') {
+          assert.equal(call('getFileState', ['file1']), fileStateBefore,
+            step + ' file state must not change');
+        }
+        if (step === 'HASH') {
+          assert.equal(cell(masterSheet('クレカ処理ログ'), 2, 13), 'submitted-hash-old');
+          assert.equal(cell(masterSheet('恒久ファイルインデックス'), 2, 6), 'submitted-hash-old');
+        }
+      } finally {
+        clearProperty('DESTINATION_COMPACTION_PENDING');
+      }
+      const p3 = preview(world);
+      assert.equal(p3.ok, true, step + ' final preview');
+      assert.equal(p3.resume, true, step + ' final preview');
       const third = runReimport(world, p3.token);
       assertTwoTxReimported(world, third, {resumed: true});
     }
@@ -2574,6 +2773,53 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(call('verifyChain', ['FULL']).ok, true);
   });
 
+  // ================= T30b (L2) =================
+  test('reimport T30b: losing another transaction ID during clear is DESTINATION_ROW_MOVED on its own', () => {
+    const world = setupDirect({txRows: 10, destRows: 12, auditRows: 20});
+    seedProcess(world, {state: 'REVIEW_WAIT', originalFileName: PREFIXED_NAME,
+      submittedContentHash: 'submitted-hash-old'});
+    setDestRow(2, {txId: TXA, b: '2025-12-10', f: DICT_PARTNER, i: '仕入れ',
+      k: '架空ストアA', m: 1000, g: '課税10%', l: '', c: 'A001'});
+    setDestRow(3, {txId: 'TX_OTHER_30B', b: '2025-12-11', f: DICT_PARTNER, i: '仕入れ',
+      k: '架空ストアB', m: 2000, g: '課税10%', l: '', c: 'A002'});
+    addTx({id: TXA, status: 'COMMITTED', destRow: 2, sourceRow: 2});
+    addTx({id: 'TX_OTHER_30B', fileId: 'file2', status: 'COMMITTED', destRow: 3, sourceRow: 3});
+    addIndexRow(TXA, 'C001', 'file1', 2026, {freeeStatus: 'NOT_IMPORTED'});
+    addIndexRow('TX_OTHER_30B', 'C001', 'file2', 2026, {freeeStatus: 'NOT_IMPORTED'});
+
+    const p = preview(world);
+    assert.equal(p.ok, true, JSON.stringify(p.blockers));
+    let moved = false;
+    try {
+      gas.stubs.onValuesBatchUpdate((request, spreadsheetId) => {
+        if (moved) return;
+        if (String(spreadsheetId) !== world.destId) return;
+        if (!request || !Array.isArray(request.data)) return;
+        const clearDest = request.data.some((item) =>
+          String(item.range).indexOf("'入力用シート'!") === 0 &&
+          item.values && item.values[0] && item.values[0][0] === '');
+        if (!clearDest) return;
+        moved = true;
+        const sheet = destSheet('dest1');
+        const otherRow = plain(sheet.getRange(3, 1, 1, 10).getValues());
+        sheet.getRange(2, 1, 1, 10).setValues(otherRow);
+        sheet.getRange(3, 1, 1, 10).setValues([blank(10)]);
+      });
+      const first = runReimport(world, p.token);
+      assert.equal(moved, true);
+      assert.equal(first.ok, false);
+      assert.equal(first.code, 'INTERRUPTED');
+      assert.equal(first.detailCode, 'DESTINATION_ROW_MOVED');
+      assert.deepEqual(first.rows, [2]);
+    } finally {
+      gas.stubs.onValuesBatchUpdate(null);
+    }
+    const marker = parseMarker('file1');
+    assert.equal(marker.step, 'ROWS');
+    assert.equal(cell(destSheet('dest1'), 2, 7), '');
+    assert.equal(cell(destSheet('dest1'), 3, 7), '');
+  });
+
   // ================= T31 =================
   test('reimport T31: the 181s start budget stops before the marker, and 241s after LOG interrupts with TIME_BUDGET', () => {
     // 入口の startedAt を 181 秒前にして実行 → 印を書く前に TIME_BUDGET
@@ -2640,6 +2886,165 @@ module.exports = ({test, assert, gas}) => {
       assert.equal(p2.step, 'ROWS');
       const second = runReimport(world, p2.token);
       assertTwoTxReimported(world, second, {resumed: true});
+    }
+  });
+
+  // ================= T31b (L3) =================
+  test('reimport T31b: a lock wait can exhaust the start budget at F7, the time budget at ROWS, and at the resume LOG phase', () => {
+    // F7 のロックを取る直前に 181 秒へ進める → TIME_BUDGET、印なし、リースは外れる。
+    {
+      const world = twoTxWorld();
+      const p = preview(world);
+      const before = captureTables({destIds: [world.destId]});
+      const realClock = gas.context.partnerBatchClockNow_;
+      const realWith = gas.context.withScriptLock_;
+      const realAcquire = gas.context.acquireLease;
+      let now = 1000000;
+      let armed = false;
+      let result;
+      try {
+        gas.context.partnerBatchClockNow_ = () => now;
+        gas.context.acquireLease = function() {
+          const leaseId = realAcquire.apply(this, arguments);
+          armed = true;
+          return leaseId;
+        };
+        gas.context.withScriptLock_ = function(callback) {
+          if (armed) {
+            armed = false;
+            now += 181000;
+          }
+          return realWith.apply(this, arguments);
+        };
+        gas.stubs.resetPropertyCallCounts();
+        gas.stubs.resetApiCallCounts();
+        const context = makeContext(world, {startedAt: now});
+        result = plain(gas.call('reimportRun_', ['C001', 'file1', context,
+          {token: p.token, notImportedToFreee: false}]));
+      } finally {
+        gas.context.partnerBatchClockNow_ = realClock;
+        gas.context.withScriptLock_ = realWith;
+        gas.context.acquireLease = realAcquire;
+      }
+      assert.deepEqual(result, {ok: false, code: 'TIME_BUDGET'});
+      assert.equal(readMarkerRaw('file1'), null);
+      assert.deepEqual(call('activeLeases_', []).filter((lease) =>
+        String(lease.fileId) === 'file1'), []);
+      assert.deepEqual(captureTables({destIds: [world.destId]}), before);
+      assert.equal(gas.stubs.getPropertyWrites().length, 0);
+      assert.equal(gas.stubs.getApiCallCounts().batchUpdate, 0);
+      const releases = auditRows().filter((row) => String(row[2]) === 'LEASE_RELEASE');
+      assert.equal(releases.length, 1);
+      assert.equal(releases[0][11], 'REIMPORT_DONE');
+    }
+
+    // ROWS のロックを取る直前に 241 秒へ進める → INTERRUPTED/TIME_BUDGET、転記先は書かない。
+    {
+      const world = twoTxWorld();
+      const p = preview(world);
+      const realClock = gas.context.partnerBatchClockNow_;
+      const realWith = gas.context.withScriptLock_;
+      const realRows = gas.context.reimportRows_;
+      let now = 1000000;
+      let armed = false;
+      let destBatchUpdates = 0;
+      let first;
+      try {
+        gas.stubs.onValuesBatchUpdate((request, spreadsheetId) => {
+          if (String(spreadsheetId) === world.destId) destBatchUpdates += 1;
+        });
+        gas.context.partnerBatchClockNow_ = () => now;
+        gas.context.reimportRows_ = function() {
+          armed = true;
+          return realRows.apply(this, arguments);
+        };
+        gas.context.withScriptLock_ = function(callback) {
+          if (armed) {
+            armed = false;
+            now += 241000;
+          }
+          return realWith.apply(this, arguments);
+        };
+        const context = makeContext(world, {startedAt: now});
+        first = gas.call('reimportRun_', ['C001', 'file1', context,
+          {token: p.token, notImportedToFreee: false}]);
+      } finally {
+        gas.stubs.onValuesBatchUpdate(null);
+        gas.context.partnerBatchClockNow_ = realClock;
+        gas.context.withScriptLock_ = realWith;
+        gas.context.reimportRows_ = realRows;
+      }
+      assert.equal(first.ok, false);
+      assert.equal(first.code, 'INTERRUPTED');
+      assert.equal(first.detailCode, 'TIME_BUDGET');
+      assert.equal(first.step, 'ROWS');
+      assert.equal(destBatchUpdates, 0);
+      const marker = parseMarker('file1');
+      assert.equal(marker.step, 'ROWS');
+      assert.equal(marker.runningSince, null);
+      assert.equal(marker.lastCode, 'TIME_BUDGET');
+      const p2 = preview(world);
+      assert.equal(p2.ok, true);
+      assert.equal(p2.resume, true);
+      assert.equal(p2.step, 'ROWS');
+      const second = runReimport(world, p2.token);
+      assertTwoTxReimported(world, second, {resumed: true});
+    }
+
+    // 続きの LOG のロックを取る直前に 241 秒へ進める → INTERRUPTED/TIME_BUDGET、LOG は書かない。
+    {
+      const world = twoTxWorld();
+      const p = preview(world);
+      const firstStop = withFault({REIMPORT_AFTER_MARKER: true}, () => runReimport(world, p.token));
+      assert.equal(firstStop.ok, false);
+      assert.equal(firstStop.code, 'INTERRUPTED');
+      const storedBefore = parseMarker('file1');
+      assert.equal(storedBefore.step, 'LOG');
+      const before = captureTables({destIds: [world.destId]});
+      const p2 = preview(world);
+      assert.equal(p2.ok, true);
+      assert.equal(p2.resume, true);
+      assert.equal(p2.step, 'LOG');
+      const realClock = gas.context.partnerBatchClockNow_;
+      const realWith = gas.context.withScriptLock_;
+      const realFileName = gas.context.reimportFileName_;
+      let now = 1000000;
+      let armed = false;
+      let second;
+      try {
+        gas.context.partnerBatchClockNow_ = () => now;
+        gas.context.reimportFileName_ = function() {
+          const result = realFileName.apply(this, arguments);
+          armed = true;
+          return result;
+        };
+        gas.context.withScriptLock_ = function(callback) {
+          if (armed) {
+            armed = false;
+            now += 241000;
+          }
+          return realWith.apply(this, arguments);
+        };
+        gas.stubs.resetPropertyCallCounts();
+        gas.stubs.resetApiCallCounts();
+        const context = makeContext(world, {startedAt: now});
+        second = gas.call('reimportRun_', ['C001', 'file1', context,
+          {token: p2.token, notImportedToFreee: false}]);
+      } finally {
+        gas.context.partnerBatchClockNow_ = realClock;
+        gas.context.withScriptLock_ = realWith;
+        gas.context.reimportFileName_ = realFileName;
+      }
+      assert.equal(second.ok, false);
+      assert.equal(second.code, 'INTERRUPTED');
+      assert.equal(second.detailCode, 'TIME_BUDGET');
+      assert.equal(second.step, 'LOG');
+      const marker = parseMarker('file1');
+      assert.equal(marker.step, 'LOG');
+      assert.equal(marker.runningSince, null);
+      assert.equal(marker.lastCode, 'TIME_BUDGET');
+      assert.deepEqual(captureTables({destIds: [world.destId]}), before);
+      assert.equal(gas.stubs.getApiCallCounts().batchUpdate, 0);
     }
   });
 
@@ -2912,6 +3317,27 @@ module.exports = ({test, assert, gas}) => {
       assert.deepEqual(captureTables({destIds: [prepared.world.destId]}), tablesBefore);
       assert.equal(gas.stubs.getPropertyWrites().length, 0);
     }
+  });
+
+  // ================= T32b (L5) =================
+  test('reimport T32b: a lock timeout at the F7 lock returns LEASE_CONFLICT, leaves no marker and releases the lease', () => {
+    const world = twoTxWorld();
+    const p = preview(world);
+    const before = captureTables({destIds: [world.destId]});
+    gas.stubs.resetPropertyCallCounts();
+    gas.stubs.resetApiCallCounts();
+    gas.stubs.getScriptLock().setTryLockResults([true, false]);
+    const result = runReimport(world, p.token);
+    assert.deepEqual(result, {ok: false, code: 'LEASE_CONFLICT', waitMinutes: 1, staleLease: false});
+    assert.equal(readMarkerRaw('file1'), null);
+    assert.deepEqual(call('activeLeases_', []).filter((lease) =>
+      String(lease.fileId) === 'file1'), []);
+    assert.deepEqual(captureTables({destIds: [world.destId]}), before);
+    assert.equal(gas.stubs.getPropertyWrites().length, 0);
+    assert.equal(gas.stubs.getApiCallCounts().batchUpdate, 0);
+    const releases = auditRows().filter((row) => String(row[2]) === 'LEASE_RELEASE');
+    assert.equal(releases.length, 1);
+    assert.equal(releases[0][11], 'REIMPORT_DONE');
   });
 
 };

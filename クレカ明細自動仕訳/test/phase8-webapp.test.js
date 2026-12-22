@@ -10894,10 +10894,44 @@ module.exports = ({test, assert, gas}) => {
       const resultWorld = await acceptAndReply({state: 'REVIEW_WAIT', result: entry.result,
         reject: entry.reject === true});
       assert.equal(resultWorld.ids.notice.textContent, entry.text, entry.label);
+      assert.equal(resultWorld.ids.notice.textContent.includes('undefined'), false,
+        entry.label + ' must not show undefined');
       assert.equal(resultWorld.ids.notice.className, 'notice visible ' + entry.kind, entry.label);
       assert.deepEqual(resultWorld.calls.map((call) => call.name),
         ['webAppPreviewReimport', 'webAppReimportFile', 'webAppListFolder', 'webAppListDestinations'],
         entry.label);
+    }
+  });
+
+  asyncClientTest('reimport U7: STATE_CHANGED with a null state shows the file name and 不明, never undefined', async () => {
+    {
+      const world = reimportUiWorld([uiFile()], {
+        webAppPreviewReimport: () => ({ok: false, code: 'STATE_CHANGED', state: null})
+      });
+      const pending = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+      await uiFlush();
+      await pending;
+      assert.equal(world.ids.notice.textContent,
+        '「A.csv」は状態が変わっています（現在: 不明）。一覧を読み直しました。');
+      assert.equal(world.ids.notice.className, 'notice visible warning');
+      assert.equal(world.calls.filter((entry) => entry.name === 'webAppReimportFile').length, 0);
+    }
+    {
+      const world = reimportUiWorld([uiFile()], {
+        webAppPreviewReimport: () => uiPreview(),
+        webAppReimportFile: () => ({ok: false, code: 'STATE_CHANGED', state: null})
+      });
+      const pending = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+      await uiFlush();
+      world.ids['reimport-submit'].fire('click');
+      await uiFlush();
+      await pending;
+      assert.equal(world.ids.notice.textContent,
+        '「A.csv」は状態が変わっています（現在: 不明）。一覧を読み直しました。');
+      assert.equal(world.ids.notice.className, 'notice visible warning');
+      assert.equal(world.calls.filter((entry) => entry.name === 'webAppReimportFile').length, 1);
+      assert.deepEqual(world.calls.map((entry) => entry.name),
+        ['webAppPreviewReimport', 'webAppReimportFile', 'webAppListFolder', 'webAppListDestinations']);
     }
   });
 
