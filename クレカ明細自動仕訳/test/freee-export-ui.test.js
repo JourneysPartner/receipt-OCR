@@ -358,6 +358,294 @@ module.exports = ({test, assert}) => {
       '（12 行目（M 列）・15 行目（L 列）・ほか 1 件）。');
     assert.equal(w.ui.state.freeeBusy, false);
   });
+  const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const SAVED_TEXT = 'PK\x03\x04架空のxlsxバイト列';
+  const SAVED_BUFFER = Buffer.from(SAVED_TEXT, 'utf8');
+  const SAVED_BASE64 = SAVED_BUFFER.toString('base64');
+  const SAVED_BYTES = Array.from(SAVED_BUFFER);
+  const DOWNLOAD = {base64: SAVED_BASE64, mimeType: XLSX_MIME, bytes: SAVED_BUFFER.length};
+  const CREATED_DOWNLOADED = Object.assign(plain(CREATED), {download: plain(DOWNLOAD),
+    downloadProblem: null});
+  const CREATED_TEXT = 'freee 取込用ができました（3 行）。［ダウンロード］を押してください。' +
+    '税区分が空の行が 1 行あります（freee が勘定科目の税区分を使います）。';
+  const AUTO_DOWNLOADED_TEXT = 'freee 取込用 Excel をダウンロードしました（3 行）。' +
+    '始まらないときは［もう一度ダウンロード］を押してください。' +
+    '税区分が空の行が 1 行あります（freee が勘定科目の税区分を使います）。';
+
+  // fxu 11
+  asyncTest('fxu 11: 中身つきの返事は新しいタブを開かず保存し、行数とボタンの字を出す', async () => {
+    const w = world({webAppCreateFreeeExport: plain(CREATED_DOWNLOADED)});
+    w.ui.renderSelection();
+    await w.openFinal();
+    await w.pressFreee();
+
+    assert.equal(w.freeeCalls().length, 1);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.savedFiles.length, 1);
+    const saved = w.savedFiles[0];
+    assert.equal(saved.download, CREATED.fileName);
+    assert.equal(saved.mimeType, XLSX_MIME);
+    assert.equal(saved.target, undefined);
+    assert.equal(saved.attached, true);
+    assert.deepEqual(saved.bytes, SAVED_BYTES);
+    assert.equal(w.document.body.querySelectorAll('a').length, 0);
+    assert.equal(w.ids['freee-status'].textContent, AUTO_DOWNLOADED_TEXT);
+    assert.equal(w.ids['freee-download'].textContent, 'もう一度ダウンロード');
+    assert.equal(w.ids['freee-download'].hidden, false);
+    const exported = plain(w.ui.state.freeeExport);
+    assert.equal(exported.exportSpreadsheetId, 'export-freee-1');
+    assert.equal(exported.destinationId, DEST);
+    assert.equal(exported.rows, 3);
+    assert.deepEqual(exported.file, {base64: SAVED_BASE64, mimeType: XLSX_MIME,
+      fileName: CREATED.fileName});
+  });
+
+  // fxu 12
+  asyncTest('fxu 12: ［もう一度ダウンロード］でも保存し、31 分後は保存せず作り直しを促す', async () => {
+    const w = world({webAppCreateFreeeExport: plain(CREATED_DOWNLOADED)});
+    w.ui.renderSelection();
+    await w.openFinal();
+    await w.pressFreee();
+    assert.equal(w.savedFiles.length, 1);
+
+    w.ids['freee-download'].fire('click');
+    assert.equal(w.savedFiles.length, 2);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.savedFiles[1].download, CREATED.fileName);
+    assert.deepEqual(w.savedFiles[1].bytes, SAVED_BYTES);
+    assert.match(w.ids['freee-status'].textContent,
+      /^freee 取込用 ダウンロード \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/,
+      w.ids['freee-status'].textContent);
+
+    w.advance(30 * 60 * 1000);
+    w.ids['freee-download'].fire('click');
+    assert.equal(w.savedFiles.length, 3, 'ちょうど 30 分はまだ保存できる');
+    assert.equal(w.openedWindows.length, 0);
+
+    w.advance(60 * 1000);
+    w.ids['freee-download'].fire('click');
+    assert.equal(w.savedFiles.length, 3, '30 分を過ぎたら保存しない');
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.notice(),
+      '作ってから 30 分たちました。もう一度［freee 取込用 Excel を作る］を押してください。');
+    assert.equal(w.ids['freee-download'].hidden, true);
+    assert.equal(w.ui.state.freeeExport, null);
+  });
+
+  // fxu 13
+  asyncTest('fxu 13: 中身が無い・保存が投げるときは今の文と［ダウンロード］で、押すと新しいタブで開く', async () => {
+    const noDownload = Object.assign(plain(CREATED), {download: null,
+      downloadProblem: 'HTTP_ERROR'});
+    const w = world({webAppCreateFreeeExport: plain(noDownload)});
+    w.ui.renderSelection();
+    await w.openFinal();
+    await w.pressFreee();
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.ids['freee-status'].textContent, CREATED_TEXT);
+    assert.equal(w.ids['freee-download'].textContent, 'ダウンロード');
+    assert.deepEqual(Object.keys(w.ui.state.freeeExport).sort(),
+      ['createdAtMs', 'destinationId', 'exportSpreadsheetId', 'rows']);
+    w.ids['freee-download'].fire('click');
+    assert.equal(w.openedWindows.length, 1);
+    assert.deepEqual(w.openedWindows[0], [
+      'https://docs.google.com/spreadsheets/d/export-freee-1/export?format=xlsx', '_blank']);
+    assert.equal(w.savedFiles.length, 0);
+
+    const failed = world({webAppCreateFreeeExport: plain(CREATED_DOWNLOADED)});
+    failed.ui.renderSelection();
+    await failed.openFinal();
+    failed.setUrlFailure(true);
+    await failed.pressFreee();
+    assert.equal(failed.savedFiles.length, 0);
+    assert.equal(failed.openedWindows.length, 0);
+    assert.equal(failed.ids['freee-status'].textContent, CREATED_TEXT);
+    assert.equal(failed.ids['freee-download'].textContent, 'ダウンロード');
+    assert.deepEqual(Object.keys(failed.ui.state.freeeExport).sort(),
+      ['createdAtMs', 'destinationId', 'exportSpreadsheetId', 'rows']);
+    failed.setUrlFailure(false);
+    failed.ids['freee-download'].fire('click');
+    assert.equal(failed.savedFiles.length, 0);
+    assert.equal(failed.openedWindows.length, 1);
+    assert.deepEqual(failed.openedWindows[0], [
+      'https://docs.google.com/spreadsheets/d/export-freee-1/export?format=xlsx', '_blank']);
+  });
+
+  // fxu 14
+  asyncTest('fxu 14: 待つ間に転記先・最終確認・顧客が変わったら、遅れて来た返事では保存しない', async () => {
+    // 転記先を選び直す。
+    let w = world({webAppCreateFreeeExport: () => ({defer: true})});
+    w.ui.renderSelection();
+    await w.openFinal();
+    w.ids['freee-button'].fire('click');
+    await tick();
+    assert.equal(w.freeeCalls().length, 1);
+    await w.ui.chooseDestination({destinationSpreadsheetId: NEXT, fileIds: ['file-c']});
+    await tick();
+    w.pending[0].reply(plain(CREATED_DOWNLOADED));
+    await tick();
+    await tick();
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.ui.state.freeeExport, null);
+    assert.equal(w.ids['freee-status'].textContent, '');
+
+    // 最終確認が古くなる。
+    w = world({webAppCreateFreeeExport: () => ({defer: true})});
+    w.ui.renderSelection();
+    await w.openFinal();
+    w.ids['freee-button'].fire('click');
+    await tick();
+    w.ui.markFinalReviewStale();
+    w.pending[0].reply(plain(CREATED_DOWNLOADED));
+    await tick();
+    await tick();
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.ui.state.freeeExport, null);
+    assert.equal(w.ids['freee-status'].textContent, '');
+
+    // 顧客を変える。
+    w = world({webAppCreateFreeeExport: () => ({defer: true}),
+      webAppListFolder: {kind: 'FOLDERS', folders: []},
+      webAppListReviews: {reviews: [], partnerTotal: 0, otherCounts: {}, otherReviews: [],
+        otherTotal: 0, unsupportedCounts: {integrity: 0, fileChanged: 0}, offset: 0, limit: 0},
+      webAppPartnerNames: {active: [], retired: []}});
+    w.ui.state.customers.push({customerId: 'K9002', customerName: '架空 花子', canImport: true});
+    w.ui.renderSelection();
+    await w.openFinal();
+    w.ids['freee-button'].fire('click');
+    await tick();
+    assert.equal(w.freeeCalls().length, 1);
+    await w.ui.chooseCustomer('K9002');
+    await tick();
+    assert.equal(w.ui.state.selectedCustomerId, 'K9002');
+    w.pending[0].reply(plain(CREATED_DOWNLOADED));
+    await tick();
+    await tick();
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.ui.state.freeeExport, null);
+  });
+
+  // fxu 15
+  asyncTest('fxu 15: 不一致を承知して作り直した返事でも、保存は 1 回だけ', async () => {
+    const confirmReply = {ok: false, created: false, stage: 'CONFIRM', code: 'UNBALANCED',
+      stops: [{code: 'UNBALANCED', problemCount: 2,
+        problemKinds: {MISSING: 1, DUPLICATE: 1}, residual: 1100}],
+      rowProblems: [], rowProblemCount: 0, destinationSpreadsheetId: DEST};
+    const accepted = Object.assign(plain(CREATED_DOWNLOADED), {unbalancedAccepted: true});
+    const replies = [plain(confirmReply), plain(accepted)];
+    const w = world({webAppCreateFreeeExport: () => replies.shift()});
+    w.ui.renderSelection();
+    await w.openFinal();
+    w.ids['freee-button'].fire('click');
+    await tick();
+    await tick();
+    assert.equal(w.freeeCalls().length, 1);
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.ids['confirm-dialog'].open, true);
+    w.ids['confirm-submit'].fire('click');
+    await tick();
+    await tick();
+    await tick();
+    assert.equal(w.freeeCalls().length, 2);
+    assert.equal(w.savedFiles.length, 1);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.savedFiles[0].download, CREATED.fileName);
+    assert.deepEqual(w.savedFiles[0].bytes, SAVED_BYTES);
+    assert.equal(w.ids['freee-status'].textContent,
+      AUTO_DOWNLOADED_TEXT + '明細と一致しないまま作りました。');
+    assert.equal(w.ids['freee-download'].textContent, 'もう一度ダウンロード');
+  });
+
+  // fxu 16
+  asyncTest('fxu 16: GOOGLE_TEMPORARY は日本語の文をお知らせとボタンの横に出し、もう一度押せる', async () => {
+    const temporary = {ok: false, created: false, stage: 'TEMPORARY', code: 'GOOGLE_TEMPORARY',
+      stops: [{code: 'GOOGLE_TEMPORARY'}], destinationSpreadsheetId: DEST,
+      download: null, downloadProblem: null};
+    const w = world({webAppCreateFreeeExport: plain(temporary)});
+    w.ui.renderSelection();
+    await w.openFinal();
+    await w.pressFreee();
+
+    const expected = 'Google 側の一時的な不具合です。1〜2 分待ってから、もう一度［freee 取込用 Excel を作る］を押してください。\n' +
+      '転記シートの中身は変わっていません。何度か試しても同じときは管理者へ連絡してください。';
+    assert.equal(w.ids.notice.children[0].textContent, expected);
+    assert.equal(w.ids.notice.className.indexOf('error') >= 0, true);
+    const firstLine = expected.split('\n')[0];
+    assert.equal(w.ids['freee-status'].textContent, '作れませんでした：' + firstLine);
+    assert.equal(w.ids.notice.textContent.indexOf('Transient failure'), -1);
+    assert.equal(w.ids.notice.textContent.indexOf('temporary'), -1);
+    assert.equal(w.ids['freee-status'].textContent.indexOf('temporary'), -1);
+    assert.equal(w.ids['freee-download'].hidden, true);
+    assert.equal(w.ui.state.freeeExport, null);
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.ui.state.freeeBusy, false);
+    assert.equal(w.ids['freee-button'].disabled, false);
+    w.ids['freee-button'].fire('click');
+    await tick();
+    assert.equal(w.freeeCalls().length, 2);
+  });
+
+  // fxu 17
+  asyncTest('fxu 17: NetworkError は connection の文、ほかの失敗は今の文', async () => {
+    const connection = '通信が途切れました。1〜2 分待ってから、もう一度［freee 取込用 Excel を作る］を押してください。';
+    const cases = [
+      {label: 'name', error: () => {
+        const error = new Error('Failed to fetch');
+        error.name = 'NetworkError';
+        return error;
+      }, message: connection},
+      {label: 'message', error: () => new Error('Connection failure'), message: connection},
+      {label: 'other', error: () => new Error('サーバーで停止'), message: 'サーバーで停止'}
+    ];
+    for (const entry of cases) {
+      const w = world({webAppCreateFreeeExport: entry.error});
+      w.ui.renderSelection();
+      await w.openFinal();
+      await w.pressFreee();
+      assert.equal(w.ids.notice.textContent, entry.message, entry.label);
+      assert.equal(w.ids['freee-status'].textContent,
+        '作れませんでした：' + entry.message, entry.label);
+      assert.equal(w.ids.notice.className.indexOf('error') >= 0, true, entry.label);
+      assert.equal(w.ui.state.freeeBusy, false, entry.label);
+      assert.equal(w.ids['freee-download'].hidden, true, entry.label);
+      assert.equal(w.savedFiles.length, 0, entry.label);
+      assert.equal(w.openedWindows.length, 0, entry.label);
+      assert.equal(w.ui.state.freeeExport, null, entry.label);
+    }
+  });
+
+  // fxu 18
+  asyncTest('fxu 18: ROW_COUNT は rowCount の文を横とお知らせに出し、保存せず［ダウンロード］にする', async () => {
+    const rowCountReply = Object.assign(plain(CREATED), {
+      download: null, downloadProblem: 'ROW_COUNT'
+    });
+    const w = world({webAppCreateFreeeExport: rowCountReply});
+    w.ui.renderSelection();
+    await w.openFinal();
+    await w.pressFreee();
+
+    const rowCountText = 'freee 取込用を作りましたが、取り出した Excel の行数が合わなかったので、' +
+      '自動では渡しませんでした。［ダウンロード］を押して開き、データが 3 行あるか確かめてから ' +
+      'freee に取り込んでください。';
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.ids.notice.children[0].textContent, rowCountText);
+    assert.equal(w.ids.notice.className.indexOf('warning') >= 0, true);
+    assert.equal(w.ids['freee-status'].textContent,
+      rowCountText + '税区分が空の行が 1 行あります（freee が勘定科目の税区分を使います）。');
+    assert.equal(w.ids['freee-download'].textContent, 'ダウンロード');
+    assert.equal(w.ids['freee-download'].hidden, false);
+    const exported = plain(w.ui.state.freeeExport);
+    assert.equal(exported.file, undefined, 'ROW_COUNT なのに中身を持っている');
+    assert.deepEqual(Object.keys(exported).sort(),
+      ['createdAtMs', 'destinationId', 'exportSpreadsheetId', 'rows']);
+    w.ids['freee-download'].fire('click');
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.openedWindows.length, 1);
+  });
 };
 
 if (require.main === module) {

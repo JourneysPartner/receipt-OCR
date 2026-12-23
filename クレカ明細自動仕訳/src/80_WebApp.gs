@@ -2746,7 +2746,9 @@ function webAppFinalReview(customerId, destinationSpreadsheetId, fileIds) {
  * **freee 取込用 Excel を作る**（サーバーの入口）。
  *
  * 認可と転記先の確かめが通るまで、転記シートを読まない（§3.1・S11）。
- * 本体は `46_FreeeExport.gs` の `freeeExportCreate_`。
+ * 本体は `46_FreeeExport.gs` の `freeeExportCreate_`。認可・顧客・転記先の
+ * 確かめを含む中身全体を `try` で包み、一時的な Google 側の失敗だけを
+ * 日本語の止め（GOOGLE_TEMPORARY）にし、それ以外は同じ誤りを投げる。
  *
  * @param {string} customerId
  * @param {string} destinationSpreadsheetId このセッションの転記先
@@ -2755,13 +2757,21 @@ function webAppFinalReview(customerId, destinationSpreadsheetId, fileIds) {
  */
 function webAppCreateFreeeExport(customerId, destinationSpreadsheetId, fileIds, options) {
   return webAppInvoke_(function() {
-    webAppAuthorizeCustomer_(customerId, 'WEBAPP:freee取込用');
-    var base = getCustomerById(String(customerId));
-    var destinationId = webAppValidateDestination_(base, destinationSpreadsheetId);
-    var customer = Object.assign({}, base, {destinationSpreadsheetId: destinationId});
-    return freeeExportCreate_(customer, destinationId,
-      Array.isArray(fileIds) ? fileIds : [],
-      Boolean(options && options.acceptUnbalanced === true));
+    var destinationId = String(destinationSpreadsheetId === undefined ||
+      destinationSpreadsheetId === null ? '' : destinationSpreadsheetId);
+    try {
+      webAppAuthorizeCustomer_(customerId, 'WEBAPP:freee取込用');
+      var base = getCustomerById(String(customerId));
+      destinationId = webAppValidateDestination_(base, destinationSpreadsheetId);
+      var customer = Object.assign({}, base, {destinationSpreadsheetId: destinationId});
+      return freeeExportCreate_(customer, destinationId,
+        Array.isArray(fileIds) ? fileIds : [],
+        Boolean(options && options.acceptUnbalanced === true));
+    } catch (error) {
+      var stopped = freeeTemporaryStop_(error, destinationId);
+      if (stopped !== null && stopped !== undefined) return stopped;
+      throw error;
+    }
   });
 }
 
