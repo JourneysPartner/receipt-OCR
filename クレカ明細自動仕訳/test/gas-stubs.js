@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 
 function toBuffer(data) {
   if (Buffer.isBuffer(data)) return Buffer.from(data);
@@ -49,7 +50,75 @@ function formatDate(date, timezone, pattern) {
   throw new Error(`Unsupported Utilities.formatDate pattern in test stub: ${pattern}`);
 }
 
+/** 小さい ZIP の読み取り（無圧縮 0・deflate 8）。中身はテストが作る。 */
+function readZipEntries(buffer) {
+  if (!buffer || buffer.length < 22) throw new Error('Invalid zip: too small');
+  let eocd = -1;
+  const searchStart = Math.max(0, buffer.length - 22 - 65535);
+  for (let offset = buffer.length - 22; offset >= searchStart; offset -= 1) {
+    if (buffer.readUInt32LE(offset) === 0x06054b50) { eocd = offset; break; }
+  }
+  if (eocd < 0) throw new Error('Invalid zip: end of central directory not found');
+  const totalEntries = buffer.readUInt16LE(eocd + 10);
+  const centralOffset = buffer.readUInt32LE(eocd + 16);
+  const entries = [];
+  let cursor = centralOffset;
+  for (let index = 0; index < totalEntries; index += 1) {
+    if (cursor + 46 > buffer.length ||
+        buffer.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new Error('Invalid zip: central directory entry');
+    }
+    const method = buffer.readUInt16LE(cursor + 10);
+    const compressedSize = buffer.readUInt32LE(cursor + 20);
+    const nameLength = buffer.readUInt16LE(cursor + 28);
+    const extraLength = buffer.readUInt16LE(cursor + 30);
+    const commentLength = buffer.readUInt16LE(cursor + 32);
+    const localOffset = buffer.readUInt32LE(cursor + 42);
+    const name = buffer.slice(cursor + 46, cursor + 46 + nameLength).toString('utf8');
+    cursor += 46 + nameLength + extraLength + commentLength;
+    if (localOffset + 30 > buffer.length ||
+        buffer.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error('Invalid zip: local header');
+    }
+    const localNameLength = buffer.readUInt16LE(localOffset + 26);
+    const localExtraLength = buffer.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    if (dataStart + compressedSize > buffer.length) {
+      throw new Error('Invalid zip: compressed data');
+    }
+    const compressed = buffer.slice(dataStart, dataStart + compressedSize);
+    let data;
+    if (method === 0) data = Buffer.from(compressed);
+    else if (method === 8) data = zlib.inflateRawSync(compressed);
+    else throw new Error(`Unsupported zip compression method: ${method}`);
+    entries.push({name: name, data: data});
+  }
+  return entries;
+}
+
 function createUtilitiesStub(onSleep) {
+  const blobBuffers = new WeakMap();
+  function makeBlob(data, contentType, name) {
+    const buffer = toBuffer(data);
+    const blob = Object.freeze({
+      getBytes: () => signedBytes(buffer),
+      getDataAsString: (charset = 'UTF-8') => {
+        if (/^utf-?8$/i.test(charset)) return buffer.toString('utf8');
+        if (/^(shift[_-]?jis|windows-31j|cp932)$/i.test(charset)) return new TextDecoder('shift_jis').decode(buffer);
+        throw new Error(`Unsupported blob charset in test stub: ${charset}`);
+      },
+      getContentType: () => contentType || null,
+      getName: () => name || null
+    });
+    blobBuffers.set(blob, buffer);
+    return blob;
+  }
+  function unzip(blob) {
+    const buffer = blobBuffers.get(blob) || toBuffer(
+      blob && typeof blob.getBytes === 'function' ? blob.getBytes() : blob);
+    return readZipEntries(buffer).map((entry) =>
+      makeBlob(entry.data, 'application/octet-stream', entry.name));
+  }
   return Object.freeze({
     DigestAlgorithm: Object.freeze({SHA_256: 'SHA_256'}),
     computeDigest(algorithm, bytes) {
@@ -57,17 +126,16 @@ function createUtilitiesStub(onSleep) {
       return signedBytes(crypto.createHash('sha256').update(toBuffer(bytes)).digest());
     },
     newBlob(data, contentType, name) {
-      const buffer = toBuffer(data);
-      return Object.freeze({
-        getBytes: () => signedBytes(buffer),
-        getDataAsString: (charset = 'UTF-8') => {
-          if (/^utf-?8$/i.test(charset)) return buffer.toString('utf8');
-          if (/^(shift[_-]?jis|windows-31j|cp932)$/i.test(charset)) return new TextDecoder('shift_jis').decode(buffer);
-          throw new Error(`Unsupported blob charset in test stub: ${charset}`);
-        },
-        getContentType: () => contentType || null,
-        getName: () => name || null
-      });
+      return makeBlob(data, contentType, name);
+    },
+    base64Encode(data) {
+      if (data === undefined || data === null) {
+        throw new TypeError('base64Encode requires data');
+      }
+      return toBuffer(data).toString('base64');
+    },
+    unzip(blob) {
+      return unzip(blob);
     },
     formatDate,
     base64Decode(base64) {
@@ -1477,6 +1545,7 @@ function createGasStubs() {
   // Drive Advanced Service（v3）。copy はXLSX→Googleシート変換だけを模す。
   let driveCopyCounter = 0;
   let driveListFailures = [];
+  let driveCreateFailures = [];
   let driveUpdateFailures = [];
   let driveGetHook = null;
   const parentIdsOf = (id) => Array.from(folders.values())
@@ -1513,6 +1582,18 @@ function createGasStubs() {
   const Drive = {Files: {
     create(resource, media, options) {
       const request = resource || {};
+      const queuedFailure = driveCreateFailures.length ?
+        driveCreateFailures.shift() : null;
+      const failureError = (spec) => {
+        const error = new Error(spec.message || 'Drive create failure');
+        if (spec.code !== undefined && spec.code !== null) {
+          error.code = spec.code;
+        }
+        return error;
+      };
+      if (queuedFailure && queuedFailure.afterCreate !== true) {
+        throw failureError(queuedFailure);
+      }
       driveCreateCounter += 1;
       const id = `drive_created_${driveCreateCounter}`;
       const parents = (request.parents || []).map(String);
@@ -1530,6 +1611,9 @@ function createGasStubs() {
         if (folder && folder.fileIds.map(String).indexOf(id) < 0) folder.fileIds.push(id);
       });
       recordDrive('createFile', id, {name: String(request.name || id), parents: parents});
+      if (queuedFailure && queuedFailure.afterCreate === true) {
+        throw failureError(queuedFailure);
+      }
       return {
         id: id, name: String(request.name || id),
         mimeType: String(request.mimeType || 'application/vnd.google-apps.spreadsheet'),
@@ -1768,13 +1852,16 @@ function createGasStubs() {
   const urlFetchCalls = [];
   const urlFetchResponses = [];
   let urlFetchHandler = null;
-  const urlFetchResponse = (code, body) => {
+  const urlFetchResponse = (code, body, bytes) => {
     const text = body === undefined || body === null ?
       '' : (typeof body === 'string' ? body : JSON.stringify(body));
+    const rawBytes = bytes === undefined || bytes === null ?
+      Buffer.from(text, 'utf8') : toBuffer(bytes);
     return {
       getResponseCode: () => Number(code === undefined || code === null ? 200 : code),
       getContentText: () => text,
-      getHeaders: () => ({'Content-Type': 'application/json'})
+      getHeaders: () => ({'Content-Type': 'application/json'}),
+      getBlob: () => Utilities.newBlob(rawBytes, 'application/octet-stream')
     };
   };
   const nextUrlFetchResponse = (request) => {
@@ -1800,12 +1887,12 @@ function createGasStubs() {
       const queued = nextUrlFetchResponse(request);
       if (queued) {
         if (queued.throw === true) throw new Error('UrlFetchApp failed');
-        return urlFetchResponse(queued.code, queued.body);
+        return urlFetchResponse(queued.code, queued.body, queued.bytes);
       }
       if (urlFetchHandler) {
         const next = urlFetchHandler(request) || {};
         if (next.throw === true) throw new Error('UrlFetchApp failed');
-        return urlFetchResponse(next.code, next.body);
+        return urlFetchResponse(next.code, next.body, next.bytes);
       }
       return urlFetchResponse(200, '{}');
     }
@@ -1931,6 +2018,16 @@ function createGasStubs() {
     onDriveOp(fn) { driveOpListener = typeof fn === 'function' ? fn : null; },
     removeScriptCacheValue(key) { scriptCacheValues.delete(String(key)); },
     setDriveListFailures(failures) { driveListFailures = failures.slice(); },
+    /** Drive.Files.create の失敗を順に仕込む。`{message, code, afterCreate}`。 */
+    setDriveCreateFailures(failures) {
+      driveCreateFailures = (failures || []).map((item) => {
+        if (item instanceof Error) {
+          return {message: item.message, code: item.code};
+        }
+        if (typeof item === 'string') return {message: item};
+        return Object.assign({}, item);
+      });
+    },
     setDriveUpdateFailures(failures) { driveUpdateFailures = (failures || []).slice(); },
     setDriveGetHook(fn) { driveGetHook = typeof fn === 'function' ? fn : null; },
     setDriveRemoveFailures(failures) { driveRemoveFailures = (failures || []).slice(); },
@@ -2088,7 +2185,7 @@ function createGasStubs() {
     roundTrips() { return {rangeReads: roundTrips.rangeReads, rangeWrites: roundTrips.rangeWrites, flushes: roundTrips.flushes}; },
     resetRoundTrips() { roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; },
     resetApiCallCounts() { apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; },
-    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; driveUpdateFailures = []; driveGetHook = null; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; folderCreateCounter = 0; folderCreateFileCalls = 0; folderCreateFileFailure = 'none'; folderGetFilesByNameFailures = []; folderGetFilesByNameFailuresByFolder = {}; folderGetFilesByNameEmptyByFolder = {}; folderSharingAccessCalls = 0; rootFolderId = 'stub_root'; driveOpListener = null; }
+    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; driveCreateFailures = []; driveUpdateFailures = []; driveGetHook = null; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; folderCreateCounter = 0; folderCreateFileCalls = 0; folderCreateFileFailure = 'none'; folderGetFilesByNameFailures = []; folderGetFilesByNameFailuresByFolder = {}; folderGetFilesByNameEmptyByFolder = {}; folderSharingAccessCalls = 0; rootFolderId = 'stub_root'; driveOpListener = null; }
   };
   return {Utilities, SpreadsheetApp, Sheets, DriveApp, Drive, Logger, LockService, Session,
     PropertiesService, CacheService, ScriptApp, MailApp, HtmlService, UrlFetchApp, MimeType, control};

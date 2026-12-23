@@ -6,6 +6,7 @@
  * 値はすべて架空である。顧客 K9001・架空 太郎・テストカード。
  */
 module.exports = ({test, assert, gas}) => {
+  const zlib = require('node:zlib');
   const plain = (value) => JSON.parse(JSON.stringify(value));
   const blank = (length) => Array(length).fill('');
   const call = (name, args = []) => {
@@ -1013,5 +1014,766 @@ module.exports = ({test, assert, gas}) => {
     const accepted = call('freeeExportCreate_',
       [customer, world.destinationId, world.fileIds, true]);
     assert.equal(accepted.ok, true, '真偽値の true でも作れない');
+  });
+
+  // ================= fx 28〜38 の助け =================
+  const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+  const CRC_TABLE = (() => {
+    const table = [];
+    for (let n = 0; n < 256; n += 1) {
+      let c = n;
+      for (let k = 0; k < 8; k += 1) {
+        c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      table[n] = c >>> 0;
+    }
+    return table;
+  })();
+
+  function crc32(buffer) {
+    let crc = 0xffffffff;
+    for (const byte of buffer) {
+      crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  function buildZip(entries, deflate) {
+    const parts = [];
+    const central = [];
+    let offset = 0;
+    entries.forEach((entry) => {
+      const name = Buffer.from(entry.name, 'utf8');
+      const raw = Buffer.isBuffer(entry.data) ?
+        entry.data : Buffer.from(String(entry.data), 'utf8');
+      const data = deflate ? zlib.deflateRawSync(raw) : raw;
+      const method = deflate ? 8 : 0;
+      const crc = crc32(raw);
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(0x0800, 6);
+      local.writeUInt16LE(method, 8);
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(data.length, 18);
+      local.writeUInt32LE(raw.length, 22);
+      local.writeUInt16LE(name.length, 26);
+      parts.push(local, name, data);
+      const dir = Buffer.alloc(46);
+      dir.writeUInt32LE(0x02014b50, 0);
+      dir.writeUInt16LE(20, 4);
+      dir.writeUInt16LE(20, 6);
+      dir.writeUInt16LE(0x0800, 8);
+      dir.writeUInt16LE(method, 10);
+      dir.writeUInt32LE(crc, 16);
+      dir.writeUInt32LE(data.length, 20);
+      dir.writeUInt32LE(raw.length, 24);
+      dir.writeUInt16LE(name.length, 28);
+      dir.writeUInt32LE(offset, 42);
+      central.push(dir, name);
+      offset += local.length + name.length + data.length;
+    });
+    const centralBuffer = Buffer.concat(central);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(centralBuffer.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat(parts.concat([centralBuffer, eocd]));
+  }
+
+  function colName(index) {
+    let value = Number(index);
+    let result = '';
+    while (value > 0) {
+      value -= 1;
+      result = String.fromCharCode(65 + (value % 26)) + result;
+      value = Math.floor(value / 26);
+    }
+    return result;
+  }
+
+  function sheetXml(rows, columns) {
+    let xml = '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<sheetData>';
+    for (let row = 1; row <= rows; row += 1) {
+      xml += '<row r="' + row + '">';
+      for (let column = 1; column <= columns; column += 1) {
+        xml += '<c r="' + colName(column) + row + '" s="1"><v>' +
+          (row * 10 + column) + '</v></c>';
+      }
+      xml += '</row>';
+    }
+    return xml + '</sheetData></worksheet>';
+  }
+
+  function xlsxBytes(xml, deflate) {
+    return buildZip([{name: 'xl/worksheets/sheet1.xml', data: xml}], deflate);
+  }
+
+  function exportUrl(exportFileId) {
+    return 'https://www.googleapis.com/drive/v3/files/' +
+      encodeURIComponent(String(exportFileId)) + '/export?mimeType=' +
+      encodeURIComponent(XLSX_MIME);
+  }
+
+  function customerFor(world) {
+    const base = call('getCustomerById', [CUSTOMER_ID]);
+    return Object.assign({}, base, {destinationSpreadsheetId: world.destinationId});
+  }
+
+  function downloadLogs() {
+    return gas.stubs.getLogLines()
+      .filter((line) => line.startsWith('FREEE_EXPORT_DOWNLOAD '))
+      .map((line) => JSON.parse(line.slice('FREEE_EXPORT_DOWNLOAD '.length)));
+  }
+
+  function transient(message, code) {
+    const error = new Error(message === undefined ? 'Transient failure' : message);
+    if (code !== undefined) error.code = code;
+    return error;
+  }
+
+  /** 読取の均しの待ちを混ぜないよう、枠を空にしてから作る。 */
+  function runCreate(world, options = {}) {
+    gas.call('resetApiReadWindow_');
+    return createExport(world, options);
+  }
+
+  function createExportDirect(world) {
+    const customer = customerFor(world);
+    gas.call('resetApiReadWindow_');
+    return gas.call('freeeExportCreate_',
+      [customer, world.destinationId, world.fileIds, false]);
+  }
+
+  // ================= fx 28: 一時的な失敗のやり直し =================
+  test('fx 28: create が Transient failure で 3 回落ちて次に成功すると、待ち 3 回で作れる', () => {
+    gas.call('resetApiReadWindow_');
+    const world = simpleWorld();
+    gas.stubs.setDriveCreateFailures([
+      {message: 'Transient failure'},
+      {message: 'Transient failure'},
+      {message: 'Transient failure'}
+    ]);
+    const result = runCreate(world);
+    assert.equal(result.ok, true, 'やり直して作れていない');
+    assert.equal(result.created, true);
+    assert.equal(auditRows().length, 1, '監査が 1 件でない');
+    const sleeps = gas.stubs.getSleepCalls();
+    assert.equal(sleeps.length, 3, '待ちが 1・2・3 回でない: ' + JSON.stringify(sleeps));
+    assert.equal(gas.stubs.getDriveCreateCount(), 1, '作れたファイルが 1 つでない');
+    const retryLogs = gas.stubs.getLogLines()
+      .filter((line) => line.startsWith('FREEE_EXPORT retry create '));
+    assert.deepEqual(retryLogs, [
+      'FREEE_EXPORT retry create 1',
+      'FREEE_EXPORT retry create 2',
+      'FREEE_EXPORT retry create 3'
+    ]);
+    assert.equal(gas.stubs.getDriveRemovedIds().length, 0);
+  });
+
+  // ================= fx 29: 4 回とも失敗 =================
+  test('fx 29: create が 4 回とも一時的に失敗すると、呼出し 4 回で GOOGLE_TEMPORARY', () => {
+    gas.call('resetApiReadWindow_');
+    const world = simpleWorld();
+    gas.stubs.setDriveCreateFailures([
+      {message: 'Transient failure'},
+      {message: 'Transient failure'},
+      {message: 'Transient failure'},
+      {message: 'Transient failure'}
+    ]);
+    const realCreate = gas.context.Drive.Files.create;
+    let calls = 0;
+    gas.context.Drive.Files.create = function() {
+      calls += 1;
+      return realCreate.apply(this, arguments);
+    };
+    try {
+      var result = runCreate(world);
+    } finally {
+      gas.context.Drive.Files.create = realCreate;
+    }
+    expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+    assert.equal(calls, 4, '呼出しがちょうど 4 回でない');
+    assert.equal(auditRows().length, 0, '監査を書いている');
+    assert.equal(gas.stubs.getDriveRemovedIds().length, 0);
+    assert.equal(gas.stubs.getDriveCreateCount(), 0, '作ってしまっている');
+  });
+
+  // ================= fx 30: 作った後に投げる =================
+  test('fx 30: create が作った後に失敗しても、次のファイルを使い、余りは 61 分後に消える', () => {
+    gas.call('resetApiReadWindow_');
+    const now = Date.now();
+    const world = simpleWorld();
+    gas.stubs.setClock(now - 61 * 60000);
+    gas.stubs.setDriveCreateFailures([
+      {message: 'Transient failure', afterCreate: true}
+    ]);
+    const result = runCreate(world);
+    assert.equal(result.ok, true, '次の create で作れていない');
+    assert.equal(world.work.fileIds.length, 2, '2 つ作られていない');
+    const firstId = world.work.fileIds[0];
+    assert.notEqual(result.exportSpreadsheetId, firstId, '1 つ目を返している');
+    assert.equal(result.exportSpreadsheetId, world.work.fileIds[1], '2 つ目を返していない');
+    assert.ok(gas.stubs.getSpreadsheetIds().indexOf(firstId) >= 0,
+      '1 つ目が残っていない');
+    assert.equal(auditRows().length, 1, '監査が 1 件でない');
+
+    gas.stubs.setClock(now);
+    const later = runCreate(world);
+    assert.equal(later.ok, true);
+    assert.ok(gas.stubs.getDriveRemovedIds().indexOf(firstId) >= 0,
+      '61 分後の実行で 1 つ目が消えていない');
+    assert.equal(gas.stubs.getSpreadsheetIds().indexOf(firstId), -1);
+  });
+
+  // ================= fx 31: それぞれの呼出し =================
+  test('fx 31: open・name・meta・write・verify は 1 回失敗ならやり直し、ずっと失敗なら GOOGLE_TEMPORARY', () => {
+    gas.call('resetApiReadWindow_');
+    // open（SpreadsheetApp.openById）: 検証の 1 回目の後を失敗させる。
+    let world = simpleWorld();
+    let real = gas.context.SpreadsheetApp.openById;
+    let opens = 0;
+    let mode = 'once';
+    gas.context.SpreadsheetApp.openById = function(id) {
+      if (String(id) === world.destinationId) {
+        opens += 1;
+        if (opens >= 2 && (mode === 'forever' || opens === 2)) {
+          throw transient('Transient failure');
+        }
+      }
+      return real.call(this, id);
+    };
+    try {
+      let result = runCreate(world);
+      assert.equal(result.ok, true, 'open の 1 回の失敗をやり直せていない');
+      assert.equal(gas.stubs.getSleepCalls().length, 1);
+      world = simpleWorld();
+      opens = 0;
+      mode = 'forever';
+      result = runCreate(world);
+      expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+      assert.equal(gas.stubs.getSleepCalls().length, 3, 'open を 4 回試していない');
+      assert.equal(gas.stubs.getDriveCreateCount(), 0);
+    } finally {
+      gas.context.SpreadsheetApp.openById = real;
+    }
+
+    // name（DriveApp.getFileById(destinationId).getName()）
+    world = simpleWorld();
+    real = gas.context.DriveApp.getFileById;
+    let destinationGets = 0;
+    mode = 'once';
+    gas.context.DriveApp.getFileById = function(id) {
+      if (String(id) === world.destinationId) {
+        destinationGets += 1;
+        if (destinationGets >= 2 && (mode === 'forever' || destinationGets === 2)) {
+          throw transient('Transient failure');
+        }
+      }
+      return real.call(this, id);
+    };
+    try {
+      let result = runCreate(world);
+      assert.equal(result.ok, true, 'name の 1 回の失敗をやり直せていない');
+      assert.equal(gas.stubs.getSleepCalls().length, 1);
+      world = simpleWorld();
+      destinationGets = 0;
+      mode = 'forever';
+      result = runCreate(world);
+      expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+      assert.equal(gas.stubs.getSleepCalls().length, 3, 'name を 4 回試していない');
+      assert.equal(gas.stubs.getDriveCreateCount(), 0);
+    } finally {
+      gas.context.DriveApp.getFileById = real;
+    }
+
+    // meta（Sheets.Spreadsheets.get）
+    world = simpleWorld();
+    real = gas.context.Sheets.Spreadsheets.get;
+    let metas = 0;
+    mode = 'once';
+    gas.context.Sheets.Spreadsheets.get = function() {
+      metas += 1;
+      if (mode === 'forever' || metas === 1) throw transient('Transient failure');
+      return real.apply(this, arguments);
+    };
+    try {
+      let result = runCreate(world);
+      assert.equal(result.ok, true, 'meta の 1 回の失敗をやり直せていない');
+      assert.equal(gas.stubs.getSleepCalls().length, 1);
+      world = simpleWorld();
+      metas = 0;
+      mode = 'forever';
+      result = runCreate(world);
+      expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+      assert.equal(gas.stubs.getSleepCalls().length, 3, 'meta を 4 回試していない');
+      assert.equal(gas.stubs.getDriveRemovedIds().length, 1,
+        '失敗した一時ファイルを消していない');
+      assert.equal(gas.stubs.getSpreadsheetIds().filter((id) =>
+        id.indexOf('drive_created_') === 0).length, 0, '一時ファイルが残っている');
+      assert.equal(auditRows().length, 0);
+    } finally {
+      gas.context.Sheets.Spreadsheets.get = real;
+    }
+
+    // write（Sheets.Spreadsheets.batchUpdate）
+    world = simpleWorld();
+    real = gas.context.Sheets.Spreadsheets.batchUpdate;
+    let writes = 0;
+    mode = 'once';
+    gas.context.Sheets.Spreadsheets.batchUpdate = function() {
+      writes += 1;
+      if (mode === 'forever' || writes === 1) throw transient('Transient failure');
+      return real.apply(this, arguments);
+    };
+    try {
+      let result = runCreate(world);
+      assert.equal(result.ok, true, 'write の 1 回の失敗をやり直せていない');
+      assert.equal(gas.stubs.getSleepCalls().length, 1);
+      assert.equal(writes, 2);
+      world = simpleWorld();
+      writes = 0;
+      mode = 'forever';
+      result = runCreate(world);
+      expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+      assert.equal(gas.stubs.getSleepCalls().length, 3, 'write を 4 回試していない');
+      assert.equal(writes, 4);
+      assert.equal(gas.stubs.getDriveRemovedIds().length, 1,
+        '失敗した一時ファイルを消していない');
+      assert.equal(gas.stubs.getSpreadsheetIds().filter((id) =>
+        id.indexOf('drive_created_') === 0).length, 0, '一時ファイルが残っている');
+    } finally {
+      gas.context.Sheets.Spreadsheets.batchUpdate = real;
+    }
+
+    // verify（freeeVerifyWritten_ → 一時ファイルの batchGet）
+    world = simpleWorld();
+    real = gas.context.Sheets.Spreadsheets.Values.batchGet;
+    let verifies = 0;
+    mode = 'once';
+    gas.context.Sheets.Spreadsheets.Values.batchGet = function(spreadsheetId, request) {
+      if (String(spreadsheetId).indexOf('drive_created_') === 0) {
+        verifies += 1;
+        if (mode === 'forever' || verifies === 1) throw transient('Transient failure');
+      }
+      return real.call(this, spreadsheetId, request);
+    };
+    try {
+      let result = runCreate(world);
+      assert.equal(result.ok, true, 'verify の 1 回の失敗をやり直せていない');
+      assert.equal(gas.stubs.getSleepCalls().length, 1);
+      assert.equal(verifies, 2);
+      world = simpleWorld();
+      verifies = 0;
+      mode = 'forever';
+      result = runCreate(world);
+      expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+      assert.equal(gas.stubs.getSleepCalls().length, 3, 'verify を 4 回試していない');
+      assert.equal(verifies, 4);
+      assert.equal(gas.stubs.getDriveRemovedIds().length, 1,
+        '失敗した一時ファイルを消していない');
+      assert.equal(gas.stubs.getSpreadsheetIds().filter((id) =>
+        id.indexOf('drive_created_') === 0).length, 0, '一時ファイルが残っている');
+    } finally {
+      gas.context.Sheets.Spreadsheets.Values.batchGet = real;
+    }
+
+    // 転記シートの読取（freeeReadDestination_）も文の一時的な失敗でやり直す。
+    gas.call('resetApiReadWindow_');
+    world = simpleWorld();
+    real = gas.context.Sheets.Spreadsheets.Values.batchGet;
+    let destinationReads = 0;
+    gas.context.Sheets.Spreadsheets.Values.batchGet = function(spreadsheetId, request) {
+      if (String(spreadsheetId) === String(world.destinationId)) {
+        destinationReads += 1;
+        if (destinationReads === 1) throw transient('Transient failure');
+      }
+      return real.call(this, spreadsheetId, request);
+    };
+    try {
+      const readResult = runCreate(world);
+      assert.equal(readResult.ok, true, '転記シートの読取をやり直せていない');
+      assert.equal(destinationReads, 2, '転記シートを 2 回読んでいない');
+      assert.equal(gas.stubs.getSleepCalls().length, 1);
+    } finally {
+      gas.context.Sheets.Spreadsheets.Values.batchGet = real;
+    }
+  });
+
+  // ================= fx 32: 一時的でない誤り =================
+  test('fx 32: 一時的でない誤り（write・audit・数字・認可）はやり直さず今と同じ止まり方', () => {
+    gas.call('resetApiReadWindow_');
+    const classify = (expr) => gas.call('freeeTransientError_', [gas.evaluate(expr)]);
+    assert.equal(classify("new Error('500 行目が不正')"), false,
+      '文の中の数字だけで一時的とみなしている');
+    assert.equal(classify("new AuthorizationError('架空')"), false,
+      '認可の誤りを一時的とみなしている');
+    assert.equal(classify("Object.assign(new Error('x'), {code: 503})"), true);
+    assert.equal(classify("new Error('Service Sheets failed while accessing document')"), true);
+    assert.equal(classify("new Error('サーバーエラーが発生しました')"), true);
+
+    // write failed は 1 回で同じ誤りを投げる。
+    let world = simpleWorld();
+    let before = gas.stubs.getSpreadsheetIds().slice().sort();
+    const writeError = new Error('write failed');
+    const realBatchUpdate = gas.context.Sheets.Spreadsheets.batchUpdate;
+    let writeCalls = 0;
+    gas.context.Sheets.Spreadsheets.batchUpdate = function() {
+      writeCalls += 1;
+      throw writeError;
+    };
+    try {
+      const thrown = caught(() => createExportDirect(world));
+      assert.equal(thrown, writeError, '同じ誤りを投げていない');
+    } finally {
+      gas.context.Sheets.Spreadsheets.batchUpdate = realBatchUpdate;
+    }
+    assert.equal(writeCalls, 1, 'やり直している');
+    assert.equal(gas.stubs.getSleepCalls().length, 0);
+    assert.equal(gas.stubs.getDriveRemovedIds().length, 1);
+    assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before);
+
+    // 「500 行目が不正」も数字だけなのでやり直さない。
+    world = simpleWorld();
+    const lineError = new Error('500 行目が不正');
+    const realBatchUpdate2 = gas.context.Sheets.Spreadsheets.batchUpdate;
+    let lineCalls = 0;
+    gas.context.Sheets.Spreadsheets.batchUpdate = function() {
+      lineCalls += 1;
+      throw lineError;
+    };
+    try {
+      const thrown = caught(() => createExportDirect(world));
+      assert.equal(thrown, lineError, '同じ誤りを投げていない');
+    } finally {
+      gas.context.Sheets.Spreadsheets.batchUpdate = realBatchUpdate2;
+    }
+    assert.equal(lineCalls, 1, '数字だけでやり直している');
+    assert.equal(gas.stubs.getSleepCalls().length, 0);
+
+    // audit failed は今までどおり例外（日本語の包みは webAppInvoke_ が作る）。
+    world = simpleWorld();
+    const realAudit = gas.context.appendAudit;
+    gas.context.appendAudit = function() { throw new Error('audit failed'); };
+    let auditThrown;
+    try {
+      auditThrown = caught(() => runCreate(world));
+    } finally {
+      gas.context.appendAudit = realAudit;
+    }
+    assert.match(String(auditThrown.message), /audit failed/);
+    assert.equal(gas.stubs.getSleepCalls().length, 0);
+
+    // appendAudit は一時的に見える誤りでもやり直さない（1 回だけ）。
+    world = simpleWorld();
+    before = gas.stubs.getSpreadsheetIds().slice().sort();
+    const auditTransient = new Error('Transient failure');
+    const realAudit2 = gas.context.appendAudit;
+    let auditCalls = 0;
+    gas.context.appendAudit = function() {
+      auditCalls += 1;
+      throw auditTransient;
+    };
+    try {
+      const thrown = caught(() => createExportDirect(world));
+      assert.equal(thrown, auditTransient, '同じ誤りを投げていない');
+    } finally {
+      gas.context.appendAudit = realAudit2;
+    }
+    assert.equal(auditCalls, 1, 'appendAudit をやり直している');
+    assert.equal(gas.stubs.getSleepCalls().length, 0);
+    assert.equal(gas.stubs.getDriveRemovedIds().length, 1);
+    assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before);
+
+    // 認可の誤りは今までどおり AuthorizationError の日本語の文。
+    world = simpleWorld();
+    gas.call('resetApiReadWindow_');
+    const auth = caught(() => gas.call('webAppCreateFreeeExport',
+      ['K9999', world.destinationId, world.fileIds, {}]));
+    assert.ok(auth, '認可の誤りで例外が出ていない');
+    assert.notEqual(auth.name, 'GOOGLE_TEMPORARY');
+    assert.equal(String(auth.message).indexOf('Google 側の一時的な不具合'), -1,
+      '認可の誤りを一時的な失敗にしている');
+    assert.equal(gas.stubs.getSleepCalls().length, 0);
+    assert.equal(gas.stubs.getDriveCreateCount(), 0);
+  });
+
+  // ================= fx 33: 429 と Quota exceeded =================
+  test('fx 33: 429・Quota exceeded は最後に今ある日本語の文（1分ほど待って）で投げる', () => {
+    gas.call('resetApiReadWindow_');
+    let world = simpleWorld();
+    gas.stubs.setDriveCreateFailures([
+      {message: 'Too many requests', code: 429},
+      {message: 'Too many requests', code: 429},
+      {message: 'Too many requests', code: 429},
+      {message: 'Too many requests', code: 429}
+    ]);
+    const quota = caught(() => runCreate(world));
+    assert.ok(quota, '429 で例外が出ていない');
+    assert.match(String(quota.message), /1分ほど待って/,
+      '今ある日本語の文で投げていない: ' + String(quota.message));
+    assert.equal(gas.stubs.getSleepCalls().length, 3);
+    assert.equal(auditRows().length, 0);
+
+    world = simpleWorld();
+    const realBatchUpdate = gas.context.Sheets.Spreadsheets.batchUpdate;
+    let calls = 0;
+    gas.context.Sheets.Spreadsheets.batchUpdate = function() {
+      calls += 1;
+      throw new Error('Quota exceeded for quota metric');
+    };
+    let exceeded;
+    try {
+      exceeded = caught(() => runCreate(world));
+    } finally {
+      gas.context.Sheets.Spreadsheets.batchUpdate = realBatchUpdate;
+    }
+    assert.ok(exceeded, 'Quota exceeded で例外が出ていない');
+    assert.match(String(exceeded.message), /1分ほど待って/,
+      '今ある日本語の文で投げていない: ' + String(exceeded.message));
+    assert.equal(calls, 1, 'Quota exceeded をやり直している');
+  });
+
+  // ================= fx 34: 待ちの合計の上限 =================
+  test('fx 34: 待ちの合計が 30 秒を超えない（RETRY_BASE_BACKOFF_MS を大きくして確かめる）', () => {
+    gas.call('resetApiReadWindow_');
+    const world = simpleWorld();
+    gas.evaluate('SETTINGS.RETRY_BASE_BACKOFF_MS = 11000;');
+    gas.stubs.setDriveCreateFailures([
+      {message: 'Transient failure'},
+      {message: 'Transient failure'},
+      {message: 'Transient failure'},
+      {message: 'Transient failure'}
+    ]);
+    const realCreate = gas.context.Drive.Files.create;
+    let calls = 0;
+    gas.context.Drive.Files.create = function() {
+      calls += 1;
+      return realCreate.apply(this, arguments);
+    };
+    let result;
+    try {
+      result = runCreate(world);
+    } finally {
+      gas.context.Drive.Files.create = realCreate;
+    }
+    expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+    const sleeps = gas.stubs.getSleepCalls();
+    const total = sleeps.reduce((sum, value) => sum + value, 0);
+    assert.ok(total <= 30000, '待ちの合計が 30 秒を超えている: ' + total);
+    assert.equal(sleeps.length, 1, '上限を超える前に止まっていない: ' + sleeps.length);
+    assert.equal(calls, 2, '上限を超えても呼び続けている: ' + calls);
+  });
+
+  // ================= fx 35: 取り出しの正常 =================
+  test('fx 35: 取り出しの正常では、監査の後に取り出し、正しい URL・MIME・Authorization で xlsx を返す', () => {
+    gas.call('resetApiReadWindow_');
+    const world = simpleWorld();
+    const zip = xlsxBytes(sheetXml(2, 2), true);
+    const realAudit = gas.context.appendAudit;
+    const realFetch = gas.context.UrlFetchApp.fetch;
+    let auditSeen = false;
+    let fetchSawAudit = false;
+    gas.context.appendAudit = function() {
+      auditSeen = true;
+      return realAudit.apply(this, arguments);
+    };
+    gas.context.UrlFetchApp.fetch = function() {
+      fetchSawAudit = auditSeen;
+      return realFetch.apply(this, arguments);
+    };
+    gas.stubs.setUrlFetchHandler(() => ({code: 200, bytes: zip}));
+    let result;
+    try {
+      result = runCreate(world);
+    } finally {
+      gas.context.appendAudit = realAudit;
+      gas.context.UrlFetchApp.fetch = realFetch;
+      gas.stubs.setUrlFetchHandler(null);
+    }
+    assert.equal(fetchSawAudit, true, '監査の前に取り出している');
+    assert.equal(result.ok, true, '作れていない');
+    assert.equal(result.downloadProblem, null);
+    assert.ok(result.download, 'download が無い');
+    assert.equal(result.download.mimeType, XLSX_MIME);
+    assert.equal(result.download.bytes, zip.length);
+    assert.deepEqual(Buffer.from(result.download.base64, 'base64'), zip);
+    const calls = gas.stubs.getUrlFetchCalls();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, exportUrl(result.exportSpreadsheetId),
+      'URL が違う');
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].headers.Authorization,
+      'Bearer ' + gas.stubs.getFakeOAuthToken(), 'Authorization が違う');
+    assert.equal(calls[0].muteHttpExceptions, true);
+    const logs = downloadLogs();
+    assert.equal(logs.length, 1, '記録が 1 行でない');
+    assert.deepEqual(Object.keys(logs[0]),
+      ['problem', 'bytes', 'rowCheck', 'retries', 'ms']);
+    assert.equal(logs[0].problem, null);
+    assert.equal(logs[0].bytes, zip.length);
+    assert.equal(logs[0].rowCheck, 'OK');
+    assert.equal(logs[0].retries, 0);
+    assert.equal(typeof logs[0].ms, 'number');
+    assert.equal(auditRows().length, 1);
+  });
+
+  // ================= fx 36: 取り出しの失敗 =================
+  test('fx 36: 取り出しに失敗しても ok: true・download: null で、それぞれの downloadProblem・一時ファイルは残る', () => {
+    gas.call('resetApiReadWindow_');
+    function expectFailure(problem, responses, options = {}) {
+      const world = simpleWorld();
+      gas.stubs.setUrlFetchResponses(responses);
+      const result = runCreate(world);
+      assert.equal(result.ok, true, problem + ': 作ることまで失敗にしている');
+      assert.equal(result.created, true);
+      assert.equal(result.download, null, problem + ': download が付いている');
+      assert.equal(result.downloadProblem, problem, problem + ': downloadProblem が違う');
+      assert.ok(gas.stubs.getSpreadsheetIds().indexOf(result.exportSpreadsheetId) >= 0,
+        problem + ': 一時ファイルが消えている');
+      assert.equal(gas.stubs.getDriveRemovedIds().length, 0,
+        problem + ': 一時ファイルを消している');
+      assert.equal(auditRows().length, 1, problem + ': 監査が 1 件でない');
+      const logs = downloadLogs();
+      assert.equal(logs.length, 1, problem + ': 記録が 1 行でない');
+      assert.equal(logs[0].problem, problem);
+      if (options.rowCheck) {
+        assert.equal(logs[0].rowCheck, options.rowCheck,
+          problem + ': rowCheck が違う');
+      }
+      if (options.retries !== undefined) {
+        assert.equal(logs[0].retries, options.retries);
+      }
+      return {world, result, logs};
+    }
+
+    expectFailure('HTTP_ERROR', [{code: 403, body: 'no'}], {rowCheck: 'NONE'});
+    expectFailure('HTTP_ERROR', [{code: 404, body: 'no'}], {rowCheck: 'NONE'});
+    expectFailure('NOT_XLSX', [{code: 200, bytes: [1, 2, 3]}], {rowCheck: 'NONE'});
+    expectFailure('NOT_XLSX', [{code: 200, bytes: []}], {rowCheck: 'NONE'});
+    const big = Buffer.alloc(8 * 1024 * 1024 + 1);
+    big[0] = 0x50;
+    big[1] = 0x4b;
+    expectFailure('TOO_LARGE', [{code: 200, bytes: big}], {rowCheck: 'NONE'});
+
+    const mismatch = xlsxBytes(sheetXml(3, 2), true);
+    expectFailure('ROW_COUNT', [{code: 200, bytes: mismatch}],
+      {rowCheck: 'MISMATCH'});
+    // 空のセル（自己終了）の後の別のセルの <v> と取り違えない。
+    const tricky = '<worksheet><sheetData>' +
+      '<row r="1"><c r="A1"><v>1</v></c></row>' +
+      '<row r="2"><c r="B2" s="1"/></row>' +
+      '<row r="3"><c r="A3"><v>2</v></c></row>' +
+      '</sheetData></worksheet>';
+    expectFailure('ROW_COUNT', [{code: 200, bytes: xlsxBytes(tricky, false)}],
+      {rowCheck: 'MISMATCH'});
+
+    // 500 が続く → TEMPORARY（4 回試す）。
+    expectFailure('TEMPORARY', [
+      {code: 500, body: 'err'}, {code: 500, body: 'err'},
+      {code: 500, body: 'err'}, {code: 500, body: 'err'}
+    ], {rowCheck: 'NONE', retries: 3});
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 4, '500 を 4 回試していない');
+    assert.equal(gas.stubs.getSleepCalls().length, 3);
+
+    // fetch 自体が投げる → 503 と同じくやり直し、最後は TEMPORARY。
+    expectFailure('TEMPORARY', [
+      {throw: true}, {throw: true}, {throw: true}, {throw: true}
+    ], {rowCheck: 'NONE', retries: 3});
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 4);
+
+    // 503 の後で成功すれば取り出せる。
+    const world = simpleWorld();
+    const zip = xlsxBytes(sheetXml(2, 2), true);
+    gas.stubs.setUrlFetchResponses([
+      {code: 503, body: 'err'},
+      {code: 200, bytes: zip}
+    ]);
+    const retried = runCreate(world);
+    assert.equal(retried.ok, true);
+    assert.equal(retried.downloadProblem, null);
+    assert.ok(retried.download, '503 の後の成功で download が無い');
+    assert.equal(retried.download.bytes, zip.length);
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 2);
+    assert.equal(downloadLogs()[0].retries, 1);
+  });
+
+  // ================= fx 37: 行数が読めない =================
+  test('fx 37: unzip が投げる・セルの形が違うときは download を渡し、rowCheck は UNREADABLE', () => {
+    gas.call('resetApiReadWindow_');
+    function expectUnreadable(label, bytes, expectOkRow) {
+      const world = simpleWorld();
+      gas.stubs.setUrlFetchResponses([{code: 200, bytes: bytes}]);
+      const result = runCreate(world);
+      assert.equal(result.ok, true, label + ': 作れていない');
+      assert.equal(result.downloadProblem, null, label + ': 止めている');
+      assert.ok(result.download, label + ': download が渡っていない');
+      assert.deepEqual(Buffer.from(result.download.base64, 'base64'), bytes);
+      const logs = downloadLogs();
+      assert.equal(logs.length, 1);
+      assert.equal(logs[0].problem, null);
+      assert.equal(logs[0].rowCheck, expectOkRow || 'UNREADABLE',
+        label + ': rowCheck が UNREADABLE でない');
+      assert.equal(auditRows().length, 1);
+    }
+    const broken = Buffer.concat([Buffer.from('PK'), Buffer.from('not a zip')]);
+    expectUnreadable('unzip が投げる', broken);
+    const noCells = '<worksheet><sheetData><row r="1">' +
+      '<c><v>1</v></c><c t="inlineStr"><is><t>文字</t></is></c>' +
+      '</row></sheetData></worksheet>';
+    expectUnreadable('セルの形が違う', xlsxBytes(noCells, true));
+
+    // 32 列 × 300 行でも正しい行数を取り、速く終わる（後戻りしない）。
+    const largeXml = sheetXml(300, 32);
+    assert.ok(largeXml.length > 100000);
+    const started = Date.now();
+    const rowResult = gas.call('freeeExportDownloadRowCheck_', [
+      Array.from(xlsxBytes(largeXml, true)), 300
+    ]);
+    assert.equal(rowResult.rowCheck, 'OK', '32 列 × 300 行の行数が合わない');
+    assert.ok(Date.now() - started < 5000, '行数の確かめが遅すぎる');
+  });
+
+  // ================= fx 38: 記録・返事に秘密を出さない =================
+  test('fx 38: 記録と返事に、トークン・ファイルの ID（exportSpreadsheetId を除く）・摘要を出さない', () => {
+    gas.call('resetApiReadWindow_');
+    const secretNote = '架空の秘密摘要XYZ';
+    const world = buildWorld({
+      inputRows: [{txId: 'TX-3801', expense: 1000, description: secretNote}],
+      importRows: [{amount: 1000, debitTax: TAX_10, creditTax: '対象外', note: secretNote}],
+      txs: [{txId: 'TX-3801', amount: 1000}]
+    });
+    const zip = xlsxBytes(sheetXml(2, 2), false);
+    gas.stubs.clearLogs();
+    gas.stubs.setDriveCreateFailures([
+      {message: 'Transient failure ' + secretNote}
+    ]);
+    gas.stubs.setUrlFetchResponses([{code: 200, bytes: zip}]);
+    const result = runCreate(world);
+    assert.equal(result.ok, true);
+    assert.ok(result.download, 'download が無い');
+    const token = gas.stubs.getFakeOAuthToken();
+    const exportId = result.exportSpreadsheetId;
+    const logs = gas.stubs.getLogLines().join('\n');
+    assert.equal(logs.indexOf(token), -1, '記録にトークンが出ている');
+    assert.equal(logs.indexOf(exportId), -1, '記録にファイル ID が出ている');
+    assert.equal(logs.indexOf(world.destinationId), -1, '記録に転記先 ID が出ている');
+    assert.equal(logs.indexOf(secretNote), -1, '記録に摘要・誤りの文が出ている');
+    assert.ok(gas.stubs.getLogLines().some((line) =>
+      line === 'FREEE_EXPORT retry create 1'), 'やり直しの記録が無い');
+    assert.ok(downloadLogs().length === 1, '取り出しの記録が無い');
+
+    const replyText = JSON.stringify(result);
+    assert.equal(replyText.indexOf(token), -1, '返事にトークンが出ている');
+    assert.equal(replyText.indexOf(secretNote), -1, '返事に摘要が出ている');
+    const withoutExportId = plain(result);
+    delete withoutExportId.exportSpreadsheetId;
+    assert.equal(JSON.stringify(withoutExportId).indexOf(exportId), -1,
+      'exportSpreadsheetId 以外にファイル ID が出ている');
   });
 };
