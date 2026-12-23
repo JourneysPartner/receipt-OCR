@@ -137,7 +137,9 @@ var ACCOUNT_STRONG_PHRASES_ = Object.freeze([
 
 金額・用途は見ない。日付のある行、店名に「合計」の無い行（会員値引など）は、今どおり取引として扱う。`exclusionRule` が無い形式は今どおり何も除外しない。
 
-変えてよいファイルに `src/24_Parser_Generic.gs` を足す。`19`・`04`・カード形式マスターは変えない。今ある形式の登録し直しも要らない。
+画面の登録の確かめでは、飛ばした行の理由を「合計の行」と出す（`81_WebAppUi.html` の `formatExcludedReason` に `_totalRow` の 1 行だけ）。
+
+変えてよいファイルに `src/24_Parser_Generic.gs` と、上の 1 行だけの `src/81_WebAppUi.html` を足す。`19`・`04`・カード形式マスターは変えない。今ある形式の登録し直しも要らない。
 
 ### 9.3 安全の条件
 - S7 日付のある行は、店名に「合計」「小計」があっても除外しない（過少計上を作らない）。
@@ -150,6 +152,6 @@ var ACCOUNT_STRONG_PHRASES_ = Object.freeze([
 3. `ttl 3` `合　計`・`小計`・半角空白入りも除外。店名が「合計」を含んでも日付があれば残る。日付が読めない文字の行・店名が空の行・会員値引の形の行（日付が空・店名あり・金額あり）は残る。
 4. `ttl 4` `excludeTotalRows: false` なら残る。形式ごとの規則に当たる行は、その規則の ID のまま。`exclusionRule` が無ければ除外しない。用途の列に文字があっても合計の行は除外。
 5. `ttl 5` 取込の通し: 9.1 の CSV を取り込むと、転記は明細の行だけ、要確認 0、ファイルは要修正にならない。
-6. `ttl 6` 画面の登録の道（`formatDerivedSpec_` で作った形式）で見本を読むと、取引の件数に合計の行が入らない。
+6. `ttl 6` 画面の登録の道（`formatDerivedSpec_` で作った形式）で見本を読むと、取引の件数に合計の行が入らない。`formatExcludedReason('_totalRow')` は「合計の行」。
 
 変異: Z11 決まりを外す／Z12 日付の条件を外す／Z13 `dateBlank` を `dateUnreadable` に変える／Z14 店名でなく行の全部の文字で見る（用途に「合計」とある日付の空の行を ttl 3 に入れて赤にする）／Z15 `excludeTotalRows` を見ない。
