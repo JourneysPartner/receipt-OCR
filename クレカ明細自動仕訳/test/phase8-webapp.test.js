@@ -10491,6 +10491,11 @@ module.exports = ({test, assert, gas}) => {
     const intervals = new Map();
     const intervalDelays = new Map();
     let nextIntervalId = 1;
+    // 保存（`<a download>` の click）と Object URL の記録（reimport U12）。
+    const savedFiles = [];
+    const objectUrls = [];
+    let nextObjectUrlId = 1;
+    const realSetTimeout = setTimeout;
     function advance(ms) {
       nowValue += Number(ms) || 0;
       Array.from(intervals.values()).forEach((fn) => fn());
@@ -10500,7 +10505,7 @@ module.exports = ({test, assert, gas}) => {
         this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null;
         this.listeners = {}; this._text = ''; this.value = ''; this.checked = false;
         this.disabled = false; this.hidden = false; this.className = '';
-        this.dataset = {}; this.attributes = {};
+        this.dataset = {}; this.attributes = {}; this.style = {};
       }
       set textContent(value) {
         this.children.forEach((child) => { child.parentNode = null; });
@@ -10531,6 +10536,17 @@ module.exports = ({test, assert, gas}) => {
       getAttribute(name) { return this.attributes[name] || null; }
       removeAttribute(name) { delete this.attributes[name]; }
       scrollIntoView() { this.scrolled = true; }
+      click() {
+        if (this.tagName === 'A') {
+          const entry = objectUrls.find((item) => item.url === this.href);
+          savedFiles.push({
+            href: this.href, download: this.download, target: this.target,
+            attached: this.parentNode === root,
+            mimeType: entry ? entry.blob.type : null,
+            bytes: entry ? entry.blob.bytes.slice() : null
+          });
+        }
+      }
       showModal() { this.open = true; }
       close() { this.open = false; }
       querySelector(selector) { return find(this, selector)[0] || null; }
@@ -10571,7 +10587,8 @@ module.exports = ({test, assert, gas}) => {
         return ids[id];
       },
       querySelector(selector) { return root.querySelector(selector); },
-      querySelectorAll(selector) { return root.querySelectorAll(selector); }
+      querySelectorAll(selector) { return root.querySelectorAll(selector); },
+      body: root
     };
     const calls = [];
     const pending = [];
@@ -10580,7 +10597,8 @@ module.exports = ({test, assert, gas}) => {
       withFailureHandler(failure) { this.failure = failure; return this; }
     };
     for (const name of ['webAppPreviewReimport', 'webAppReimportFile',
-      'webAppListFolder', 'webAppListDestinations']) {
+      'webAppListFolder', 'webAppListDestinations',
+      'webAppCreateFreeeExport', 'webAppFinalReview']) {
       runner[name] = (...args) => {
         calls.push({name, args});
         const success = runner.success, failure = runner.failure;
@@ -10598,9 +10616,42 @@ module.exports = ({test, assert, gas}) => {
     const source = fs.readFileSync(path.join(__dirname, '..', 'src', '81_WebAppUi.html'), 'utf8');
     const script = /<script>([\s\S]*?)<\/script>/.exec(source)[1].replace(
       '    bootstrap();',
-      '    globalThis.__ui = {state, el, window, renderFiles, formatSetBusy, loadFiles, reimportFileFlow: typeof reimportFileFlow === "function" ? reimportFileFlow : null, reimportConfirm: typeof reimportConfirm === "function" ? reimportConfirm : null};');
+      '    globalThis.__ui = {state, el, window, renderFiles, formatSetBusy, loadFiles, reimportFileFlow: typeof reimportFileFlow === "function" ? reimportFileFlow : null, reimportConfirm: typeof reimportConfirm === "function" ? reimportConfirm : null, loadFinalReview, createFreeeExport, staleFinalReviewForReimport: typeof staleFinalReviewForReimport === "function" ? staleFinalReviewForReimport : null};');
+    class FakeBlob {
+      constructor(parts = [], options = {}) {
+        this.type = options && options.type ? String(options.type) : '';
+        const bytes = [];
+        for (const part of Array.isArray(parts) ? parts : [parts]) {
+          if (typeof part === 'string') {
+            bytes.push(...Buffer.from(part, 'utf8'));
+          } else if (part && typeof part.length === 'number') {
+            for (let index = 0; index < part.length; index += 1) {
+              bytes.push(Number(part[index]) & 0xff);
+            }
+          }
+        }
+        this.bytes = bytes;
+        this.size = bytes.length;
+      }
+    }
+    function fakeAtob(value) {
+      return Buffer.from(String(value), 'base64').toString('binary');
+    }
+    const URL = {
+      createObjectURL(blob) {
+        const url = 'blob:fake-' + (nextObjectUrlId++);
+        objectUrls.push({url, blob});
+        return url;
+      },
+      revokeObjectURL() {}
+    };
     const sandbox = {document, google: {script: {run: runner}}, window: {open() { return {}; }},
-      setTimeout, clearTimeout,
+      setTimeout(fn, delay, ...args) {
+        const handle = realSetTimeout(fn, delay, ...args);
+        if (Number(delay) >= 10000 && handle && typeof handle.unref === 'function') handle.unref();
+        return handle;
+      },
+      clearTimeout,
       setInterval(fn, ms) {
         const id = nextIntervalId++;
         intervals.set(id, fn);
@@ -10608,10 +10659,12 @@ module.exports = ({test, assert, gas}) => {
         return id;
       },
       clearInterval(id) { intervals.delete(id); intervalDelays.delete(id); }, console,
+      atob: fakeAtob, Blob: FakeBlob, URL,
       Date: options.clock === true ? FakeDate : RealDate};
     vm.runInNewContext(script, sandbox);
     return {ui: sandbox.__ui, document, calls, pending, ids, root, Node, runner,
-      intervals, intervalDelays, advance, setNow(ms) { nowValue = Number(ms); }};
+      intervals, intervalDelays, advance, setNow(ms) { nowValue = Number(ms); },
+      savedFiles, objectUrls};
   }
 
   function reimportUiWorld(files, responses = {}) {
@@ -11156,6 +11209,225 @@ module.exports = ({test, assert, gas}) => {
     await uiFlush();
     assert.equal(world.ids['busy-dialog'].open, false);
     assert.equal(world.intervals.size, 0);
+  });
+
+  asyncClientTest('reimport U12: 取り込み直すと最終確認が古くなり、遅れた freee 取込用の返事で保存しない', async () => {
+    const DEST = 'dest-freee-1';
+    const STALE_TEXT = 'ファイルを取り込み直したため、最終確認の結果は古くなりました。' +
+      '「最終確認を表示」を押し直してください。';
+    const FINAL = {
+      destinationSpreadsheetId: DEST,
+      headers: ['利用日', '金額'],
+      amountColumnIndex: 1,
+      incomeColumnIndex: null,
+      rows: [{rowNumber: 5, status: 'COMMITTED', cells: ['2026/11/01', 1100]}],
+      reconciliation: {files: [], totals: {statement: 1100, excluded: 0, corrected: 0,
+        written: 1100, residual: 0, balanced: true}, problems: []}
+    };
+    const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    const savedBytes = Buffer.from('PK\x03\x04架空のxlsxバイト列', 'utf8');
+    const CREATED_DOWNLOADED = {
+      ok: true, created: true, exportSpreadsheetId: 'export-freee-1',
+      fileName: '架空 太郎_20261115-1000_freee取込.xlsx',
+      rows: 3, total: 1100, emptyTaxRows: 0, unbalancedAccepted: false,
+      problemCount: 0, createdAt: '2026-11-15T10:05:00.000Z',
+      destinationSpreadsheetId: DEST,
+      download: {base64: savedBytes.toString('base64'), mimeType: XLSX_MIME,
+        bytes: savedBytes.length},
+      downloadProblem: null
+    };
+    const RUN_OK = {ok: true, fileName: 'A.csv', rowsCleared: 1, reviewsClosed: 0,
+      renameState: 'OK', waitMinutes: 0};
+    function u12World(responses = {}, options = {}) {
+      const world = reimportBrowserWorld(Object.assign({
+        webAppListFolder: () => ({kind: 'FILES', files: []}),
+        webAppListDestinations: () => ({destinations: []}),
+        webAppFinalReview: plain(FINAL),
+        webAppCreateFreeeExport: plain(CREATED_DOWNLOADED),
+        webAppPreviewReimport: () => uiPreview(),
+        webAppReimportFile: () => RUN_OK
+      }, responses), Object.assign({clock: true}, options));
+      const {state} = world.ui;
+      state.customers = [{customerId: 'C001', customerName: '顧客一'}];
+      state.selectedCustomerId = 'C001';
+      state.selectedFolderId = 'card';
+      state.lastCompletedDestinationSpreadsheetId = DEST;
+      state.sessionFileIds = ['file-a'];
+      state.viewGeneration = 1;
+      world.notice = () => world.ids.notice.textContent;
+      return world;
+    }
+    function pendingNamed(world, name) {
+      return world.pending.filter((item) => item.name === name).slice(-1)[0];
+    }
+    function expectStale(world) {
+      assert.equal(world.ui.state.finalReviewedFor, null);
+      assert.equal(world.ui.state.finalLoading, false);
+      assert.equal(world.ids['final-verdict'].textContent, STALE_TEXT);
+      assert.ok(world.ids['final-verdict'].className.indexOf('stale') >= 0,
+        world.ids['final-verdict'].className);
+      assert.equal(world.ids['final-summary'].textContent, STALE_TEXT);
+      assert.ok(world.ids['final-summary'].className.indexOf('stale') >= 0);
+    }
+
+    // (a) 作っている途中に取り込み直す → 遅れた返事で保存しない。
+    {
+      const world = u12World({
+        webAppCreateFreeeExport: {defer: true},
+        webAppReimportFile: {defer: true}
+      });
+      await world.ui.loadFinalReview();
+      await uiFlush();
+      assert.equal(world.ui.state.finalReviewedFor, DEST);
+      const createPromise = world.ui.createFreeeExport(false);
+      await uiFlush();
+      const createRequest = pendingNamed(world, 'webAppCreateFreeeExport');
+      assert.ok(createRequest, '作成を待っていない');
+      const reimportPromise = world.ui.reimportFileFlow(uiFile());
+      await uiFlush();
+      assert.equal(world.ids['reimport-dialog'].open, true);
+      world.ids['reimport-submit'].fire('click');
+      await uiFlush();
+      const runRequest = pendingNamed(world, 'webAppReimportFile');
+      assert.ok(runRequest, '取り込み直しを呼んでいない');
+      expectStale(world);
+      assert.equal(world.ids['freee-download'].hidden, true);
+      createRequest.reply(plain(CREATED_DOWNLOADED));
+      await uiFlush();
+      await createPromise;
+      await uiFlush();
+      assert.equal(world.savedFiles.length, 0, '遅れた作成の返事で保存している');
+      assert.equal(world.ui.state.freeeExport, null);
+      assert.equal(world.ids['freee-download'].hidden, true);
+      assert.equal(world.ids['freee-status'].textContent, '');
+      assert.equal(world.ids['freee-download'].textContent, 'ダウンロード');
+      runRequest.reply(RUN_OK);
+      await uiFlush();
+      await reimportPromise;
+      await uiFlush();
+      expectStale(world);
+    }
+
+    // (b) 作った後に取り込み直す → ［もう一度ダウンロード］は消え、最終確認は古い。
+    // 取り込み直しの返事が失敗でも同じ。
+    {
+      const world = u12World({
+        webAppReimportFile: () => ({ok: false, code: 'CHANGED_SINCE_PREVIEW'})
+      });
+      await world.ui.loadFinalReview();
+      await uiFlush();
+      await world.ui.createFreeeExport(false);
+      await uiFlush();
+      assert.equal(world.savedFiles.length, 1);
+      assert.equal(world.ids['freee-download'].textContent, 'もう一度ダウンロード');
+      assert.equal(world.ids['freee-download'].hidden, false);
+      const reimportPromise = world.ui.reimportFileFlow(uiFile());
+      await uiFlush();
+      world.ids['reimport-submit'].fire('click');
+      await uiFlush();
+      await reimportPromise;
+      await uiFlush();
+      expectStale(world);
+      assert.equal(world.ids['freee-download'].hidden, true);
+      assert.equal(world.ui.state.freeeExport, null);
+      assert.equal(world.savedFiles.length, 1, '取り込み直しで余計に保存している');
+      assert.equal(world.notice(),
+        '確認の後にこのファイルの取引・要確認・転記先の行が変わりました。もう一度押してください。');
+    }
+
+    // (c) 作っている途中に取り込み直しが例外でも、遅れた返事で保存しない。
+    {
+      const world = u12World({
+        webAppCreateFreeeExport: {defer: true},
+        webAppReimportFile: () => new Error('実行が失敗')
+      });
+      await world.ui.loadFinalReview();
+      await uiFlush();
+      const createPromise = world.ui.createFreeeExport(false);
+      await uiFlush();
+      const createRequest = pendingNamed(world, 'webAppCreateFreeeExport');
+      const reimportPromise = world.ui.reimportFileFlow(uiFile());
+      await uiFlush();
+      world.ids['reimport-submit'].fire('click');
+      await uiFlush();
+      await reimportPromise;
+      await uiFlush();
+      expectStale(world);
+      assert.equal(world.ids['freee-download'].hidden, true);
+      assert.equal(world.notice(), '実行が失敗');
+      createRequest.reply(plain(CREATED_DOWNLOADED));
+      await uiFlush();
+      await createPromise;
+      await uiFlush();
+      assert.equal(world.savedFiles.length, 0, '例外の後で遅れた返事を保存している');
+      assert.equal(world.ui.state.freeeExport, null);
+      assert.equal(world.ids['freee-download'].hidden, true);
+    }
+
+    // (d) 最終確認を読んでいる途中に取り込み直す → 遅れた返事を捨て、古い表示にする。
+    // その後に最終確認を押し直せる（finalLoading が false のまま）。
+    {
+      let finalCalls = 0;
+      const world = u12World({
+        webAppFinalReview: () => {
+          finalCalls += 1;
+          return finalCalls === 1 ? {defer: true} : plain(FINAL);
+        }
+      });
+      const finalPromise = world.ui.loadFinalReview();
+      await uiFlush();
+      assert.equal(world.ui.state.finalLoading, true);
+      const firstFinal = pendingNamed(world, 'webAppFinalReview');
+      assert.ok(firstFinal, '最終確認を待っていない');
+      const reimportPromise = world.ui.reimportFileFlow(uiFile());
+      await uiFlush();
+      world.ids['reimport-submit'].fire('click');
+      await uiFlush();
+      await reimportPromise;
+      await uiFlush();
+      expectStale(world);
+      firstFinal.reply(plain(FINAL));
+      await uiFlush();
+      await finalPromise;
+      await uiFlush();
+      assert.equal(world.ui.state.finalReviewedFor, null,
+        '遅れた最終確認の返事を反映している');
+      expectStale(world);
+      await world.ui.loadFinalReview();
+      await uiFlush();
+      assert.equal(finalCalls, 2, '最終確認を押し直せない');
+      assert.equal(world.ui.state.finalReviewedFor, DEST);
+      assert.equal(world.ui.state.finalLoading, false);
+      assert.equal(world.ids['final-verdict'].className.indexOf('stale'), -1);
+    }
+
+    // (e) 確認の窓でやめたときは何も変わらない。
+    {
+      const world = u12World({webAppCreateFreeeExport: {defer: true}});
+      await world.ui.loadFinalReview();
+      await uiFlush();
+      const createPromise = world.ui.createFreeeExport(false);
+      await uiFlush();
+      const createRequest = pendingNamed(world, 'webAppCreateFreeeExport');
+      const reimportPromise = world.ui.reimportFileFlow(uiFile());
+      await uiFlush();
+      assert.equal(world.ids['reimport-dialog'].open, true);
+      world.ids['reimport-cancel'].fire('click');
+      await uiFlush();
+      await reimportPromise;
+      await uiFlush();
+      assert.equal(world.calls.filter((entry) => entry.name === 'webAppReimportFile').length, 0);
+      assert.equal(world.ui.state.finalReviewedFor, DEST);
+      assert.ok(world.ids['final-verdict'].className.indexOf('ok') >= 0);
+      assert.notEqual(world.ids['final-verdict'].textContent, STALE_TEXT);
+      createRequest.reply(plain(CREATED_DOWNLOADED));
+      await uiFlush();
+      await createPromise;
+      await uiFlush();
+      assert.equal(world.savedFiles.length, 1, 'やめたのに保存しなくなっている');
+      assert.equal(world.ids['freee-download'].hidden, false);
+      assert.equal(world.ids['freee-download'].textContent, 'もう一度ダウンロード');
+    }
   });
 
   test('wait 6: IMPORT_CALL には待ちの本数だけを出し、ファイル名・ID・時刻を出さない', () => {

@@ -616,6 +616,36 @@ module.exports = ({test, assert}) => {
       assert.equal(w.ui.state.freeeExport, null, entry.label);
     }
   });
+
+  // fxu 18
+  asyncTest('fxu 18: ROW_COUNT は rowCount の文を横とお知らせに出し、保存せず［ダウンロード］にする', async () => {
+    const rowCountReply = Object.assign(plain(CREATED), {
+      download: null, downloadProblem: 'ROW_COUNT'
+    });
+    const w = world({webAppCreateFreeeExport: rowCountReply});
+    w.ui.renderSelection();
+    await w.openFinal();
+    await w.pressFreee();
+
+    const rowCountText = 'freee 取込用を作りましたが、取り出した Excel の行数が合わなかったので、' +
+      '自動では渡しませんでした。［ダウンロード］を押して開き、データが 3 行あるか確かめてから ' +
+      'freee に取り込んでください。';
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.openedWindows.length, 0);
+    assert.equal(w.ids.notice.children[0].textContent, rowCountText);
+    assert.equal(w.ids.notice.className.indexOf('warning') >= 0, true);
+    assert.equal(w.ids['freee-status'].textContent,
+      rowCountText + '税区分が空の行が 1 行あります（freee が勘定科目の税区分を使います）。');
+    assert.equal(w.ids['freee-download'].textContent, 'ダウンロード');
+    assert.equal(w.ids['freee-download'].hidden, false);
+    const exported = plain(w.ui.state.freeeExport);
+    assert.equal(exported.file, undefined, 'ROW_COUNT なのに中身を持っている');
+    assert.deepEqual(Object.keys(exported).sort(),
+      ['createdAtMs', 'destinationId', 'exportSpreadsheetId', 'rows']);
+    w.ids['freee-download'].fire('click');
+    assert.equal(w.savedFiles.length, 0);
+    assert.equal(w.openedWindows.length, 1);
+  });
 };
 
 if (require.main === module) {

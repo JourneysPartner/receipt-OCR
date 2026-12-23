@@ -1095,6 +1095,10 @@
         },
         downloadAgain: 'もう一度ダウンロード',
         download: 'ダウンロード',
+        rowCount: function(rows) {
+          return 'freee 取込用を作りましたが、取り出した Excel の行数が合わなかったので、自動では渡しませんでした。' +
+            '［ダウンロード］を押して開き、データが ' + rows + ' 行あるか確かめてから freee に取り込んでください。';
+        },
         connection: '通信が途切れました。1〜2 分待ってから、もう一度［freee 取込用 Excel を作る］を押してください。',
         confirmTitle: 'freee 取込用 Excel',
         confirmText: function(problemCount) {
@@ -5042,6 +5046,27 @@
         '要確認を確定したため、最終確認の結果は古くなりました。「最終確認を表示」を押し直してください。');
     }
 
+    /**
+     * 取り込み直しを実行する直前に呼ぶ（仕様 §7.4）。
+     * 転記先の行が消えるため、最終確認と freee 取込用（作っている途中の返事も）を
+     * 古くして捨てる。返事の成否によらず戻さない。
+     */
+    function staleFinalReviewForReimport() {
+      var wasShown = Boolean(state.finalReviewedFor) || state.finalLoading === true;
+      state.finalRequest += 1;
+      state.finalLoading = false;
+      state.finalReviewedFor = null;
+      resetFreeeExport();
+      if (wasShown) {
+        el['final-verdict'].className = 'final-verdict stale';
+        el['final-verdict'].textContent =
+          'ファイルを取り込み直したため、最終確認の結果は古くなりました。「最終確認を表示」を押し直してください。';
+        showFinalSummary('stale',
+          'ファイルを取り込み直したため、最終確認の結果は古くなりました。「最終確認を表示」を押し直してください。');
+      }
+      updateActionButtons();
+    }
+
     function collectSessionFiles(fileResults) {
       (Array.isArray(fileResults) ? fileResults : []).forEach(function(file) {
         var id = file && file.fileId ? String(file.fileId) : '';
@@ -5331,6 +5356,10 @@
             mimeType: download.mimeType, fileName: result.fileName};
           status = TEXT.freee.autoDownloaded(rows);
           el['freee-download'].textContent = TEXT.freee.downloadAgain;
+        } else if (result.downloadProblem === 'ROW_COUNT') {
+          status = TEXT.freee.rowCount(rows);
+          showNotice(status, 'warning');
+          el['freee-download'].textContent = TEXT.freee.download;
         } else {
           status = TEXT.freee.created(rows);
           el['freee-download'].textContent = TEXT.freee.download;
@@ -6609,6 +6638,7 @@
       }
       var result;
       try {
+        staleFinalReviewForReimport();
         result = await gasCall('webAppReimportFile', [state.selectedCustomerId,
           state.selectedFolderId, file.fileId,
           {token: preview.token, notImportedToFreee: answer.notImportedToFreee === true}]);

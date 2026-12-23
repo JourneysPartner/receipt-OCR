@@ -77,6 +77,7 @@ const FREEE_EXPORT_MAX_CLEANUP_FILES_ = 20;
 const FREEE_EXPORT_CLEANUP_PAGES_ = 5;
 const FREEE_EXPORT_STALE_MS_ = 60 * 60 * 1000;
 const FREEE_EXPORT_RETRY_BUDGET_MS_ = 30000;
+const FREEE_EXPORT_RETRY_DEADLINE_MS_ = 4 * 60 * 1000;
 const FREEE_EXPORT_RETRY_MAX_ATTEMPTS_ = 4;
 const FREEE_EXPORT_MAX_DOWNLOAD_BYTES_ = 8 * 1024 * 1024;
 const FREEE_EXPORT_XLSX_MIME_ =
@@ -238,6 +239,10 @@ function freeeTransientError_(error) {
     'empty response',
     'server error occurred',
     'rate limit exceeded',
+    'timed out while accessing',
+    'currently unavailable',
+    'service error',
+    'サービスエラー',
     'サーバー エラーが発生',
     'サーバーエラーが発生',
     '接続できなくなりました'
@@ -255,13 +260,17 @@ function freeeTransientError_(error) {
  * 待ちは合計 30 秒まで。
  */
 function freeeWithRetry_(retry, label, fn) {
-  var budget = retry || {sleptMs: 0, count: 0};
+  var budget = retry || {sleptMs: 0, count: 0, startedAt: Date.now()};
   for (var attempt = 1; attempt <= FREEE_EXPORT_RETRY_MAX_ATTEMPTS_; attempt += 1) {
     try {
       return fn();
     } catch (error) {
       if (!freeeTransientError_(error) ||
           attempt === FREEE_EXPORT_RETRY_MAX_ATTEMPTS_) {
+        throw error;
+      }
+      if (typeof budget.startedAt === 'number' &&
+          Date.now() - budget.startedAt > FREEE_EXPORT_RETRY_DEADLINE_MS_) {
         throw error;
       }
       var wait = computeBackoffMs(attempt);
@@ -277,6 +286,7 @@ function freeeWithRetry_(retry, label, fn) {
 
 /** 一時的な失敗で、監査や転記シートを変えずに止まれるときの戻り値（§5.5）。 */
 function freeeTemporaryStop_(error, destinationId) {
+  if (error && error.freeeAuditFailure === true) return null;
   if (!freeeTransientError_(error)) return null;
   if (isSheetsQuotaError_(error)) return null;
   Logger.log('FREEE_EXPORT temporary failure');
@@ -346,6 +356,9 @@ function freeeExportDownloadRowCheck_(bytes, expectedRowCount) {
     xml = null;
   }
   if (!xml) return {rowCheck: 'UNREADABLE', problem: null};
+  if (/<sheetData[\s/>]/.test(xml) && !/<c(?=[\s/>])/.test(xml)) {
+    return {rowCheck: 'MISMATCH', problem: 'ROW_COUNT'};
+  }
   var maxRow = 0;
   try {
     maxRow = freeeExportDownloadMaxRow_(xml);
@@ -361,6 +374,10 @@ function freeeExportDownloadRowCheck_(bytes, expectedRowCount) {
 
 /** 取り出しの本体（§5.4）。投げたときは呼出し側で UNEXPECTED にする。 */
 function freeeExportDownloadRun_(exportFileId, expectedRowCount, retry, state) {
+  if (retry && typeof retry.startedAt === 'number' &&
+      Date.now() - retry.startedAt > FREEE_EXPORT_RETRY_DEADLINE_MS_) {
+    return {download: null, problem: 'TIME_BUDGET'};
+  }
   var url = 'https://www.googleapis.com/drive/v3/files/' +
     encodeURIComponent(String(exportFileId)) + '/export?mimeType=' +
     encodeURIComponent(FREEE_EXPORT_XLSX_MIME_);
@@ -386,6 +403,20 @@ function freeeExportDownloadRun_(exportFileId, expectedRowCount, retry, state) {
         var httpFailure = new Error('export failed');
         httpFailure.code = code;
         throw httpFailure;
+      }
+      if (code === 403) {
+        var body = '';
+        try {
+          body = fetched && typeof fetched.getContentText === 'function' ?
+            String(fetched.getContentText() || '') : '';
+        } catch (ignored) {
+          body = '';
+        }
+        if (/rateLimitExceeded/i.test(body)) {
+          var rateFailure = new Error('export failed');
+          rateFailure.code = 429;
+          throw rateFailure;
+        }
       }
       return fetched;
     });
@@ -457,7 +488,7 @@ function freeeExportDownload_(exportFileId, expectedRowCount, retry) {
  * 転記シートを 1 回だけ読む（§3.3）。
  * 429・500・503 は `destinationRangeValues_` と同じく 3 回まで待って再試行する。
  */
-function freeeReadDestination_(destinationId, inputSheetName, headerRow, lastColumn) {
+function freeeReadDestination_(destinationId, inputSheetName, headerRow, lastColumn, retry) {
   var ranges = [
     quoteSheetName_(FREEE_IMPORT_SHEET_NAME_) + '!A1:AF',
     quoteSheetName_(inputSheetName) + '!B1',
@@ -478,12 +509,22 @@ function freeeReadDestination_(destinationId, inputSheetName, headerRow, lastCol
     } catch (error) {
       var status = Number(error && (error.code || error.status));
       var transientFailure = status === 429 || status === 500 || status === 503 ||
-        /(?:429|500|503)/.test(String(error && error.message)) ||
+        /(?:^|\D)(?:429|500|503)(?:\D|$)/.test(String(error && error.message)) ||
         freeeTransientError_(error);
       if (isSheetsQuotaError_(error)) noteSheetsQuotaExceeded_();
       if (!transientFailure) throw error;
       if (attempt === 3) throw makeCatalogError_('TRANSIENT_SHEETS_ERROR', error.message);
-      Utilities.sleep(computeBackoffMs(attempt));
+      var wait = computeBackoffMs(attempt);
+      if (retry && typeof retry.startedAt === 'number' &&
+          Date.now() - retry.startedAt > FREEE_EXPORT_RETRY_DEADLINE_MS_) {
+        throw makeCatalogError_('TRANSIENT_SHEETS_ERROR', error.message);
+      }
+      var slept = retry && typeof retry.sleptMs === 'number' ? retry.sleptMs : 0;
+      if (retry && slept + wait > FREEE_EXPORT_RETRY_BUDGET_MS_) {
+        throw makeCatalogError_('TRANSIENT_SHEETS_ERROR', error.message);
+      }
+      Utilities.sleep(wait);
+      if (retry) retry.sleptMs = slept + wait;
     }
   }
   return [[], [], []];
@@ -761,13 +802,13 @@ function freeeVerifyWritten_(fileId, expectedRows) {
  * @return {!Object} §3.9 の止めの値、または §3.13 のできた値
  */
 function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) {
+  var retry = {sleptMs: 0, count: 0, startedAt: Date.now()};
   var workFolderId = String(SETTINGS.PARALLEL_WORK_FOLDER_ID || '').trim();
   if (!workFolderId) return freeePreconditionStop_('WORK_FOLDER_MISSING', destinationId);
 
   var mapping = customer.columnMapping || {};
   if (!mapping.L) return freeePreconditionStop_('TEMPLATE_UNSUPPORTED', destinationId);
 
-  var retry = {sleptMs: 0, count: 0};
   var opened = freeeWithRetry_(retry, 'open', function() {
     var spreadsheet = SpreadsheetApp.openById(destinationId);
     return {
@@ -782,7 +823,7 @@ function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) 
   var headerRow = Number(customer.headerRow);
   var lastColumn = Number(customer.rowScanLastColumn);
   var inputSheetName = String(customer.destinationSheetName);
-  var read = freeeReadDestination_(destinationId, inputSheetName, headerRow, lastColumn);
+  var read = freeeReadDestination_(destinationId, inputSheetName, headerRow, lastColumn, retry);
   var importValues = read[0];
   var cardName = read[1] && read[1][0] !== undefined ? read[1][0] : '';
   var inputValues = read[2];
@@ -1032,22 +1073,34 @@ function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) 
         }
       });
       var unbalancedAccepted = acceptUnbalanced === true && unbalanced;
-      appendAudit({
-        type: 'FREEE_EXPORT',
-        actor: activeUserEmail_(),
-        targetType: 'DESTINATION',
-        targetId: String(destinationId),
-        customerId: String(customer.customerId),
-        after: {
-          exportFileId: exportFileId,
-          rows: dataRows.length,
-          total: total,
-          emptyTaxRows: emptyTaxRows,
-          unbalancedAccepted: unbalancedAccepted,
-          problemCount: (reconciliation.problems || []).length
-        },
-        reason: 'FREEE_EXPORT'
-      });
+      try {
+        appendAudit({
+          type: 'FREEE_EXPORT',
+          actor: activeUserEmail_(),
+          targetType: 'DESTINATION',
+          targetId: String(destinationId),
+          customerId: String(customer.customerId),
+          after: {
+            exportFileId: exportFileId,
+            rows: dataRows.length,
+            total: total,
+            emptyTaxRows: emptyTaxRows,
+            unbalancedAccepted: unbalancedAccepted,
+            problemCount: (reconciliation.problems || []).length
+          },
+          reason: 'FREEE_EXPORT'
+        });
+      } catch (auditError) {
+        try {
+          if (auditError &&
+              (typeof auditError === 'object' || typeof auditError === 'function')) {
+            auditError.freeeAuditFailure = true;
+          }
+        } catch (ignored) {
+          // 印を付けられなくても、監査の失敗としてそのまま投げる。
+        }
+        throw auditError;
+      }
 
       // 監査の後で取り出す（§5.4）。取り出しは例外を投げず、失敗しても
       // 一時ファイルを消さず、作れたこと（ok: true）を変えない。

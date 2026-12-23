@@ -1701,6 +1701,32 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(retried.download.bytes, zip.length);
     assert.equal(gas.stubs.getUrlFetchCalls().length, 2);
     assert.equal(downloadLogs()[0].retries, 1);
+
+    // 空のシート（セルが 1 つも無い）は ROW_COUNT（UNREADABLE で通さない）。
+    expectFailure('ROW_COUNT',
+      [{code: 200, bytes: xlsxBytes('<worksheet><sheetData/></worksheet>', true)}],
+      {rowCheck: 'MISMATCH'});
+    expectFailure('ROW_COUNT', [{code: 200, bytes: xlsxBytes(
+      '<worksheet><sheetData><row r="1"/><row r="2"></row></sheetData></worksheet>',
+      true)}], {rowCheck: 'MISMATCH'});
+    expectFailure('ROW_COUNT', [{code: 200, bytes: xlsxBytes(
+      '<worksheet><cols><col min="1" max="1" width="20"/></cols><sheetData/></worksheet>',
+      true)}], {rowCheck: 'MISMATCH'});
+
+    // 403 で本文に rateLimitExceeded があればやり直す。
+    const rateWorld = simpleWorld();
+    const rateZip = xlsxBytes(sheetXml(2, 2), true);
+    gas.stubs.setUrlFetchResponses([
+      {code: 403, body: '{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}'},
+      {code: 200, bytes: rateZip}
+    ]);
+    const rateResult = runCreate(rateWorld);
+    assert.equal(rateResult.ok, true, '403 rateLimitExceeded の後に成功していない');
+    assert.equal(rateResult.downloadProblem, null);
+    assert.ok(rateResult.download, 'rate limit の後の成功で download が無い');
+    assert.equal(gas.stubs.getUrlFetchCalls().length, 2,
+      '403 rateLimitExceeded をやり直していない');
+    assert.equal(downloadLogs()[0].retries, 1);
   });
 
   // ================= fx 37: 行数が読めない =================
@@ -1775,5 +1801,178 @@ module.exports = ({test, assert, gas}) => {
     delete withoutExportId.exportSpreadsheetId;
     assert.equal(JSON.stringify(withoutExportId).indexOf(exportId), -1,
       'exportSpreadsheetId 以外にファイル ID が出ている');
+  });
+
+  // ================= fx 39: 監査の失敗は画面の入口でも一時的な失敗にしない =================
+  test('fx 39: 監査が一時的に見える文で投げても、画面の入口から GOOGLE_TEMPORARY にしない', () => {
+    gas.call('resetApiReadWindow_');
+    const world = simpleWorld();
+    const before = gas.stubs.getSpreadsheetIds().slice().sort();
+    const auditError = new Error('Transient failure while auditing');
+    const realAudit = gas.context.appendAudit;
+    gas.context.appendAudit = function() { throw auditError; };
+    let thrown;
+    try {
+      thrown = caught(() => gas.call('webAppCreateFreeeExport',
+        [CUSTOMER_ID, world.destinationId, world.fileIds, {}]));
+    } finally {
+      gas.context.appendAudit = realAudit;
+    }
+    assert.ok(thrown, '監査の失敗で例外が出ていない');
+    assert.notEqual(thrown.name, 'GOOGLE_TEMPORARY');
+    assert.notEqual(thrown.code, 'GOOGLE_TEMPORARY');
+    assert.equal(String(thrown.message).indexOf('Google 側の一時的な不具合'), -1,
+      '監査の失敗を GOOGLE_TEMPORARY にしている');
+    assert.ok(String(thrown.message).indexOf('Transient failure while auditing') >= 0,
+      String(thrown.message));
+    assert.equal(gas.stubs.getSleepCalls().length, 0, '監査をやり直している');
+    assert.equal(gas.stubs.getDriveRemovedIds().length, 1, '一時ファイルを消していない');
+    assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before);
+    assert.equal(auditRows().length, 0);
+  });
+
+  // ================= fx 40: 4 分の上限と 2 か所の失敗の合計 =================
+  test('fx 40: 2 か所以上が失敗しても待ちは 30 秒以内、4 分を過ぎたらやり直さず取り出しもしない', () => {
+    gas.call('resetApiReadWindow_');
+    const realDateNow = Date.now;
+    let offset = 0;
+    gas.evaluate('globalThis.__savedTestRandom = Math.random;' +
+      'Math.random = function() { return 0; };');
+    try {
+      // 読取で 1 回（9000）＋ create で 1 回（9000）待ち、2 回目の create は
+      // 18000 を足すと予算を超えるので待たずに投げる。
+      let world = simpleWorld();
+      gas.evaluate('SETTINGS.RETRY_BASE_BACKOFF_MS = 9000;');
+      const realBatchGet = gas.context.Sheets.Spreadsheets.Values.batchGet;
+      let destinationReads = 0;
+      gas.context.Sheets.Spreadsheets.Values.batchGet = function(spreadsheetId, request) {
+        if (String(spreadsheetId) === String(world.destinationId)) {
+          destinationReads += 1;
+          if (destinationReads === 1) throw transient('Transient failure');
+        }
+        return realBatchGet.call(this, spreadsheetId, request);
+      };
+      gas.stubs.setDriveCreateFailures([
+        {message: 'Transient failure'}, {message: 'Transient failure'}
+      ]);
+      let result;
+      try {
+        result = runCreate(world);
+      } finally {
+        gas.context.Sheets.Spreadsheets.Values.batchGet = realBatchGet;
+      }
+      expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+      const sleeps = gas.stubs.getSleepCalls();
+      const total = sleeps.reduce((sum, value) => sum + value, 0);
+      assert.ok(total <= 30000, '待ちの合計が 30 秒を超えている: ' + total);
+      assert.deepEqual(sleeps, [9000, 9000],
+        '読取と create で待ちの予算を共有していない: ' + JSON.stringify(sleeps));
+      assert.equal(destinationReads, 2, '読取の回数が変わっている');
+      assert.equal(auditRows().length, 0);
+      assert.equal(gas.stubs.getDriveCreateCount(), 0);
+
+      // 4 分を過ぎた retry はやり直さない。
+      world = simpleWorld();
+      const noRetry = gas.evaluate("(function() {" +
+        "var calls = 0;" +
+        "var retry = {sleptMs: 0, count: 0, startedAt: Date.now() - 4 * 60 * 1000 - 1};" +
+        "try { freeeWithRetry_(retry, 'create', function() {" +
+        "  calls += 1; throw new Error('Transient failure'); });" +
+        "  return {calls: calls, threw: null};" +
+        "} catch (error) { return {calls: calls, threw: String(error.message)}; }" +
+        "})()");
+      assert.equal(noRetry.calls, 1, '4 分を過ぎてもやり直している');
+      assert.equal(noRetry.threw, 'Transient failure');
+      assert.equal(gas.stubs.getSleepCalls().length, 0);
+
+      Date.now = function() { return realDateNow() + offset; };
+
+      // 4 分を過ぎてから create が一時的に失敗したら、やり直さない。
+      world = simpleWorld();
+      offset = 0;
+      gas.stubs.setDriveCreateFailures([{message: 'Transient failure'}]);
+      const realCreate = gas.context.Drive.Files.create;
+      let createCalls = 0;
+      gas.context.Drive.Files.create = function() {
+        createCalls += 1;
+        offset = 5 * 60 * 1000;
+        return realCreate.apply(this, arguments);
+      };
+      try {
+        result = runCreate(world);
+      } finally {
+        gas.context.Drive.Files.create = realCreate;
+      }
+      expectStop(result, 'GOOGLE_TEMPORARY', 'TEMPORARY');
+      assert.equal(createCalls, 1, '4 分を過ぎた後にやり直している');
+      assert.equal(gas.stubs.getSleepCalls().length, 0);
+      assert.equal(auditRows().length, 0);
+
+      // 4 分を過ぎたら取り出しを始めない（ok: true のまま TIME_BUDGET）。
+      world = simpleWorld();
+      offset = 0;
+      const zip = xlsxBytes(sheetXml(2, 2), true);
+      gas.stubs.setUrlFetchResponses([{code: 200, bytes: zip}]);
+      const realAudit = gas.context.appendAudit;
+      gas.context.appendAudit = function() {
+        const output = realAudit.apply(this, arguments);
+        offset = 5 * 60 * 1000;
+        return output;
+      };
+      try {
+        result = runCreate(world);
+      } finally {
+        gas.context.appendAudit = realAudit;
+      }
+      assert.equal(result.ok, true, '作ることまで失敗にしている');
+      assert.equal(result.download, null);
+      assert.equal(result.downloadProblem, 'TIME_BUDGET');
+      assert.equal(gas.stubs.getUrlFetchCalls().length, 0,
+        '4 分を過ぎても取り出しを始めている');
+      const logs = downloadLogs();
+      assert.equal(logs.length, 1);
+      assert.equal(logs[0].problem, 'TIME_BUDGET');
+      assert.equal(logs[0].rowCheck, 'NONE');
+    } finally {
+      Date.now = realDateNow;
+      gas.evaluate('Math.random = globalThis.__savedTestRandom;' +
+        'delete globalThis.__savedTestRandom;');
+    }
+  });
+
+  // ================= fx 41: 数字の取り違えと足した文 =================
+  test('fx 41: 「Max rows: 1500」はやり直さず、5.1 に足した文は当たる', () => {
+    const classify = (expr) => gas.call('freeeTransientError_', [gas.evaluate(expr)]);
+    assert.equal(classify("new Error('Max rows: 1500')"), false,
+      '1500 を 500 と取り違えている');
+    assert.equal(classify("new Error('Request timed out while accessing document')"), true);
+    assert.equal(classify("new Error('The service is currently unavailable')"), true);
+    assert.equal(classify("new Error('Service error: please retry')"), true);
+    assert.equal(classify("new Error('サービスエラーが発生しました')"), true);
+    assert.equal(classify("new Error('Service Sheets failed while accessing document')"), true);
+
+    gas.call('resetApiReadWindow_');
+    const world = simpleWorld();
+    const realBatchGet = gas.context.Sheets.Spreadsheets.Values.batchGet;
+    let reads = 0;
+    gas.context.Sheets.Spreadsheets.Values.batchGet = function(spreadsheetId, request) {
+      if (String(spreadsheetId) === String(world.destinationId)) {
+        reads += 1;
+        throw new Error('Max rows: 1500');
+      }
+      return realBatchGet.call(this, spreadsheetId, request);
+    };
+    let thrown;
+    try {
+      thrown = caught(() => runCreate(world));
+    } finally {
+      gas.context.Sheets.Spreadsheets.Values.batchGet = realBatchGet;
+    }
+    assert.ok(thrown, '読取の失敗で例外が出ていない');
+    assert.ok(String(thrown.message).indexOf('Max rows: 1500') >= 0, String(thrown.message));
+    assert.equal(String(thrown.message).indexOf('Google 側の一時的な不具合'), -1,
+      '一時的な失敗にしている');
+    assert.equal(reads, 1, '「1500」を 500 と取り違えてやり直している');
+    assert.equal(gas.stubs.getSleepCalls().length, 0);
   });
 };
