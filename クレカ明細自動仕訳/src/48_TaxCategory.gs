@@ -110,8 +110,8 @@ const TAX_RATE_PERIODS_ = Object.freeze([
   Object.freeze({rate: 'REDUCED', suffix: '8%（軽）', from: '2019-10-01', to: '2027-03-31'})
 ]);
 
-/** 軽減 8% の言葉（§3.3。利用者の決定 2026-11-18）。 */
-const TAX_REDUCED_WORDS_ = Object.freeze(['食品', '食材', '食料品', '食料', 'サプリ']);
+/** 軽減 8% の言葉（§3.3。利用者の決定 2026-11-18・仕様 1.0 §5.1）。 */
+const TAX_REDUCED_WORDS_ = Object.freeze(['食品', '食材', '食料品', '食料', 'サプリ', '菓子']);
 
 /** 軽減にしない言葉（§3.3）。 */
 const TAX_REDUCED_EXCLUDE_WORDS_ = Object.freeze([
@@ -120,6 +120,19 @@ const TAX_REDUCED_EXCLUDE_WORDS_ = Object.freeze([
 
 /** G を決めない言葉（§3.3。課対仕入の行だけに当てる）。 */
 const TAX_UNDECIDED_WORDS_ = Object.freeze(['消費税', 'リボ', '分割']);
+
+/** 軽減にしない科目のコード（仕様 1.0 §5.2。サービス・役務の科目）。 */
+const TAX_STANDARD_ONLY_CODES_ = Object.freeze([
+  841, 842, 843, 846, 848, 849, 851, 854, 857, 858, 863, 864, 866
+]);
+
+/** 年会費の消費税を G を決めない言葉にしないための言葉（仕様 1.0 §5.3）。 */
+const TAX_ANNUAL_FEE_WORDS_ = Object.freeze(['年会費']);
+
+/** 役所の証明書（仕様 1.0 §5.4。コード 853 で非課仕入）。 */
+const TAX_NON_TAXABLE_WORDS_ = Object.freeze([
+  '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
+]);
 
 /** 少額特例（§3.4。税込 1 万円未満。絶対値で見る）。 */
 const TAX_SMALL_AMOUNT_ = Object.freeze({
@@ -468,15 +481,29 @@ function resolveTaxCategory_(input, tables) {
   // 4. 表に無いコード。
   var rule = taxAccountRule_(code);
   if (!rule) return taxUndecided_('ACCOUNT_NOT_IN_TABLE');
-  // 5. 対象外・非課仕入は、日付・金額・言葉・印を見ない。
-  if (rule.kind !== TAX_KIND_.PURCHASE) return taxDecided_(rule.kind, null);
-
-  // 6. 課対仕入。
+  // 5. 対象外・非課仕入は、日付・金額・言葉・印を見ない。ただし 853 の
+  // 役所の証明書は非課仕入にする（仕様 1.0 §5.4）。
   var purpose = source.purpose === null || source.purpose === undefined ?
     '' : String(source.purpose);
-  if (taxWordsMatch_(purpose, TAX_UNDECIDED_WORDS_)) return taxUndecided_('UNDECIDED_WORD');
-  var reduced = taxWordsMatch_(purpose, TAX_REDUCED_WORDS_);
-  var excluded = taxWordsMatch_(purpose, TAX_REDUCED_EXCLUDE_WORDS_);
+  if (rule.kind !== TAX_KIND_.PURCHASE) {
+    if (code === 853 && taxWordsMatch_(purpose, TAX_NON_TAXABLE_WORDS_)) {
+      return taxDecided_(TAX_KIND_.NON_TAXABLE, null);
+    }
+    return taxDecided_(rule.kind, null);
+  }
+
+  // 6. 課対仕入。
+  var undecidedWords = TAX_UNDECIDED_WORDS_;
+  if (taxWordsMatch_(purpose, TAX_ANNUAL_FEE_WORDS_)) {
+    // 年会費の消費税だけは、G を決めない言葉にしない（仕様 1.0 §5.3）。
+    undecidedWords = TAX_UNDECIDED_WORDS_.filter(function(word) {
+      return usageWordKey_(word) !== '消費税';
+    });
+  }
+  if (taxWordsMatch_(purpose, undecidedWords)) return taxUndecided_('UNDECIDED_WORD');
+  var standardOnly = TAX_STANDARD_ONLY_CODES_.indexOf(code) >= 0;
+  var reduced = !standardOnly && taxWordsMatch_(purpose, TAX_REDUCED_WORDS_);
+  var excluded = !standardOnly && taxWordsMatch_(purpose, TAX_REDUCED_EXCLUDE_WORDS_);
   if (reduced && excluded) return taxUndecided_('FOOD_AMBIGUOUS');
   var date = taxDateValue_(source.date);
   if (date === null) return taxUndecided_('DATE_INVALID');

@@ -78,8 +78,19 @@ var ACCOUNT_YIELD_TO_PURCHASE_WORDS_ = Object.freeze([
 /** 仕入高のコード。 */
 var ACCOUNT_PURCHASE_CODE_ = 712;
 
+/**
+ * 用件の言い方（仕様 1.0 §4）。この区間にある言葉は、前に出る「仕入れ」
+ * 「携帯」などより優先する。凍結した読み取り専用の一覧である。
+ */
+var ACCOUNT_STRONG_PHRASES_ = Object.freeze([
+  '高速代', '高速料金', '高速道路', '有料道路', 'ETC代', 'ETC料金',
+  '駐車代', '駐車料', '駐車場代', 'パーキング代', 'タクシー代', '電車代', '新幹線代',
+  '航空券', '交通費', '宿泊費', '宿泊代', 'ホテル代', 'ガソリン代',
+  '事務手数料', '発送代', '発送費', '発送料'
+]);
+
 var ACCOUNT_SEED_WORDS_ = Object.freeze([
-  // 共通・優先なし（67 行）
+  // 共通・優先なし（86 行）
   {word: '仕入', code: 712, category: '共通', priority: false},
   {word: '仕入代', code: 712, category: '共通', priority: false},
   {word: '商品代', code: 712, category: '共通', priority: false},
@@ -147,6 +158,25 @@ var ACCOUNT_SEED_WORDS_ = Object.freeze([
   {word: '燃料', code: 851, category: '共通', priority: false},
   {word: '給油', code: 851, category: '共通', priority: false},
   {word: '梱包', code: 852, category: '共通', priority: false},
+  {word: '事務手数料', code: 869, category: '共通', priority: false},
+  {word: '大会参加', code: 869, category: '共通', priority: false},
+  {word: '大会に必要', code: 869, category: '共通', priority: false},
+  {word: '大会費', code: 869, category: '共通', priority: false},
+  {word: '大会エントリー', code: 869, category: '共通', priority: false},
+  {word: 'オンラインサロン', code: 864, category: '共通', priority: false},
+  {word: 'オンランサロン', code: 864, category: '共通', priority: false},
+  {word: 'コワーキング', code: 846, category: '共通', priority: false},
+  {word: 'コーワーキング', code: 846, category: '共通', priority: false},
+  {word: '発送代', code: 854, category: '共通', priority: false},
+  {word: '発送費', code: 854, category: '共通', priority: false},
+  {word: '発送料', code: 854, category: '共通', priority: false},
+  {word: '住民票', code: 853, category: '共通', priority: false},
+  {word: '印鑑証明', code: 853, category: '共通', priority: false},
+  {word: '印鑑登録証明', code: 853, category: '共通', priority: false},
+  {word: '戸籍', code: 853, category: '共通', priority: false},
+  {word: '納税証明', code: 853, category: '共通', priority: false},
+  {word: '課税証明', code: 853, category: '共通', priority: false},
+  {word: '所得証明', code: 853, category: '共通', priority: false},
   // 個人だけ・優先（16 行）
   {word: '私用', code: 294, category: '個人だけ', priority: true},
   {word: '私的', code: 294, category: '個人だけ', priority: true},

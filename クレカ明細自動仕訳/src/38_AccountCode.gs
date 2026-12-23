@@ -529,6 +529,52 @@ function appendAccountListEntries_(customer, fileId, leaseId, entries) {
 }
 
 /**
+ * 用件の言い方（`ACCOUNT_STRONG_PHRASES_`）の区間の中に丸ごと入る当たりを
+ * 選ぶ（仕様 1.0 §4.1。純粋な関数）。
+ *
+ * @param {string} key `usageWordKey_` の後の用途
+ * @param {!Array<{row:!Object, position:number}>} hits 辞書の言葉の当たり
+ * @return {!Array<{row:!Object, position:number}>} 区間の中の一番前。無ければ空
+ */
+function accountStrongHits_(key, hits) {
+  if (!key) return [];
+  var spans = [];
+  (ACCOUNT_STRONG_PHRASES_ || []).forEach(function(phrase) {
+    var phraseKey = usageWordKey_(phrase);
+    if (!phraseKey) return;
+    var from = 0;
+    while (from <= key.length - phraseKey.length) {
+      var at = key.indexOf(phraseKey, from);
+      if (at < 0) break;
+      var to = at + phraseKey.length;
+      var next = key.charAt(to);
+      // 直後が「込」「行」なら別の用件（発送代込・発送代行）。
+      if (next !== '込' && next !== '行') spans.push({from: at, to: to});
+      from = at + 1;
+    }
+  });
+  if (!spans.length) return [];
+  var selected = [];
+  (hits || []).forEach(function(hit) {
+    if (!hit || !hit.row || hit.row.priority === true) return;
+    var wordKey = hit.row.key;
+    if (!wordKey) return;
+    var position = -1;
+    spans.forEach(function(span) {
+      var from = span.from;
+      while (from <= span.to - wordKey.length) {
+        var at = key.indexOf(wordKey, from);
+        if (at < 0 || at + wordKey.length > span.to) break;
+        if (position < 0 || at < position) position = at;
+        from = at + 1;
+      }
+    });
+    if (position >= 0) selected.push({row: hit.row, position: position});
+  });
+  return selected;
+}
+
+/**
  * 使用用途から相手科目コードを決める（§4.2）。
  *
  * @param {*} purpose 取引の使用用途（メモタグを付ける前の文字）
@@ -598,6 +644,22 @@ function resolveAccountCode_(purpose, customer, masters, sheetList) {
     } else {
       hits = preferred;
       usedPriority = true;
+    }
+  }
+
+  // 優先の言葉が 1 つも当たらなかったときは、用件の言い方の区間の中に
+  // 丸ごと入る当たりだけを使う（仕様 1.0 §4.2）。顧客別の行が区間の外で
+  // 当たっているときは、顧客の言い方をそのまま残す。
+  if (preferred.length === 0) {
+    var strong = accountStrongHits_(key, hits);
+    if (strong.length) {
+      var hasCustomerHit = hits.some(function(hit) {
+        return Boolean(hit.row.customerId);
+      });
+      var strongHasCustomer = strong.some(function(hit) {
+        return Boolean(hit.row.customerId);
+      });
+      if (!hasCustomerHit || strongHasCustomer) hits = strong;
     }
   }
 

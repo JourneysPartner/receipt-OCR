@@ -588,7 +588,7 @@ module.exports = ({test, assert, gas}) => {
   // ---------------- pvr 10: 種 ----------------
   test('pvr 10: 種に足した 15 行があり、鍵と対象は重ならず、コードの対象も合う', () => {
     const seed = plain(evaluate('ACCOUNT_SEED_WORDS_'));
-    assert.equal(seed.length, 99);
+    assert.equal(seed.length, 118);
     const added = [{word: '梱包', code: 852, category: '共通', priority: false}];
     ['投資信託', '金券', 'ギフトカード', 'ギフト券', '商品券', 'QUOカード', 'クオカード']
       .forEach((word) => {
