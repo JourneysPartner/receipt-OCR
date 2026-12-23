@@ -338,6 +338,26 @@ function applyExclusionRules(row, rowNumber, cardFormat) {
     if (hit) return {excluded: true, ruleId: String(entry.id)};
   }
 
+  // 合計の行（店名の列に「合計」「小計」があり、日付が空）は金額の合計で
+  // あって取引ではない（仕様 1.2 §9）。形式ごとの規則の後に見るので、個別の
+  // 規則に当たった行はその規則の ID で記録される。形式ごとに
+  // `excludeTotalRows: false` で止められる。
+  var totalRowsDefault = rule.excludeTotalRows === undefined ?
+    true : toBool(rule.excludeTotalRows);
+  if (totalRowsDefault && dateBlank && dateIndex >= 0) {
+    var totalMerchantIndex = parserColumnIndex_(format.merchantColumn);
+    if (totalMerchantIndex >= 0) {
+      var totalMerchantCell = row[totalMerchantIndex];
+      var totalMerchantText = totalMerchantCell === null || totalMerchantCell === undefined ?
+        '' : cellToCanonicalString(totalMerchantCell);
+      var totalMerchantKey = String(totalMerchantText === null ? '' : totalMerchantText)
+        .normalize('NFKC').replace(/[\s　]/g, '');
+      if (totalMerchantKey.indexOf('合計') >= 0 || totalMerchantKey.indexOf('小計') >= 0) {
+        return {excluded: true, ruleId: '_totalRow'};
+      }
+    }
+  }
+
   // **日付・店名・用途が空で、金額の列が数として読めない行は取引ではない**
   // （2026-10-03）。家族カードの名義人ごとの小計行がこの形をしている ──
   // ドコモカード 11 列では利用金額の列に「＜甲野 太郎 様」、支払い金額の列に

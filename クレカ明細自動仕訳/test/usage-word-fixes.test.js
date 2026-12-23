@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * 用途の言葉から決める科目と税区分の直し（`.tmp-spec_usage_word_fixes.md` 1.0
- * §7 の uwf 1〜11）。
+ * 用途の言葉から決める科目と税区分の直し（`.tmp-spec_usage_word_fixes.md` 1.2
+ * §7 の uwf 1〜13）。
  *
  * 値はすべて架空である。実在の顧客名・店名・明細の値は使わない。
  */
@@ -270,26 +270,49 @@ module.exports = ({test, assert, gas}) => {
 
   // ---------------- uwf 2: 用件の言い方すべて ----------------
 
-  test('uwf 2: 言い方の全部に「仕入れのための」「携帯の」を前に付けても、その言い方の科目', () => {
+  test('uwf 2: 言い方の全部に「仕入れのための」「携帯の」を前に付けても、その言い方の科目（1.2 §4.2）', () => {
+    const expected842 = [
+      '高速代', '高速費', '高速料', '高速利用料', '高速道路', '有料道路', 'ETC代', 'ETC料', 'ETC利用',
+      '駐車代', '駐車料', '駐車場', 'パーキング', 'タクシー', '電車代', '電車賃', '新幹線代', '新幹線料',
+      '航空券', '交通費', '宿泊', 'ホテル代'
+    ];
     const expected = {};
-    ['高速代', '高速料金', '高速道路', '有料道路', 'ETC代', 'ETC料金',
-      '駐車代', '駐車料', '駐車場代', 'パーキング代', 'タクシー代', '電車代', '新幹線代',
-      '航空券', '交通費', '宿泊費', '宿泊代', 'ホテル代']
-      .forEach((phrase) => { expected[phrase] = 842; });
-    expected['ガソリン代'] = 851;
+    expected842.forEach((phrase) => { expected[phrase] = 842; });
+    ['ガソリン代', 'ガソリン料', '給油'].forEach((phrase) => { expected[phrase] = 851; });
     expected['事務手数料'] = 869;
-    ['発送代', '発送費', '発送料'].forEach((phrase) => { expected[phrase] = 854; });
     const phrases = plain(evaluate('ACCOUNT_STRONG_PHRASES_'));
-    assert.equal(phrases.length, 23);
+    assert.equal(phrases.length, 26);
     const masters = seedMasters();
+    const show = (result) => result.status + '/' + result.code;
     phrases.forEach((phrase) => {
       assert.ok(Object.prototype.hasOwnProperty.call(expected, phrase), '言い方の期待値 ' + phrase);
       ['仕入れのための', '携帯の'].forEach((prefix) => {
         const purpose = prefix + phrase;
         const result = resolveAccount(purpose, CUSTOMER, masters, FULL_LIST);
         assert.equal(result.status, 'MATCHED', purpose + ' ' + JSON.stringify(result));
-        assert.equal(result.code, expected[phrase], purpose);
+        assert.equal(result.code, expected[phrase], purpose + ' -> ' + show(result));
         assert.equal(hasPriority(result), false, purpose);
+      });
+      // 込・含む・別途が直後にあると、言い方を使わない（712・843 のまま）。
+      ['込み', '（含む）', '別途'].forEach((suffix) => {
+        const purchase = resolveAccount('仕入れのための' + phrase + suffix, CUSTOMER,
+          masters, FULL_LIST);
+        assert.equal(purchase.status, 'MATCHED', phrase + suffix + ' ' + JSON.stringify(purchase));
+        assert.equal(purchase.code, 712, '仕入れのための' + phrase + suffix + ' -> ' + show(purchase));
+        const phone = resolveAccount('携帯の' + phrase + suffix, CUSTOMER, masters, FULL_LIST);
+        assert.equal(phone.status, 'MATCHED', phrase + suffix + ' ' + JSON.stringify(phone));
+        assert.equal(phone.code, 843, '携帯の' + phrase + suffix + ' -> ' + show(phone));
+      });
+      // ・と が直前にあると、1 回の支払いに 2 つの用件（言い方を使わない）。
+      ['・', 'と'].forEach((separator) => {
+        const purchase = resolveAccount('仕入れのための' + separator + phrase, CUSTOMER,
+          masters, FULL_LIST);
+        assert.equal(purchase.status, 'MATCHED', separator + phrase + ' ' + JSON.stringify(purchase));
+        assert.equal(purchase.code, 712,
+          '仕入れのための' + separator + phrase + ' -> ' + show(purchase));
+        const phone = resolveAccount('携帯の' + separator + phrase, CUSTOMER, masters, FULL_LIST);
+        assert.equal(phone.status, 'MATCHED', separator + phrase + ' ' + JSON.stringify(phone));
+        assert.equal(phone.code, 843, '携帯の' + separator + phrase + ' -> ' + show(phone));
       });
     });
   });
@@ -299,7 +322,7 @@ module.exports = ({test, assert, gas}) => {
   test('uwf 3: 変わらないもの（仕入れの付いた言い方・発送用梱包材・振込手数料・携帯代・美容サロン代・印紙）', () => {
     const masters = seedMasters();
     ['仕入れ　送料', '仕入れ　スマホ', '仕入れ　書籍', '仕入れ　高速充電器',
-      '大会用カード仕入れ'].forEach((purpose) => {
+      '大会用カード仕入れ', '商品代　高速代', '材料費　高速代'].forEach((purpose) => {
       const result = resolveAccount(purpose, CUSTOMER, masters, FULL_LIST);
       assert.equal(result.status, 'MATCHED', purpose + ' ' + JSON.stringify(result));
       assert.equal(result.code, 712, purpose);
@@ -313,6 +336,9 @@ module.exports = ({test, assert, gas}) => {
     const mobile = resolveAccount('携帯代', CUSTOMER, masters, FULL_LIST);
     assert.equal(mobile.status, 'MATCHED');
     assert.equal(mobile.code, 843, '携帯代');
+    const internet = resolveAccount('インターネット　高速代', CUSTOMER, masters, FULL_LIST);
+    assert.equal(internet.status, 'MATCHED', JSON.stringify(internet));
+    assert.equal(internet.code, 843, '文脈の言葉でない 843 の行にも言いは勝たない');
     const salon = resolveAccount('美容サロン代', CUSTOMER, masters, FULL_LIST);
     assert.equal(salon.status, 'NO_MATCH', JSON.stringify(salon));
     const stamp = resolveAccount('印紙', CUSTOMER, masters, FULL_LIST);
@@ -323,14 +349,74 @@ module.exports = ({test, assert, gas}) => {
       '印紙は対象外');
   });
 
-  // ---------------- uwf 4: 込・行の除外 ----------------
+  // ---------------- uwf 4: §4.4 の答えの見本 ----------------
 
-  test('uwf 4: 「仕入れ　発送代込」＝712、「仕入れ　発送代行」＝712', () => {
+  test('uwf 4: §4.4 の表の全部（個人・法人）、税区分のある行は税区分も（1.2）', () => {
+    const TABLE_4_4 = [
+      // 直った
+      {purpose: '仕入れのための高速代', code: 842},
+      {purpose: '仕入れのための高速代　行き', code: 842},
+      {purpose: '仕入れのための高速代　帰り', code: 842},
+      {purpose: '仕入れのための高速代（税込）', code: 842},
+      {purpose: '仕入れの駐車場', code: 842},
+      {purpose: '仕入れの電車賃', code: 842},
+      {purpose: '仕入れの宿泊料', code: 842},
+      {purpose: '仕入れのETC利用料', code: 842},
+      {purpose: '仕入れの給油', code: 851},
+      {purpose: '仕入れのためのガソリン料金', code: 851},
+      {purpose: '携帯電話契約に必要な事務手数料', code: 869},
+      {purpose: 'スマホ契約事務手数料', code: 869},
+      // 同じ
+      {purpose: '仕入れ（発送代含む）', code: 712},
+      {purpose: '仕入れ　発送代込', code: 712},
+      {purpose: '仕入れ　発送料金込み', code: 712},
+      {purpose: '仕入れ・発送代', code: 712},
+      {purpose: '商品代と発送代', code: 712},
+      {purpose: '仕入れ商品の発送代', code: 712},
+      {purpose: '仕入れ（交通費込）', code: 712},
+      {purpose: '仕入れ　交通費別途', code: 712},
+      {purpose: '仕入れと交通費', code: 712},
+      {purpose: '仕入れ　駐車場代込み', code: 712},
+      {purpose: '仕入れ（宿泊費含む）', code: 712},
+      {purpose: '携帯代（事務手数料含む）', code: 843},
+      {purpose: '携帯代・事務手数料', code: 843},
+      {purpose: '接待　タクシー代', code: 844},
+      {purpose: '会食　駐車場代', code: 844},
+      {purpose: '家賃・駐車場代', code: 866},
+      {purpose: '利息・事務手数料', code: 921},
+      {purpose: '印紙　事務手数料', code: 853, tax: '対象外'},
+      {purpose: 'セミナー交通費', code: 864},
+      {purpose: '備品etc代', code: 852},
+      {purpose: '大会参加　新幹線', code: 842},
+      {purpose: '大会参加のためのホテル', code: 842},
+      {purpose: '大会に必要なカードの仕入れ', code: 712},
+      {purpose: '大会参加者用景品　仕入れ', code: 712},
+      {purpose: '大会参加者への手土産', code: 844},
+      {purpose: '住民票取得のための駐車場', code: 842},
+      {purpose: '戸籍取得のためのタクシー', code: 842},
+      {purpose: '住民票　郵送　送料', code: 854},
+      {purpose: '住民票の発行手数料', code: 853, tax: '非課仕入'},
+      {purpose: '住民票の事務手数料', code: 853, tax: '非課仕入'},
+      {purpose: '事務手数料（住民票）', code: 853, tax: '非課仕入'},
+      {purpose: '住民票取得代行手数料', code: 858},
+      {purpose: '大会参加費', code: 869},
+      {purpose: '大会参加手数料', code: 869}
+    ];
     const masters = seedMasters();
-    ['仕入れ　発送代込', '仕入れ　発送代行'].forEach((purpose) => {
-      const result = resolveAccount(purpose, CUSTOMER, masters, FULL_LIST);
-      assert.equal(result.status, 'MATCHED', purpose + ' ' + JSON.stringify(result));
-      assert.equal(result.code, 712, purpose);
+    const table = taxTables();
+    [INDIVIDUAL, CUSTOMER].forEach((customer) => {
+      TABLE_4_4.forEach((item) => {
+        const label = customer.customerCategory + ' ' + item.purpose;
+        const result = resolveAccount(item.purpose, customer, masters, FULL_LIST);
+        assert.equal(result.status, 'MATCHED', label + ' ' + JSON.stringify(result));
+        assert.equal(result.code, item.code, label);
+        assert.equal(hasPriority(result), false, label);
+        if (item.tax) {
+          const tax = resolveTax({accountCode: item.code, purpose: item.purpose,
+            customer: {customerId: 'K9001'}, partnerName: '', amount: 1000}, table);
+          assert.deepEqual(tax, decided(item.tax), label);
+        }
+      });
     });
   });
 
@@ -338,7 +424,8 @@ module.exports = ({test, assert, gas}) => {
 
   test('uwf 5: 優先の言葉は 294／362 で priority: true、金券　仕入は 712', () => {
     const masters = seedMasters();
-    ['私用　高速代', '私用　事務手数料', '住民税'].forEach((purpose) => {
+    ['私用　高速代', '私用　事務手数料', '住民税', '仕入れ　私用　高速代',
+      '仕入れ　私用　事務手数料', '携帯　私用　事務手数料'].forEach((purpose) => {
       const individual = resolveAccount(purpose, INDIVIDUAL, masters, FULL_LIST);
       assert.equal(individual.status, 'MATCHED', purpose);
       assert.equal(individual.code, 294, '個人 ' + purpose);
@@ -349,16 +436,18 @@ module.exports = ({test, assert, gas}) => {
       assert.equal(corporate.priority, true, '法人 ' + purpose);
     });
     [INDIVIDUAL, CUSTOMER].forEach((customer) => {
-      const yielded = resolveAccount('金券　仕入', customer, masters, FULL_LIST);
-      assert.equal(yielded.status, 'MATCHED');
-      assert.equal(yielded.code, 712, customer.customerCategory);
-      assert.equal(hasPriority(yielded), false, customer.customerCategory);
+      ['金券　仕入', '金券　仕入　高速代'].forEach((purpose) => {
+        const yielded = resolveAccount(purpose, customer, masters, FULL_LIST);
+        assert.equal(yielded.status, 'MATCHED', purpose);
+        assert.equal(yielded.code, 712, customer.customerCategory + ' ' + purpose);
+        assert.equal(hasPriority(yielded), false, customer.customerCategory + ' ' + purpose);
+      });
     });
   });
 
   // ---------------- uwf 6: 顧客別 ----------------
 
-  test('uwf 6: 顧客別の行が勝ち、別の顧客には効かない', () => {
+  test('uwf 6: 顧客別の行が勝ち、別の顧客には効かない（1.2 の手で足した行も）', () => {
     const c777 = {customerId: 'C777', customerCategory: 'CORPORATE'};
     const c778 = {customerId: 'C778', customerCategory: 'CORPORATE'};
     const withHighway = seedMasters([
@@ -380,11 +469,46 @@ module.exports = ({test, assert, gas}) => {
     const otherPurchase = resolveAccount('仕入れのための高速代', c778, withPurchase, FULL_LIST);
     assert.equal(otherPurchase.status, 'MATCHED');
     assert.equal(otherPurchase.code, 842, '別の顧客には効かない');
+
+    // 顧客別の行が用件の言い方の外に当たっているときは、共通の言い方で上書きしない。
+    const withBook = seedMasters([
+      {word: '書籍', code: 861, category: '共通', customerId: 'C777'}]);
+    const guarded = resolveAccount('仕入れのための高速代　書籍', c777, withBook, FULL_LIST);
+    assert.equal(guarded.status, 'MATCHED', JSON.stringify(guarded));
+    assert.equal(guarded.code, 712, '顧客別の書籍が区間の外なら共通の高速代で上書きしない');
+    const otherBook = resolveAccount('仕入れのための高速代　書籍', c778, withBook, FULL_LIST);
+    assert.equal(otherBook.status, 'MATCHED', JSON.stringify(otherBook));
+    assert.equal(otherBook.code, 842, '別の顧客には顧客別の書籍が無い');
+
+    // 顧客別の「交通費」→842 と「セミナー交通費」→864 なら、長い方が勝つ。
+    const withSeminar = seedMasters([
+      {word: '交通費', code: 842, category: '共通', customerId: 'C777'},
+      {word: 'セミナー交通費', code: 864, category: '共通', customerId: 'C777'}]);
+    const seminar = resolveAccount('セミナー交通費', c777, withSeminar, FULL_LIST);
+    assert.equal(seminar.status, 'MATCHED', JSON.stringify(seminar));
+    assert.equal(seminar.code, 864, '顧客別のセミナー交通費');
+    const prefixedSeminar = resolveAccount('仕入れのためのセミナー交通費', c777,
+      withSeminar, FULL_LIST);
+    assert.equal(prefixedSeminar.status, 'MATCHED', JSON.stringify(prefixedSeminar));
+    assert.equal(prefixedSeminar.code, 864, '仕入れのためのセミナー交通費');
+
+    // 手で足した共通の行が勝つ。
+    const commonAdded = seedMasters([
+      {word: '接待交通費', code: 844, category: '共通'},
+      {word: '月極駐車場', code: 866, category: '共通'},
+      {word: '仕入交通費', code: 712, category: '共通'}]);
+    [['接待交通費', 844], ['仕入れのための接待交通費', 844],
+      ['月極駐車場', 866], ['仕入れのための月極駐車場', 866],
+      ['仕入交通費', 712], ['仕入れのための仕入交通費', 712]].forEach(([purpose, code]) => {
+      const result = resolveAccount(purpose, CUSTOMER, commonAdded, FULL_LIST);
+      assert.equal(result.status, 'MATCHED', purpose + ' ' + JSON.stringify(result));
+      assert.equal(result.code, code, purpose);
+    });
   });
 
   // ---------------- uwf 7: 誤りの行・同点・hits を書き換えない ----------------
 
-  test('uwf 7: 誤りの行は INVALID_ENTRY、同点は AMBIGUOUS、hits を書き換えない', () => {
+  test('uwf 7: 誤りの行は INVALID_ENTRY、同点は AMBIGUOUS、2 つの関数とも hits を書き換えない', () => {
     const masters = seedMasters([
       {word: '高速', code: 842, category: '共通', priority: 'maybe'}]);
     const invalid = resolveAccount('仕入れのための高速代', CUSTOMER, masters, FULL_LIST);
@@ -398,6 +522,13 @@ module.exports = ({test, assert, gas}) => {
       ambiguousMasters, FULL_LIST);
     assert.equal(ambiguous.status, 'AMBIGUOUS', JSON.stringify(ambiguous));
     assert.equal(ambiguous.code, null);
+
+    // 共通の「仕入」が 2 つのコードで並ぶ「仕入れの高速代」も AMBIGUOUS。
+    const ambiguousPurchase = seedMasters([
+      {word: '仕入', code: 869, category: '共通', priority: false}]);
+    const purchase = resolveAccount('仕入れの高速代', CUSTOMER, ambiguousPurchase, FULL_LIST);
+    assert.equal(purchase.status, 'AMBIGUOUS', JSON.stringify(purchase));
+    assert.equal(purchase.code, null);
 
     // accountStrongHits_ は元の hits を書き換えない（純粋な関数）。
     const hits = [
@@ -415,23 +546,57 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(strong[0].row.key, '高速');
     assert.equal(strong[0].position, key.indexOf('高速'), '区間の中の位置');
 
-    // 同じ言い方が 2 回出たら一番前、込・行が直後の区間は使わない。
+    // 同じ言い方が 2 回出たら一番前。
     const doubled = plain(call('accountStrongHits_', [
       call('usageWordKey_', ['高速代 と 高速代']),
       [{row: {key: '高速', priority: false, code: 842}, position: 0}]]));
     assert.equal(doubled.length, 1);
     assert.equal(doubled[0].position, 0);
-    [['発送代込', '発送代'], ['発送代行', '発送代']].forEach(([purpose, word]) => {
+
+    // 直後が「込み・含む・別途」なら使わない。行・税込は使う。
+    [['高速代込', '使わない'], ['高速代（含む）', '使わない'],
+      ['高速代別途', '使わない'], ['高速代　行き', '使う'],
+      ['高速代（税込）', '使う']].forEach(([tail, expected]) => {
+      const purpose = '仕入れの' + tail;
+      const result = plain(call('accountStrongHits_', [
+        call('usageWordKey_', [purpose]),
+        [{row: {key: '高速', priority: false, code: 842},
+          position: call('usageWordKey_', [purpose]).indexOf('高速')}]]));
+      assert.equal(result.length, expected === '使う' ? 1 : 0, purpose);
+    });
+
+    // 直前が「・」か「と」なら使わない。
+    ['携帯・高速代', '携帯と高速代'].forEach((purpose) => {
       const ignored = plain(call('accountStrongHits_', [
         call('usageWordKey_', [purpose]),
-        [{row: {key: word, priority: false, code: 854}, position: 0}]]));
+        [{row: {key: '高速', priority: false, code: 842}, position: 4}]]));
       assert.deepEqual(ignored, [], purpose);
     });
+
+    // 長い言葉は言い方に重なれば選ぶ（丸ごと中でなくてよい）。
+    const longKey = call('usageWordKey_', ['仕入れのための月極駐車場']);
+    const overlapping = plain(call('accountStrongHits_', [longKey,
+      [{row: {key: call('usageWordKey_', ['月極駐車場']), priority: false, code: 866},
+        position: longKey.indexOf('月極駐車場')}]]));
+    assert.equal(overlapping.length, 1, JSON.stringify(overlapping));
+    assert.equal(overlapping[0].position, longKey.indexOf('月極駐車場'));
+
+    // accountWithoutWeakHits_ も元の hits を書き換えない。
+    const weakHits = [
+      {row: {key: '住民票', priority: false, code: 853, customerId: ''}, position: 0},
+      {row: {key: '送料', priority: false, code: 854, customerId: ''}, position: 4}
+    ];
+    const weakBefore = plain(weakHits);
+    const withoutWeak = plain(call('accountWithoutWeakHits_', [
+      call('usageWordKey_', ['住民票　送料']), weakHits]));
+    assert.deepEqual(plain(weakHits), weakBefore, 'hits を書き換えない');
+    assert.equal(withoutWeak.length, 1, JSON.stringify(withoutWeak));
+    assert.equal(withoutWeak[0].row.code, 854);
   });
 
   // ---------------- uwf 8: 税（軽減・期間・サービス・経過措置） ----------------
 
-  test('uwf 8: お菓子は 8%（軽）、2027-04-01 は RATE_PERIOD_MISSING、ビールは FOOD_AMBIGUOUS、854 は 10%、フリマの 12,000 円は経過措置の 8%', () => {
+  test('uwf 8: お菓子は 8%（軽）、2027-04-01 は RATE_PERIOD_MISSING、ビールは FOOD_AMBIGUOUS、送料・交通費・手数料・会費は 10%、前と同じ 8%、フリマの 12,000 円は経過措置の 8%', () => {
     const table = taxTables([['架空フリマ', 'フリマ', '', '', '', '', '']], []);
     ['お菓子', '駄菓子', '和菓子', '洋菓子', '菓子折り'].forEach((purpose) => {
       assert.deepEqual(resolveTax({purpose: purpose}, table), decided('課対仕入8%（軽）'),
@@ -441,8 +606,18 @@ module.exports = ({test, assert, gas}) => {
       undecided('RATE_PERIOD_MISSING'));
     assert.deepEqual(resolveTax({purpose: 'お菓子　ビール'}, table),
       undecided('FOOD_AMBIGUOUS'));
-    assert.deepEqual(resolveTax({accountCode: 854, purpose: 'お菓子の発送代'}, table),
-      decided('課対仕入10%'), 'サービスの科目は軽減にしない');
+    // §5.2: サービスの科目でも、言い方があるときだけ 10%。
+    [['お菓子の発送代', 854], ['お菓子の送料', 854],
+      ['食品営業許可　事務手数料', 869], ['食品の会の年会費', 859]].forEach(([purpose, code]) => {
+      assert.deepEqual(resolveTax({accountCode: code, purpose: purpose}, table),
+        decided('課対仕入10%'), purpose);
+    });
+    // 言い方が無い・直後が「込み」なら、前と同じ 8%。
+    [['食材宅配', 854], ['食品　送料込み', 854], ['出張　食料品', 842],
+      ['研修用食材', 864]].forEach(([purpose, code]) => {
+      assert.deepEqual(resolveTax({accountCode: code, purpose: purpose}, table),
+        decided('課対仕入8%（軽）'), purpose);
+    });
     assert.deepEqual(resolveTax({accountCode: 712, purpose: '仕入 お菓子',
       partnerName: '架空フリマ', amount: 12000, date: '2026-11-01'}, table),
     decided('課対仕入（控70）8%（軽）'), 'フリマの印と 12,000 円の菓子');
@@ -509,7 +684,7 @@ module.exports = ({test, assert, gas}) => {
 
   // ---------------- uwf 11: 種の表 ----------------
 
-  test('uwf 11: 足した 19 行が共通・優先なし、鍵とコードと対象の組に重なりなし、4 つの一覧が凍結', () => {
+  test('uwf 11: 足した 19 行が共通・優先なし、鍵とコードと対象の組に重なりなし、足した一覧が全部凍結（1.2）', () => {
     const seed = plain(evaluate('ACCOUNT_SEED_WORDS_'));
     assert.equal(seed.length, 118);
     const packing = seed.findIndex((row) => row.word === '梱包');
@@ -539,21 +714,190 @@ module.exports = ({test, assert, gas}) => {
     });
 
     assert.deepEqual(plain(evaluate('ACCOUNT_STRONG_PHRASES_')), [
-      '高速代', '高速料金', '高速道路', '有料道路', 'ETC代', 'ETC料金',
-      '駐車代', '駐車料', '駐車場代', 'パーキング代', 'タクシー代', '電車代', '新幹線代',
-      '航空券', '交通費', '宿泊費', '宿泊代', 'ホテル代', 'ガソリン代',
-      '事務手数料', '発送代', '発送費', '発送料'
+      '高速代', '高速費', '高速料', '高速利用料', '高速道路', '有料道路', 'ETC代', 'ETC料', 'ETC利用',
+      '駐車代', '駐車料', '駐車場', 'パーキング', 'タクシー', '電車代', '電車賃', '新幹線代', '新幹線料',
+      '航空券', '交通費', '宿泊', 'ホテル代', 'ガソリン代', 'ガソリン料', '給油', '事務手数料'
     ]);
-    assert.deepEqual(plain(evaluate('TAX_STANDARD_ONLY_CODES_')),
-      [841, 842, 843, 846, 848, 849, 851, 854, 857, 858, 863, 864, 866]);
+    assert.deepEqual(plain(evaluate('ACCOUNT_CONTEXT_WORDS_')),
+      ['仕入', '携帯', 'スマホ', '電話']);
+    assert.deepEqual(plain(evaluate('ACCOUNT_WEAK_WORDS_')), [
+      '大会参加', '大会に必要', '大会費', '大会エントリー',
+      '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
+    ]);
+    assert.deepEqual(plain(evaluate('ACCOUNT_FEE_WORDS_')), ['手数料', '事務手数料']);
+    assert.deepEqual(plain(evaluate('TAX_SERVICE_FEE_CODES_')), [842, 854, 858, 859, 869]);
+    assert.deepEqual(plain(evaluate('TAX_SERVICE_FEE_PHRASES_')), [
+      '発送代', '発送費', '発送料', '送料', '配送料', '配送代', '配送費', '宅配代', '宅配料', '運賃',
+      '高速代', '高速料', 'ETC代', '駐車代', '駐車料', '駐車場代', 'タクシー代', '電車代', '電車賃',
+      '新幹線代', '交通費', '宿泊費', '宿泊代', '宿泊料', 'ホテル代', 'ガソリン代', '手数料', '会費'
+    ]);
     assert.deepEqual(plain(evaluate('TAX_ANNUAL_FEE_WORDS_')), ['年会費']);
     assert.deepEqual(plain(evaluate('TAX_NON_TAXABLE_WORDS_')),
       ['住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明']);
+    assert.equal(evaluate('typeof TAX_STANDARD_ONLY_CODES_'), 'undefined',
+      'TAX_STANDARD_ONLY_CODES_ は消した');
 
-    ['ACCOUNT_SEED_WORDS_', 'ACCOUNT_STRONG_PHRASES_', 'TAX_STANDARD_ONLY_CODES_',
-      'TAX_ANNUAL_FEE_WORDS_', 'TAX_NON_TAXABLE_WORDS_', 'TAX_REDUCED_WORDS_']
+    const seedKeys = new Set(seed.map((row) => call('usageWordKey_', [row.word])));
+    ['ACCOUNT_CONTEXT_WORDS_', 'ACCOUNT_WEAK_WORDS_', 'ACCOUNT_FEE_WORDS_'].forEach((name) => {
+      plain(evaluate(name)).forEach((word) => {
+        assert.equal(seedKeys.has(call('usageWordKey_', [word])), true,
+          name + ' の言葉が種にある ' + word);
+      });
+    });
+
+    ['ACCOUNT_SEED_WORDS_', 'ACCOUNT_STRONG_PHRASES_', 'ACCOUNT_CONTEXT_WORDS_',
+      'ACCOUNT_WEAK_WORDS_', 'ACCOUNT_FEE_WORDS_', 'TAX_SERVICE_FEE_CODES_',
+      'TAX_SERVICE_FEE_PHRASES_', 'TAX_ANNUAL_FEE_WORDS_', 'TAX_NON_TAXABLE_WORDS_',
+      'TAX_REDUCED_WORDS_']
       .forEach((name) => {
         assert.equal(Object.isFrozen(evaluate(name)), true, name + ' は凍結');
       });
+  });
+
+  // ---------------- uwf 12: 前と後の比べ ----------------
+
+  test('uwf 12: 種の言葉を 2 つ並べた全部の組で、答えが変わるのは仕入・携帯・スマホ・電話で決まっていた組で言い方があるときだけ', () => {
+    const seed = plain(evaluate('ACCOUNT_SEED_WORDS_'));
+    const packing = seed.findIndex((row) => row.word === '梱包');
+    const oldWords = seed.filter((row, index) => index <= packing || index > packing + 19);
+    assert.equal(oldWords.length, 99);
+    const accounts = plain(evaluate('ACCOUNT_SEED_ACCOUNTS_'));
+    const accountRows = accounts.map((account) =>
+      [account.code, account.name, account.category, true, '']);
+    const oldWordRows = oldWords.map((word) => [word.word, word.code, word.category, '',
+      priorityCell(word), true, '', '', '']);
+    const oldMasters = plain(call('accountMastersFromValues_', [accountRows, oldWordRows]));
+    const newMasters = seedMasters();
+    const contextKeys = plain(evaluate('ACCOUNT_CONTEXT_WORDS_'))
+      .map((word) => call('usageWordKey_', [word]));
+    const yieldKeys = plain(evaluate('ACCOUNT_YIELD_TO_PURCHASE_WORDS_'))
+      .map((word) => call('usageWordKey_', [word]));
+    const purchaseCode = plain(evaluate('ACCOUNT_PURCHASE_CODE_'));
+
+    /** 1.0 より前の決め方（弱い言葉・用件の言い方なし、足した 19 語なし）。 */
+    function oldResolve(key, customer) {
+      if (!key) return {status: 'NO_MATCH', code: null, hits: [], winnerKeys: []};
+      const customerCategory = customer.customerCategory === 'INDIVIDUAL' ?
+        '個人だけ' : '法人だけ';
+      let candidates = oldMasters.words.filter((row) => {
+        if (row.active === false || !row.key) return false;
+        if (row.customerId) {
+          if (String(row.customerId) !== String(customer.customerId || '')) return false;
+        } else if (row.category !== '共通' && row.category !== customerCategory &&
+            row.category !== null) {
+          return false;
+        }
+        return true;
+      });
+      const scopedKeys = {};
+      candidates.forEach((row) => { if (row.customerId) scopedKeys[row.key] = true; });
+      candidates = candidates.filter((row) => Boolean(row.customerId) || !scopedKeys[row.key]);
+      let hits = [];
+      candidates.forEach((row) => {
+        const position = key.indexOf(row.key);
+        if (position >= 0) hits.push({row: row, position: position});
+      });
+      if (!hits.length) return {status: 'NO_MATCH', code: null, hits: [], winnerKeys: []};
+      if (hits.some((hit) => hit.row.valid !== true)) {
+        return {status: 'INVALID_ENTRY', code: null, hits: hits, winnerKeys: []};
+      }
+      const preferred = hits.filter((hit) => hit.row.priority === true);
+      if (preferred.length) {
+        const purchaseHits = hits.filter((hit) =>
+          hit.row.priority !== true && hit.row.code === purchaseCode);
+        const yields = purchaseHits.length > 0 &&
+          preferred.every((hit) => yieldKeys.indexOf(hit.row.key) >= 0);
+        hits = yields ? purchaseHits : preferred;
+      }
+      const first = Math.min.apply(null, hits.map((hit) => hit.position));
+      const earliest = hits.filter((hit) => hit.position === first);
+      const longest = Math.max.apply(null, earliest.map((hit) => hit.row.key.length));
+      const finalists = earliest.filter((hit) => hit.row.key.length === longest);
+      const codes = [];
+      finalists.forEach((hit) => {
+        if (codes.indexOf(hit.row.code) < 0) codes.push(hit.row.code);
+      });
+      return {status: codes.length === 1 ? 'MATCHED' : 'AMBIGUOUS',
+        code: codes.length === 1 ? codes[0] : null, hits: hits,
+        winnerKeys: finalists.map((hit) => hit.row.key)};
+    }
+
+    const wordList = oldWords.map((row) => row.word);
+    const separators = ['　', 'の'];
+    const customers = [INDIVIDUAL, CUSTOMER];
+    let compared = 0;
+    let changed = 0;
+    wordList.forEach((left) => {
+      wordList.forEach((right) => {
+        separators.forEach((separator) => {
+          const purpose = left + separator + right;
+          const key = call('usageWordKey_', [purpose]);
+          customers.forEach((customer) => {
+            const before = oldResolve(key, customer);
+            const after = plain(call('resolveAccountCode_', [purpose, customer, newMasters, FULL_LIST]));
+            compared += 1;
+            if (before.status === after.status && before.code === after.code) return;
+            changed += 1;
+            assert.equal(before.status, 'MATCHED',
+              '前の答えが決まっていないのに変わった ' + customer.customerCategory + ' ' +
+              purpose + ' ' + before.status + '->' + after.status + '/' + after.code);
+            assert.equal(before.winnerKeys.length, 1,
+              '前の勝った行 ' + purpose + ' ' + JSON.stringify(before.winnerKeys));
+            assert.equal(contextKeys.indexOf(before.winnerKeys[0]) >= 0, true,
+              '前の答えを仕入・携帯・スマホ・電話が決めていない ' +
+              customer.customerCategory + ' ' + purpose + ' ' + before.winnerKeys[0] +
+              '->' + after.code);
+            const strong = plain(call('accountStrongHits_', [key, before.hits]));
+            assert.ok(strong.length > 0,
+              '§4.2 の言い方が無いのに変わった ' + customer.customerCategory + ' ' + purpose +
+              ' ' + before.winnerKeys[0] + '->' + after.code);
+          });
+        });
+      });
+    });
+    assert.ok(changed > 0, '変わる組が 1 つも無い');
+    assert.equal(compared, 99 * 99 * 2 * 2);
+  });
+
+  // ---------------- uwf 13: 確定の決め直し・種まき前 ----------------
+
+  test('uwf 13: 確定の決め直しが新しい決まりで動き、辞書に 19 語が無くても §1 の #2・#4 は正しい（1.2）', () => {
+    const table = taxTables([], []);
+    const customer = {customerId: 'K9001', customerCategory: 'CORPORATE', cashbackMerchants: []};
+    const recomputed = (purpose, planned) => plain(call('taxCategoryRecomputed_', [customer,
+      {originalMerchant: '架空店', originalPurpose: purpose,
+        planned: {g: planned.g === undefined ? '' : planned.g}},
+      planned, table]));
+    assert.deepEqual(recomputed('仕入れ　お菓子',
+      {c: 712, b: '2026-11-01', m: 3000, f: '', g: ''}),
+    {changed: true, g: '課対仕入8%（軽）'}, 'お菓子の空の G が 8%（軽）');
+    assert.deepEqual(recomputed('カード年会費の消費税',
+      {c: 859, b: '2026-11-01', m: 110, f: '', g: ''}),
+    {changed: true, g: '課対仕入10%'}, '年会費の消費税が 10%');
+    assert.deepEqual(recomputed('消耗品',
+      {c: 852, b: '2026-11-01', m: 1000, f: '', g: '課対仕入10%'}),
+    {changed: false, g: '課対仕入10%'}, '変わらない行は changed: false');
+
+    // 辞書に 19 語が無い間（本番の種まき前）も例外にならず、#2・#4 は正しい。
+    const seed = plain(evaluate('ACCOUNT_SEED_WORDS_'));
+    const packing = seed.findIndex((row) => row.word === '梱包');
+    const wordRows = seed.filter((row, index) => index <= packing || index > packing + 19)
+      .map((word) => [word.word, word.code, word.category, '',
+        priorityCell(word), true, '', '', '']);
+    const accountRows = plain(evaluate('ACCOUNT_SEED_ACCOUNTS_')).map((account) =>
+      [account.code, account.name, account.category, true, '']);
+    const no19 = plain(call('accountMastersFromValues_', [accountRows, wordRows]));
+    const highway = resolveAccount('仕入れのための高速代', CUSTOMER, no19, FULL_LIST);
+    assert.equal(highway.status, 'MATCHED', JSON.stringify(highway));
+    assert.equal(highway.code, 842, '#2 は種まき前でも 842');
+    assert.deepEqual(resolveTax({accountCode: highway.code,
+      purpose: '仕入れのための高速代', customer: {customerId: 'K9001'}}, table),
+    decided('課対仕入10%'));
+    const annualFee = resolveAccount('カード年会費の消費税', CUSTOMER, no19, FULL_LIST);
+    assert.equal(annualFee.status, 'MATCHED', JSON.stringify(annualFee));
+    assert.equal(annualFee.code, 859, '#4 は種まき前でも 859');
+    assert.deepEqual(resolveTax({accountCode: annualFee.code,
+      purpose: 'カード年会費の消費税', customer: {customerId: 'K9001'}}, table),
+    decided('課対仕入10%'));
   });
 };

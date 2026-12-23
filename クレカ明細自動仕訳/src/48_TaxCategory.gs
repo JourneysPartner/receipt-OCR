@@ -121,9 +121,17 @@ const TAX_REDUCED_EXCLUDE_WORDS_ = Object.freeze([
 /** G を決めない言葉（§3.3。課対仕入の行だけに当てる）。 */
 const TAX_UNDECIDED_WORDS_ = Object.freeze(['消費税', 'リボ', '分割']);
 
-/** 軽減にしない科目のコード（仕様 1.0 §5.2。サービス・役務の科目）。 */
-const TAX_STANDARD_ONLY_CODES_ = Object.freeze([
-  841, 842, 843, 846, 848, 849, 851, 854, 857, 858, 863, 864, 866
+/** 食品の言葉があっても 10% にする科目のコード（仕様 1.2 §5.2）。 */
+const TAX_SERVICE_FEE_CODES_ = Object.freeze([842, 854, 858, 859, 869]);
+
+/**
+ * 食品の言葉があっても 10% にする言い方（仕様 1.2 §5.2。凍結）。
+ * 直後が「込み・含む・別・無し」のときは使わない。
+ */
+const TAX_SERVICE_FEE_PHRASES_ = Object.freeze([
+  '発送代', '発送費', '発送料', '送料', '配送料', '配送代', '配送費', '宅配代', '宅配料', '運賃',
+  '高速代', '高速料', 'ETC代', '駐車代', '駐車料', '駐車場代', 'タクシー代', '電車代', '電車賃',
+  '新幹線代', '交通費', '宿泊費', '宿泊代', '宿泊料', 'ホテル代', 'ガソリン代', '手数料', '会費'
 ]);
 
 /** 年会費の消費税を G を決めない言葉にしないための言葉（仕様 1.0 §5.3）。 */
@@ -447,6 +455,27 @@ function taxWordsMatch_(purpose, words) {
   });
 }
 
+/**
+ * 用途に `TAX_SERVICE_FEE_PHRASES_` の言い方が、直後が「込み・含む・別・
+ * 無し」でなく出るか（仕様 1.2 §5.2。純粋な関数）。
+ */
+function taxServiceFeePhraseMatches_(purpose) {
+  var key = usageWordKey_(purpose);
+  if (!key) return false;
+  return TAX_SERVICE_FEE_PHRASES_.some(function(phrase) {
+    var phraseKey = usageWordKey_(phrase);
+    if (!phraseKey) return false;
+    var from = 0;
+    while (from <= key.length - phraseKey.length) {
+      var at = key.indexOf(phraseKey, from);
+      if (at < 0) break;
+      if (!usagePhraseExcludedAfter_(key.slice(at + phraseKey.length))) return true;
+      from = at + 1;
+    }
+    return false;
+  });
+}
+
 function taxUndecided_(reason) {
   return {status: TAX_STATUS_.UNDECIDED, name: null, reason: reason};
 }
@@ -501,9 +530,10 @@ function resolveTaxCategory_(input, tables) {
     });
   }
   if (taxWordsMatch_(purpose, undecidedWords)) return taxUndecided_('UNDECIDED_WORD');
-  var standardOnly = TAX_STANDARD_ONLY_CODES_.indexOf(code) >= 0;
-  var reduced = !standardOnly && taxWordsMatch_(purpose, TAX_REDUCED_WORDS_);
-  var excluded = !standardOnly && taxWordsMatch_(purpose, TAX_REDUCED_EXCLUDE_WORDS_);
+  var serviceFee = TAX_SERVICE_FEE_CODES_.indexOf(code) >= 0 &&
+    taxServiceFeePhraseMatches_(purpose);
+  var reduced = !serviceFee && taxWordsMatch_(purpose, TAX_REDUCED_WORDS_);
+  var excluded = !serviceFee && taxWordsMatch_(purpose, TAX_REDUCED_EXCLUDE_WORDS_);
   if (reduced && excluded) return taxUndecided_('FOOD_AMBIGUOUS');
   var date = taxDateValue_(source.date);
   if (date === null) return taxUndecided_('DATE_INVALID');

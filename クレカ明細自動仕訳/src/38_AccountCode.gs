@@ -529,12 +529,95 @@ function appendAccountListEntries_(customer, fileId, leaseId, entries) {
 }
 
 /**
- * 用件の言い方（`ACCOUNT_STRONG_PHRASES_`）の区間の中に丸ごと入る当たりを
- * 選ぶ（仕様 1.0 §4.1。純粋な関数）。
+ * 言い方の直後が「込み・含む・別・無し」か（仕様 1.2 §4.2 の 1・§5.2。純粋な
+ * 関数）。
+ *
+ * `key` は NFKC・カタカナにそろえたあとの文字列（`usageWordKey_`）を渡す。
+ *「税込」は当たらない（「高速代（税込）」は言い方を使う）。
+ *
+ * @param {string} rest 言い方の直後の文字
+ * @return {boolean} 直後が「込み・含む・別・無し」なら true
+ */
+function usagePhraseExcludedAfter_(rest) {
+  var text = rest === null || rest === undefined ? '' : String(rest);
+  return /^(代金|代|費用|費|料金|料|金|用|等|ナド)?[()・、,]*(込|コミ|含|別途|別$|別\)|無料|無シ|ナシ|不要)/.test(text);
+}
+
+/**
+ * 弱い言葉（`ACCOUNT_WEAK_WORDS_`）の当たりを、ほかの当たりに譲る
+ * （仕様 1.2 §4.1。純粋な関数）。`hits` は書き換えない。
  *
  * @param {string} key `usageWordKey_` の後の用途
  * @param {!Array<{row:!Object, position:number}>} hits 辞書の言葉の当たり
- * @return {!Array<{row:!Object, position:number}>} 区間の中の一番前。無ければ空
+ * @return {!Array<{row:!Object, position:number}>}
+ */
+function accountWithoutWeakHits_(key, hits) {
+  var source = hits || [];
+  var weakKeys = (ACCOUNT_WEAK_WORDS_ || []).map(function(word) {
+    return usageWordKey_(word);
+  });
+  var feeKeys = (ACCOUNT_FEE_WORDS_ || []).map(function(word) {
+    return usageWordKey_(word);
+  });
+  var weakHits = [];
+  var rest = [];
+  source.forEach(function(hit) {
+    if (!hit || !hit.row) {
+      rest.push(hit);
+      return;
+    }
+    var rowKey = usageWordKey_(hit.row.key);
+    var weak = weakKeys.indexOf(rowKey) >= 0 && !hit.row.customerId &&
+      hit.row.priority !== true;
+    if (weak) weakHits.push(hit);
+    else rest.push(hit);
+  });
+  // 弱い当たりが無ければ hits をそのまま返す。
+  if (!weakHits.length) return source;
+  var feeHits = rest.filter(function(hit) {
+    return hit && hit.row && feeKeys.indexOf(usageWordKey_(hit.row.key)) >= 0 &&
+      !hit.row.customerId;
+  });
+  var others = rest.filter(function(hit) {
+    return feeHits.indexOf(hit) < 0;
+  });
+  // ほかの当たりがあれば、弱い当たりを除いた残り（手数料も含む）。
+  if (others.length) return rest;
+  // 手数料だけなら、代行業者の手数料は課税の支払手数料にする。
+  if (feeHits.length && usageWordKey_(key).indexOf(usageWordKey_('代行')) >= 0) return rest;
+  return weakHits;
+}
+
+/**
+ * 当たりから勝つ行を出す（一番前 → 一番長い）。仕様 1.2 §4.3 の 2 と 4 で
+ * 同じものを使う。`hits` は書き換えない。
+ *
+ * @param {!Array<{row:!Object, position:number}>} hits
+ * @return {!Array<{row:!Object, position:number}>}
+ */
+function accountWinnerHits_(hits) {
+  if (!hits || !hits.length) return [];
+  var firstPosition = Math.min.apply(null, hits.map(function(hit) {
+    return hit.position;
+  }));
+  var earliest = hits.filter(function(hit) {
+    return hit.position === firstPosition;
+  });
+  var longest = Math.max.apply(null, earliest.map(function(hit) {
+    return hit.row.key.length;
+  }));
+  return earliest.filter(function(hit) {
+    return hit.row.key.length === longest;
+  });
+}
+
+/**
+ * 用件の言い方（`ACCOUNT_STRONG_PHRASES_`）に重なる当たりを選ぶ
+ * （仕様 1.2 §4.2。純粋な関数）。`hits` は書き換えない。
+ *
+ * @param {string} key `usageWordKey_` の後の用途
+ * @param {!Array<{row:!Object, position:number}>} hits 辞書の言葉の当たり
+ * @return {!Array<{row:!Object, position:number}>} 重なる一番前。無ければ空
  */
 function accountStrongHits_(key, hits) {
   if (!key) return [];
@@ -547,28 +630,38 @@ function accountStrongHits_(key, hits) {
       var at = key.indexOf(phraseKey, from);
       if (at < 0) break;
       var to = at + phraseKey.length;
-      var next = key.charAt(to);
-      // 直後が「込」「行」なら別の用件（発送代込・発送代行）。
-      if (next !== '込' && next !== '行') spans.push({from: at, to: to});
+      var previous = at > 0 ? key.charAt(at - 1) : '';
+      // 直前が「・」「と」などの並びなら 1 回の支払いに 2 つの用件。
+      var joined = previous !== '' && '・、,+&/ト'.indexOf(previous) >= 0;
+      if (!joined && !usagePhraseExcludedAfter_(key.slice(to))) {
+        spans.push({from: at, to: to});
+      }
       from = at + 1;
     }
   });
   if (!spans.length) return [];
+  var contextKeys = (ACCOUNT_CONTEXT_WORDS_ || []).map(function(word) {
+    return usageWordKey_(word);
+  });
   var selected = [];
   (hits || []).forEach(function(hit) {
     if (!hit || !hit.row || hit.row.priority === true) return;
-    var wordKey = hit.row.key;
+    var wordKey = usageWordKey_(hit.row.key);
     if (!wordKey) return;
+    // 文脈の言葉（顧客別でない行）は選ばない。
+    if (!hit.row.customerId && contextKeys.indexOf(wordKey) >= 0) return;
     var position = -1;
-    spans.forEach(function(span) {
-      var from = span.from;
-      while (from <= span.to - wordKey.length) {
-        var at = key.indexOf(wordKey, from);
-        if (at < 0 || at + wordKey.length > span.to) break;
-        if (position < 0 || at < position) position = at;
-        from = at + 1;
-      }
-    });
+    var from = 0;
+    while (from <= key.length - wordKey.length) {
+      var at = key.indexOf(wordKey, from);
+      if (at < 0) break;
+      var end = at + wordKey.length;
+      var overlaps = spans.some(function(span) {
+        return at < span.to && end > span.from;
+      });
+      if (overlaps && (position < 0 || at < position)) position = at;
+      from = at + 1;
+    }
     if (position >= 0) selected.push({row: hit.row, position: position});
   });
   return selected;
@@ -647,26 +740,44 @@ function resolveAccountCode_(purpose, customer, masters, sheetList) {
     }
   }
 
-  // 優先の言葉が 1 つも当たらなかったときは、用件の言い方の区間の中に
-  // 丸ごと入る当たりだけを使う（仕様 1.0 §4.2）。顧客別の行が区間の外で
-  // 当たっているときは、顧客の言い方をそのまま残す。
+  // 優先の言葉が 1 つも当たらなかったときは、弱い言葉を譲り（§4.1）、
+  // 「仕入れ」「携帯」などだけで決まった答えを用件の言い方（§4.2）で
+  // 覆す（仕様 1.2 §4.3）。
+  var finalists;
   if (preferred.length === 0) {
-    var strong = accountStrongHits_(key, hits);
-    if (strong.length) {
-      var hasCustomerHit = hits.some(function(hit) {
-        return Boolean(hit.row.customerId);
+    hits = accountWithoutWeakHits_(key, hits);
+    finalists = accountWinnerHits_(hits);
+    var winnerCodes = [];
+    finalists.forEach(function(hit) {
+      if (winnerCodes.indexOf(hit.row.code) < 0) winnerCodes.push(hit.row.code);
+    });
+    var contextKeys = (ACCOUNT_CONTEXT_WORDS_ || []).map(function(word) {
+      return usageWordKey_(word);
+    });
+    var contextWinner = winnerCodes.length === 1 &&
+      (winnerCodes[0] === 712 || winnerCodes[0] === 843) &&
+      finalists.every(function(hit) {
+        return !hit.row.customerId &&
+          contextKeys.indexOf(usageWordKey_(hit.row.key)) >= 0;
       });
-      var strongHasCustomer = strong.some(function(hit) {
-        return Boolean(hit.row.customerId);
-      });
-      if (!hasCustomerHit || strongHasCustomer) hits = strong;
+    if (contextWinner) {
+      var strong = accountStrongHits_(key, hits);
+      if (strong.length) {
+        var strongCustomer = strong.filter(function(hit) {
+          return Boolean(hit.row.customerId);
+        });
+        var hasCustomerHit = hits.some(function(hit) {
+          return Boolean(hit.row.customerId);
+        });
+        if (!hasCustomerHit || strongCustomer.length) {
+          hits = strongCustomer.length ? strongCustomer : strong;
+          finalists = accountWinnerHits_(hits);
+        }
+      }
     }
+  } else {
+    finalists = accountWinnerHits_(hits);
   }
-
-  var firstPosition = Math.min.apply(null, hits.map(function(hit) { return hit.position; }));
-  hits = hits.filter(function(hit) { return hit.position === firstPosition; });
-  var longest = Math.max.apply(null, hits.map(function(hit) { return hit.row.key.length; }));
-  var finalists = hits.filter(function(hit) { return hit.row.key.length === longest; });
 
   var codes = [];
   finalists.forEach(function(hit) {
