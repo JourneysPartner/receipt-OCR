@@ -1,9 +1,10 @@
-# クレカ明細: freee 取込用の自動ダウンロード・一時的な失敗のやり直し・取り込み直しの待ちの表示 仕様 1.0
+# クレカ明細: freee 取込用の自動ダウンロード・一時的な失敗のやり直し・取り込み直しの待ちの表示 仕様 1.1
 
 - 2026-12-23 起こした。取り込み直しの受入（12-23）で出た利用者の依頼 3 つ:
   - **(a)** freee 取込用 Excel を作ったら、そのままダウンロードされる（今は［freee 取込用 Excel を作る］→［ダウンロード］の 2 段）。新しいタブは開かない。
   - **(b)** freee 取込用を作るときに Google 側の一時的な失敗（`drive.files.create` の `Transient failure`）で止まり、英語のまま「管理者へ連絡してください」と出た。自動でやり直し、だめなら日本語で知らせる。
   - **(c)** 取り込み直しの実行中（20〜30 秒）に、待っていることがわかる表示を出す。
+- 2026-12-23 1.1: 監査（Opus 5.5 xhigh の役。C0・H0・M4・L7）を受けて直した（§11）。利用者に見える違いは 2 つ: 行数が合わないときの注意の文（§6.1 `rowCount`）と、取り込み直しを実行すると最終確認が「古い」になること（§7.4）。
 - 本番への反映は 1 回にまとめる（利用者）。
 - リスク: 高として扱う（freee に入れるファイルの中身・一時ファイルの作成と削除）。監査は Opus 5.5 xhigh。
 - 実装は worktree の go-job（OpenCode + Go）。Claude はコード・テストを書かない。
@@ -18,7 +19,7 @@
 4. Google の公式は、500・502・503・504・429 と、403 のうち回数の制限（rate limit）を「間を空けてやり直す」としている。
 5. `freeeExportCreate_`（`src/46_FreeeExport.gs`）で一時的な失敗をやり直すのは、転記シートの読取（`freeeReadDestination_`）だけ。`Drive.Files.create`・`Sheets.Spreadsheets.get`・`batchUpdate`・読み返しは 1 回で諦める。今あるやり直しは番号（429・500・503）だけを見る所が多く、文だけの `Transient failure` は当たらないことがある。
 6. 英語の文は `classifyMenuError_`（`src/96_Menu.gs`）の最後の枝（どれにも当たらない誤り）が作る。
-7. 作る処理は転記シートに 1 セルも書かない。失敗したら一時ファイルを消す。消せなかったもの・応答だけが失われたものは、`appProperties` の印を頼りに `freeeCleanupOldExports_` が 60 分後に消す。**だから `create` をやり直しても、余った一時ファイルが作業用フォルダに最大 60 分残るだけで、freee や転記シートには影響しない。**
+7. 作る処理は転記シートに 1 セルも書かない。失敗したら一時ファイルを消す。消せなかったもの・応答だけが失われたものは、`appProperties` の印を頼りに `freeeCleanupOldExports_` が 60 分後に消す。**だから `create` をやり直しても、余った空の一時ファイルが、60 分たった後の次の作成のときまで作業用フォルダに残るだけで、freee や転記シートには影響しない。**
 8. 取り込み直しは「押す → 下見（`webAppPreviewReimport`）→ 確認の窓 → 実行（`webAppReimportFile`）→ 一覧の読み直し」。待ちは下見と実行の 2 か所。今は `formatSetBusy(true)` でボタンが灰色になるだけ。
 9. 記帳の待ち（`wait-dialog`）に、大きな字が点滅する見た目（`.wait-big`）がもうある。
 
@@ -46,10 +47,10 @@
 - S4 取り出しの失敗で、一時ファイルを消さない・例外を投げない・`ok: true` を変えない。
 - S5 取り出した Excel の行の数が、作った行の数と違うとわかったときは、自動で渡さない（§5.4 の 5）。
 - S6 作る途中（取り出しより前）の失敗では、今までどおり一時ファイルを消す。
-- S7 返事を待つ間に顧客・転記先・最終確認が変わったら、**保存しない**（遅れた返事は捨てる）。別の顧客のファイルが落ちてこない。
+- S7 返事を待つ間に顧客・転記先・最終確認が変わったら、または取り込み直しを実行したら、**保存しない**（遅れた返事は捨てる）。取り込み直しより前に作ったものは、［もう一度ダウンロード］でも出さない（§7.4）。別の顧客のファイルが落ちてこない。
 - S8 認可の誤り（`AuthorizationError`）・中身の誤り・監査の失敗は「一時的な失敗」にしない。今と同じ止まり方をする。
 - S9 アクセストークン・ファイルの ID・店名・摘要を、新しく足す記録（`Logger.log`）・返事のキー・お知らせに出さない（今ある `exportSpreadsheetId` は除く）。
-- S10 やり直しの待ちは 1 回の実行で合計 30 秒まで。
+- S10 やり直しの待ちは 1 回の実行で合計 30 秒まで（転記シートの読取の待ちも数える。読取は今の 3 回を減らさない）。作り始めから 4 分たったら、もうやり直さず、取り出しも始めない。
 - S11 取り込み直しの窓は表示だけ。サーバーへ送る引数・呼ぶ回数・確認の窓・お知らせの文は 1 文字も変わらない。例外のときも必ず閉じる。
 
 ## 5. サーバー
@@ -62,12 +63,12 @@
 2. `error.code` が `'TRANSIENT_SHEETS_ERROR'`・`'TRANSIENT_DRIVE_ERROR'` → `true`。
 3. `Number(error.code || error.status || (error.details && error.details.code))` が 429・500・502・503・504 → `true`。
 4. `String(error.message)` が次のどれかを含む（大文字小文字を問わない）→ `true`:
-   `Transient failure`／`Internal error`／`Internal Server Error`／`Backend Error`／`Service unavailable`・`Service is unavailable`・`Service temporarily unavailable`／`Empty response`／`server error occurred`／`rate limit exceeded`／`Service <名前> failed while accessing`／`サーバー エラーが発生`（空白なしも）／`接続できなくなりました`。
+   `Transient failure`／`Internal error`／`Internal Server Error`／`Backend Error`／`Service unavailable`・`Service is unavailable`・`Service temporarily unavailable`／`Empty response`／`server error occurred`／`rate limit exceeded`／`Service <名前> failed while accessing`／`timed out while accessing`／`currently unavailable`／`Service error`／`サービスエラー`／`サーバー エラーが発生`（空白なしも）／`接続できなくなりました`。
 5. それ以外 → `false`。**文の中の数字（`500` など）だけでは真にしない**（「500 行目」などを取り違えないため）。
 
 ### 5.2 `freeeWithRetry_(retry, label, fn)`（`46`・新規）
 
-- `retry` は `{sleptMs: 0, count: 0}`。`freeeExportCreate_` の始めに 1 つ作り、全部の呼出しで使い回す。
+- `retry` は `{sleptMs: 0, count: 0, startedAt: Date.now()}`。始めから 4 分（`FREEE_EXPORT_RETRY_DEADLINE_MS_`）を過ぎていたら、やり直さずに投げる。`freeeExportCreate_` の始めに 1 つ作り、全部の呼出しで使い回す。
 - `fn()` を最大 4 回（最初の 1 回＋やり直し 3 回）。
 - 例外が `freeeTransientError_` で `false`、または 4 回目なら、そのまま投げる。
 - 待ちは `computeBackoffMs(attempt)`（`attempt` は 1・2・3）。`retry.sleptMs + 待ち > 30000`（定数 `FREEE_EXPORT_RETRY_BUDGET_MS_`）なら待たずに投げる。
@@ -85,23 +86,25 @@
 | `verify` | `freeeVerifyWritten_(...)` | 読むだけ |
 
 - 包まない: `appendAudit`（S2）・`freeeCleanupOldExports_`（今も失敗を飲み込む）・`finalReviewReconcile_`・`freeeCardNamesRowFor_`（自分のやり直しがある）。
-- `freeeReadDestination_` は、`transientFailure` の式に `|| freeeTransientError_(error)` を足すだけ。
+- `freeeReadDestination_` は、`transientFailure` の式に `|| freeeTransientError_(error)` を足し、文の中の番号は前後が数字でないときだけ当てる（`/(?:^|\D)(?:429|500|503)(?:\D|$)/`。「1500」を 500 と取り違えない）。`retry` を受け取り、待った時間を `sleptMs` に足す（回数は変えない）。
 - `create` より後の失敗で一時ファイルを消す `catch` はそのまま（S6）。
 
 ### 5.4 `freeeExportDownload_(exportFileId, expectedRowCount, retry)`（`46`・新規。例外を投げない）
 
 返す値は `{download: {base64, mimeType, bytes} | null, problem: null | コード}`。
 
+0. 始めから 4 分を過ぎていたら、呼ばずに `problem: 'TIME_BUDGET'`。
 1. `freeeWithRetry_(retry, 'export', ...)` の中で `UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(exportFileId) + '/export?mimeType=' + encodeURIComponent(<xlsx の MIME>), {method: 'get', headers: {Authorization: 'Bearer ' + ScriptApp.getOAuthToken()}, muteHttpExceptions: true})`。
    - xlsx の MIME は `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`。
-   - `fetch` 自体が投げたとき、状態が 429・500・502・503・504 のときは、`code` にその番号（投げたときは 503）を入れた `Error('export failed')` を投げてやり直させる。
+   - `fetch` 自体が投げたとき、状態が 429・500・502・503・504 のとき、403 で本文に `rateLimitExceeded`（大文字小文字を問わない）があるときは、`code` にその番号（投げたときは 503）を入れた `Error('export failed')` を投げてやり直させる。
    - 最後まで駄目 → `problem: 'TEMPORARY'`。
 2. 状態が 200 以外 → `problem: 'HTTP_ERROR'`。
 3. `response.getBlob().getBytes()`。空、または先頭 2 バイトが `P`・`K`（80・75）でない → `'NOT_XLSX'`。
 4. 8 MB（`8 * 1024 * 1024`）を超える → `'TOO_LARGE'`。
 5. 行の数の確かめ: `Utilities.unzip(Utilities.newBlob(bytes, 'application/zip'))` から `xl/worksheets/` で始まり `.xml` で終わる最初の 1 つを読み、`<c r="列行" …>…<v>` の形のセル（値のあるセル）の行番号の最大を取る。
    - 取れて、`expectedRowCount`（データ行＋見出しの 1）と**違う** → `'ROW_COUNT'`。
-   - 形が思ったものと違って**取れない**（`unzip` が投げた・当たるセルが 0）→ 止めない。記録に `rowCheck=UNREADABLE` を残して進む。中身は読み返し（S3）で確かめ済みで、今のダウンロードにもこの確かめは無い。Google の xlsx の中の形は手元に見本が無く未確認なので、受入で記録を見る（§9 の 3）。
+   - シートの XML に `<sheetData` があるのに、セル（`<c` のタグ）が 1 つも無い（空のシート）→ `'ROW_COUNT'`（`rowCheck=MISMATCH`）。
+   - 形が思ったものと違って**取れない**（`unzip` が投げた・セルはあるが行番号や値が読めない）→ 止めない。記録に `rowCheck=UNREADABLE` を残して進む。中身は読み返し（S3）で確かめ済みで、今のダウンロードにもこの確かめは無い。Google の xlsx の中の形は手元に見本が無く未確認なので、受入で記録を見る（§9 の 3）。
 6. `Utilities.base64Encode(bytes)` で返す。`problem: null`。
 7. どこで投げても `catch` で `{download: null, problem: 'UNEXPECTED'}`。
 8. 終わりに 1 行: `Logger.log('FREEE_EXPORT_DOWNLOAD ' + JSON.stringify({problem, bytes, rowCheck, retries: retry.count, ms}))`（`rowCheck` は `OK`・`MISMATCH`・`UNREADABLE`・`NONE`。S9）。
@@ -110,6 +113,7 @@
 
 ### 5.5 `freeeTemporaryStop_(error, destinationId)`（`46`・新規）と `80` の入口
 
+- `error.freeeAuditFailure === true` → `null`（S8。`appendAudit` が投げたとき、`freeeExportCreate_` が**同じ誤り**にこの印を付けて投げ直す。文がどうであれ、監査の失敗は今と同じ止まり方）。
 - `freeeTransientError_(error)` が偽 → `null`。
 - `isSheetsQuotaError_(error)` が真（429・`Quota exceeded`）→ `null`。今ある日本語（「読取の割当（1分あたりの上限）を超えました。1分ほど待って…」）に任せる。
 - それ以外 → `freeeExportStop_('TEMPORARY', 'GOOGLE_TEMPORARY', [freeeStopEntry_('GOOGLE_TEMPORARY')], destinationId)`。`Logger.log('FREEE_EXPORT temporary failure')` を 1 行。
@@ -124,6 +128,7 @@
 | `autoDownloaded(rows)` | freee 取込用 Excel をダウンロードしました（N 行）。始まらないときは［もう一度ダウンロード］を押してください。 |
 | `downloadAgain` | もう一度ダウンロード |
 | `download` | ダウンロード |
+| `rowCount(rows)` | freee 取込用を作りましたが、取り出した Excel の行数が合わなかったので、自動では渡しませんでした。［ダウンロード］を押して開き、データが N 行あるか確かめてから freee に取り込んでください。 |
 | `connection` | 通信が途切れました。1〜2 分待ってから、もう一度［freee 取込用 Excel を作る］を押してください。 |
 | `codes.GOOGLE_TEMPORARY` | Google 側の一時的な不具合です。1〜2 分待ってから、もう一度［freee 取込用 Excel を作る］を押してください。（改行）転記シートの中身は変わっていません。何度か試しても同じときは管理者へ連絡してください。 |
 
@@ -139,7 +144,7 @@
 
 1. `state.freeeExport` を今の 4 つのキーで作る。
 2. `result.download` に中身（`base64`）があれば `saveBase64File(...)`（名前は `result.fileName`）。`true` なら `state.freeeExport.file = {base64, mimeType, fileName}`、文は `autoDownloaded(rows)`、ボタンの字は `downloadAgain`。
-3. `download` が無い、または `false` なら、`file` を持たず、文は今の `created(rows)`、ボタンの字は `download`＝今と同じ動き。
+3. `download` が無い、または `false` なら、`file` を持たず、文は今の `created(rows)`、ボタンの字は `download`＝今と同じ動き。ただし `result.downloadProblem === 'ROW_COUNT'` のときは、文を `rowCount(rows)` にし、同じ文を上のお知らせ（`warning`）にも出す。
 4. 税区分の空・不一致の承知の文は、どちらの場合も今と同じく後ろに足す。ボタンを出す。
 5. `catch`: `error.name` か `error.message` が `NetworkError`・`Connection failure` を含むなら `TEXT.freee.connection`、ほかは今の `failureMessage(error)`。お知らせとボタンの横の両方。
 
@@ -178,6 +183,14 @@ id は要素を集める一覧に足す。
 
 それぞれ `try { … } finally { closeBusyDialog(); }`。**確認の窓とお知らせを出すより前に閉じる**。名前は今の `reimportMessageFileName` で出す。
 
+### 7.4 取り込み直しと freee 取込用（監査 M4）
+
+確認の窓で「実行」を選んだ後、`webAppReimportFile` を**呼ぶ直前**に `staleFinalReviewForReimport()`（新規）を呼ぶ。転記先の行が消えるので、最終確認も、作ってある・作っている途中の freee 取込用も古くなるため。返事の成否によらず戻さない。
+
+- `state.finalRequest += 1`（読んでいる途中の最終確認の返事も捨てる）・`state.finalLoading = false`・`state.finalReviewedFor = null`・`resetFreeeExport()`。
+- 呼ぶ前に最終確認が開かれていた、または読んでいる途中だったときだけ、`final-verdict`（`stale`）と `showFinalSummary('stale', …)` に「ファイルを取り込み直したため、最終確認の結果は古くなりました。「最終確認を表示」を押し直してください。」。どちらでもなければ何も出さない。
+- 下見・確認の窓でやめたときは呼ばない。お知らせの文・サーバーへの引数は変えない（S11）。
+
 ## 8. テストと変異
 
 ### 8.1 足すテスト（値は全部架空）
@@ -213,6 +226,15 @@ id は要素を集める一覧に足す。
 - reimport U10: 下見・実行が失敗の返事／例外でも窓が閉じ、時計が止まる。
 - reimport U11: 経過が進む・90 秒で `busy-late`・Esc で `preventDefault`。
 
+監査の後に足すもの（1.1）:
+
+- fx 36 に: 空のシート（`<sheetData/>`、セルの無い行だけ）→ `ROW_COUNT`。403 で `rateLimitExceeded` → やり直す。
+- fx 39: `appendAudit` が一時的に見える文で投げても、**画面の入口**（`webAppCreateFreeeExport`）から `GOOGLE_TEMPORARY` にならず、今と同じ例外。
+- fx 40: 2 か所以上が失敗しても待ちの合計は 30 秒以内。4 分を過ぎたらやり直さない・取り出しを始めない（`TIME_BUDGET`、`ok: true`）。
+- fx 41: 転記シートの読取で「Max rows: 1500」のような文はやり直さず、一時的な失敗にもしない。§5.1 に足した文は当たる。
+- fxu 18: `ROW_COUNT` → `rowCount` の文（横とお知らせ）・保存 0 回・［ダウンロード］。
+- reimport U12: 作っている途中／作った後／最終確認を読んでいる途中に取り込み直す → 遅れた返事で保存 0 回・［もう一度ダウンロード］は消える・最終確認は「古い」。失敗の返事・例外でも同じ。やめたときは何も変わらない。
+
 試験の助け: `gas-stubs.js` に `Utilities.base64Encode`・`unzip`、`fetch` の返事に `getBlob`、`Drive.Files.create` の失敗の仕込み。`kw26-ui-helpers.js` に `document.body`・`Node.click`・`atob`・`Blob`・`URL` の偽物。10 秒以上の `setTimeout` は `unref()` する（60 秒の後始末で子プロセスが終わらなくなるのを防ぐ）。
 
 ### 8.2 変異（入れて赤を確かめ、戻す）
@@ -231,6 +253,11 @@ id は要素を集める一覧に足す。
 | Y10 | 画面: 保存が失敗してもボタンの道に戻らない | fxu 13 |
 | Y11 | 画面: `finally` をやめて成功のときだけ閉じる | reimport U10 |
 | Y12 | 画面: 確認の窓を出した後に閉じる | reimport U8 |
+| Y13 | 空のシートを `UNREADABLE` で通す | fx 36 |
+| Y14 | 監査の失敗の印を付けない | fx 39 |
+| Y15 | label ごとに別の `retry` を使う | fx 40 |
+| Y16 | 画面: `staleFinalReviewForReimport` を呼ばない／返事が成功のときだけ呼ぶ | reimport U12 |
+| Y17 | 画面: `ROW_COUNT` でも今の文を出す | fxu 18 |
 
 ## 9. 本番での手順
 
@@ -253,4 +280,10 @@ id は要素を集める一覧に足す。
 
 ## 11. 実装と監査の記録
 
-（これから）
+1. **サーバー（12-23）**: go-job 1 回（21 分・$0.13）、ブランチ `go/freee-download-wait` の `e61460a`。fx 28〜38、変異 Y1〜Y7 は全部赤。
+2. **画面（12-23）**: go-job 1 回（36 分・$0.11）、`912849d`。fxu 11〜17・reimport U8〜U11、変異 Y8〜Y12 は全部赤。
+3. **全テスト（12-23・worktree）**: 8 つに分けて同時に流し 2753/2850（168 秒）。落ちた 97 件は全部 `test/fixtures/` が無いため（ENOENT）。
+4. **監査（12-23、Opus xhigh）**: Critical 0・High 0・Medium 4・Low 7。
+   - M1 空のシートが行数の確かめを通る → §5.4 の 5 を直す。M2 `ROW_COUNT` が利用者に見えない → §6.1・§6.3。M3 監査の記録の失敗が「一時的」になり S8 に反する → §5.5。M4 取り込み直しをしても freee 取込用が古くならない（前からの穴。自動の保存で広がる）→ §7.4。
+   - L1（番号の取り違え）・L2（足りない文）・L3（4 分の上限）・L4（待ちの合計）・L5 の 403・L7（この仕様の言い方）も直す。
+   - 直さず記録: L5 の後半（`fetch` が投げたら権限の失敗でもやり直す。最後は今のボタンに戻るので害なし）、L6（バイト列の受け渡しが 3 回。ふつうの大きさでは問題なし）。
