@@ -10474,11 +10474,27 @@ module.exports = ({test, assert, gas}) => {
     });
   });
 
-  function reimportBrowserWorld(responses = {}) {
+  function reimportBrowserWorld(responses = {}, options = {}) {
     const allResponses = Object.assign({
       webAppListFolder: () => ({kind: 'FILES', files: []}),
       webAppListDestinations: () => ({destinations: []})
     }, responses);
+    const RealDate = Date;
+    let nowValue = options.now === undefined ? RealDate.now() : Number(options.now);
+    class FakeDate extends RealDate {
+      constructor(...args) {
+        if (args.length) super(...args);
+        else super(nowValue);
+      }
+      static now() { return nowValue; }
+    }
+    const intervals = new Map();
+    const intervalDelays = new Map();
+    let nextIntervalId = 1;
+    function advance(ms) {
+      nowValue += Number(ms) || 0;
+      Array.from(intervals.values()).forEach((fn) => fn());
+    }
     class Node {
       constructor(tag = 'div') {
         this.tagName = tag.toUpperCase(); this.children = []; this.parentNode = null;
@@ -10584,9 +10600,18 @@ module.exports = ({test, assert, gas}) => {
       '    bootstrap();',
       '    globalThis.__ui = {state, el, window, renderFiles, formatSetBusy, loadFiles, reimportFileFlow: typeof reimportFileFlow === "function" ? reimportFileFlow : null, reimportConfirm: typeof reimportConfirm === "function" ? reimportConfirm : null};');
     const sandbox = {document, google: {script: {run: runner}}, window: {open() { return {}; }},
-      setTimeout, clearTimeout, setInterval() { return 1; }, clearInterval() {}, console};
+      setTimeout, clearTimeout,
+      setInterval(fn, ms) {
+        const id = nextIntervalId++;
+        intervals.set(id, fn);
+        intervalDelays.set(id, ms);
+        return id;
+      },
+      clearInterval(id) { intervals.delete(id); intervalDelays.delete(id); }, console,
+      Date: options.clock === true ? FakeDate : RealDate};
     vm.runInNewContext(script, sandbox);
-    return {ui: sandbox.__ui, document, calls, pending, ids, root, Node, runner};
+    return {ui: sandbox.__ui, document, calls, pending, ids, root, Node, runner,
+      intervals, intervalDelays, advance, setNow(ms) { nowValue = Number(ms); }};
   }
 
   function reimportUiWorld(files, responses = {}) {
@@ -10933,6 +10958,204 @@ module.exports = ({test, assert, gas}) => {
       assert.deepEqual(world.calls.map((entry) => entry.name),
         ['webAppPreviewReimport', 'webAppReimportFile', 'webAppListFolder', 'webAppListDestinations']);
     }
+  });
+
+  asyncClientTest('reimport U8: 下見と実行の間に待ちの窓を出し、確認の窓の前と返事の前に閉じる', async () => {
+    const file = uiFile();
+    const world = reimportUiWorld([file], {
+      webAppPreviewReimport: {defer: true},
+      webAppReimportFile: {defer: true}
+    });
+    const pending = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+    await uiFlush();
+    assert.equal(world.ids['busy-dialog'].open, true);
+    assert.equal(world.ids['busy-title'].textContent, '確かめています');
+    assert.equal(world.ids['busy-desc'].textContent,
+      '「A.csv」の取引・要確認・転記先の行を数えています。');
+    assert.equal(world.ids['busy-elapsed'].textContent, '経過 0:00');
+    assert.equal(world.ids['busy-late'].hidden, true);
+    assert.equal(world.intervals.size, 1);
+
+    const previewRequest = world.pending.shift();
+    assert.equal(previewRequest.name, 'webAppPreviewReimport');
+    assert.deepEqual(plain(previewRequest.args), ['C001', 'card', 'a']);
+    previewRequest.reply(uiPreview());
+    await uiFlush();
+    assert.equal(world.ids['reimport-dialog'].open, true);
+    assert.equal(world.ids['busy-dialog'].open, false, '確認の窓を出す前に待ちの窓を閉じる');
+    assert.equal(world.intervals.size, 0);
+
+    world.ids['reimport-submit'].fire('click');
+    await uiFlush();
+    const runRequest = world.pending.shift();
+    assert.equal(runRequest.name, 'webAppReimportFile');
+    assert.deepEqual(plain(runRequest.args), ['C001', 'card', 'a',
+      {token: 'tok-u6', notImportedToFreee: false}]);
+    assert.equal(world.ids['busy-dialog'].open, true);
+    assert.equal(world.ids['busy-title'].textContent, '取り込み直しています');
+    assert.equal(world.ids['busy-desc'].textContent,
+      '「A.csv」を取込待ちに戻しています。20〜30 秒ほどかかります。終わるまでこの画面を閉じないでください。');
+    assert.equal(world.ids['busy-elapsed'].textContent, '経過 0:00');
+    assert.equal(world.intervals.size, 1);
+
+    runRequest.reply({ok: true, fileName: 'A.csv', rowsCleared: 1, reviewsClosed: 0,
+      renameState: 'OK', waitMinutes: 0});
+    await uiFlush();
+    await pending;
+    await uiFlush();
+    assert.equal(world.ids['busy-dialog'].open, false);
+    assert.equal(world.intervals.size, 0);
+    assert.equal(world.ids.notice.textContent,
+      '「A.csv」を取込待ちに戻しました（行 1 行を空にし、要確認 0 件を閉じました）。［記帳を実行］で取り込みます。');
+    assert.deepEqual(world.calls.map((entry) => entry.name),
+      ['webAppPreviewReimport', 'webAppReimportFile', 'webAppListFolder', 'webAppListDestinations']);
+  });
+
+  asyncClientTest('reimport U9: 続きのときは続きの文を出し、やめたら実行の窓は出ない', async () => {
+    const resumeFile = uiFile({reimportPending: true});
+    let world = reimportUiWorld([resumeFile], {
+      webAppPreviewReimport: () => uiPreview({resume: true, step: 'ROWS'}),
+      webAppReimportFile: {defer: true}
+    });
+    let promise = reimportButtons(world, '取り込み直しの続き')[0].fire('click')[0];
+    await uiFlush();
+    assert.equal(world.ids['reimport-dialog'].open, true);
+    assert.equal(world.ids['busy-dialog'].open, false);
+    assert.equal(world.intervals.size, 0);
+    world.ids['reimport-submit'].fire('click');
+    await uiFlush();
+    const request = world.pending.shift();
+    assert.equal(request.name, 'webAppReimportFile');
+    assert.equal(world.ids['busy-dialog'].open, true);
+    assert.equal(world.ids['busy-title'].textContent, '続きを実行しています');
+    assert.equal(world.ids['busy-desc'].textContent,
+      '「A.csv」の取り込み直しの続きを実行しています。終わるまでこの画面を閉じないでください。');
+    assert.equal(world.intervals.size, 1);
+    request.reply({ok: true, fileName: 'A.csv', rowsCleared: 1, reviewsClosed: 0,
+      renameState: 'OK', waitMinutes: 0});
+    await uiFlush();
+    await promise;
+    await uiFlush();
+    assert.equal(world.ids['busy-dialog'].open, false);
+    assert.equal(world.intervals.size, 0);
+
+    // やめたら実行の窓は出ない。
+    world = reimportUiWorld([resumeFile], {
+      webAppPreviewReimport: () => uiPreview({resume: true, step: 'ROWS'})
+    });
+    promise = reimportButtons(world, '取り込み直しの続き')[0].fire('click')[0];
+    await uiFlush();
+    assert.equal(world.ids['reimport-dialog'].open, true);
+    world.ids['reimport-cancel'].fire('click');
+    await promise;
+    await uiFlush();
+    assert.equal(world.calls.filter((entry) => entry.name === 'webAppReimportFile').length, 0);
+    assert.equal(world.ids['busy-dialog'].open, false);
+    assert.equal(world.intervals.size, 0);
+    assert.notEqual(world.ids['busy-title'].textContent, '続きを実行しています');
+    assert.notEqual(world.ids['busy-title'].textContent, '取り込み直しています');
+  });
+
+  asyncClientTest('reimport U10: 下見・実行の失敗の返事と例外でも窓を閉じ、時計を止める', async () => {
+    const file = uiFile();
+    const cases = [
+      {label: 'preview-failure-reply',
+        preview: {reply: {ok: false, code: 'STATE_CHANGED', state: null}},
+        text: '「A.csv」は状態が変わっています（現在: 不明）。一覧を読み直しました。'},
+      {label: 'preview-exception', preview: {error: new Error('下見が失敗')},
+        text: '下見が失敗'},
+      {label: 'run-failure-reply', preview: {reply: uiPreview()},
+        run: {reply: {ok: false, code: 'CHANGED_SINCE_PREVIEW'}},
+        text: '確認の後にこのファイルの取引・要確認・転記先の行が変わりました。もう一度押してください。'},
+      {label: 'run-exception', preview: {reply: uiPreview()},
+        run: {error: new Error('実行が失敗')}, text: '実行が失敗'}
+    ];
+    for (const entry of cases) {
+      const world = reimportUiWorld([file], {
+        webAppPreviewReimport: {defer: true},
+        webAppReimportFile: {defer: true}
+      });
+      const promise = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+      await uiFlush();
+      assert.equal(world.ids['busy-dialog'].open, true, entry.label + ' preview window');
+      assert.equal(world.intervals.size, 1, entry.label + ' preview timer');
+      const previewRequest = world.pending.shift();
+      assert.equal(previewRequest.name, 'webAppPreviewReimport');
+      if (entry.preview.error) previewRequest.reject(entry.preview.error);
+      else previewRequest.reply(entry.preview.reply);
+      await uiFlush();
+      if (entry.run) {
+        assert.equal(world.ids['reimport-dialog'].open, true, entry.label);
+        assert.equal(world.ids['busy-dialog'].open, false, entry.label + ' preview closed');
+        assert.equal(world.intervals.size, 0, entry.label + ' preview timer stopped');
+        world.ids['reimport-submit'].fire('click');
+        await uiFlush();
+        assert.equal(world.ids['busy-dialog'].open, true, entry.label + ' run window');
+        assert.equal(world.intervals.size, 1, entry.label + ' run timer');
+        const runRequest = world.pending.shift();
+        assert.equal(runRequest.name, 'webAppReimportFile');
+        if (entry.run.error) runRequest.reject(entry.run.error);
+        else runRequest.reply(entry.run.reply);
+      }
+      await promise;
+      await uiFlush();
+      assert.equal(world.ids['busy-dialog'].open, false, entry.label + ' closed');
+      assert.equal(world.intervals.size, 0, entry.label + ' timer stopped');
+      assert.equal(world.ids.notice.textContent, entry.text, entry.label);
+    }
+  });
+
+  asyncClientTest('reimport U11: 経過が進み、90 秒で遅れの文を出し、Esc は閉じない', async () => {
+    const now = Date.UTC(2026, 11, 23, 9, 0, 0);
+    const world = reimportBrowserWorld({
+      webAppListFolder: () => ({kind: 'FILES', files: [uiFile()]}),
+      webAppPreviewReimport: {defer: true}
+    }, {clock: true, now});
+    world.ui.state.customers = [{customerId: 'C001', customerName: '顧客一'}];
+    world.ui.state.selectedCustomerId = 'C001';
+    world.ui.state.selectedFolderId = 'card';
+    world.ui.state.viewGeneration = 1;
+    world.ui.state.files = [uiFile()];
+    world.ui.renderFiles();
+    const pending = reimportButtons(world, '取り込み直す')[0].fire('click')[0];
+    await uiFlush();
+    assert.equal(world.ids['busy-dialog'].open, true);
+    assert.equal(world.ids['busy-elapsed'].textContent, '経過 0:00');
+    assert.equal(world.ids['busy-late'].hidden, true);
+
+    world.advance(1000);
+    assert.equal(world.ids['busy-elapsed'].textContent, '経過 0:01');
+    world.advance(88000);
+    assert.equal(world.ids['busy-elapsed'].textContent, '経過 1:29');
+    assert.equal(world.ids['busy-late'].hidden, true);
+    world.advance(1000);
+    assert.equal(world.ids['busy-elapsed'].textContent, '経過 1:30');
+    assert.equal(world.ids['busy-late'].hidden, false);
+    assert.equal(world.ids['busy-late'].textContent,
+      'いつもより時間がかかっています。7 分たっても終わらないときは、画面を読み込み直してください。' +
+      '途中で止まっていれば、ファイル一覧に［取り込み直しの続き］が出ます。');
+
+    // Esc（cancel）は preventDefault で閉じない。
+    let prevented = false;
+    const listeners = world.ids['busy-dialog'].listeners.cancel || [];
+    assert.equal(listeners.length, 1);
+    listeners.forEach((listener) => listener({preventDefault() { prevented = true; }}));
+    assert.equal(prevented, true);
+    assert.equal(world.ids['busy-dialog'].open, true);
+
+    // それでもブラウザが閉じたときは開き直さない。
+    world.ids['busy-dialog'].close();
+    assert.equal(world.ids['busy-dialog'].open, false);
+    world.advance(1000);
+    assert.equal(world.ids['busy-dialog'].open, false);
+    assert.equal(world.ids['busy-elapsed'].textContent, '経過 1:31');
+
+    world.pending.shift().reply({ok: false, code: 'STATE_CHANGED', state: null});
+    await uiFlush();
+    await pending;
+    await uiFlush();
+    assert.equal(world.ids['busy-dialog'].open, false);
+    assert.equal(world.intervals.size, 0);
   });
 
   test('wait 6: IMPORT_CALL には待ちの本数だけを出し、ファイル名・ID・時刻を出さない', () => {

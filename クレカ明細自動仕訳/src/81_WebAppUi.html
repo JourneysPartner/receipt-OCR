@@ -694,6 +694,15 @@
     </div>
   </dialog>
 
+  <dialog id="busy-dialog" class="wait-dialog" aria-labelledby="busy-title" aria-describedby="busy-desc">
+    <div class="dialog-body">
+      <p id="busy-title" class="wait-big waiting blink"></p>
+      <p><span class="progress-arrows" aria-hidden="true"><span>→</span><span>→</span><span>→</span></span><span id="busy-elapsed"></span></p>
+      <p id="busy-desc"></p>
+      <p id="busy-late" hidden></p>
+    </div>
+  </dialog>
+
   <script>
   (function() {
     'use strict';
@@ -1081,6 +1090,12 @@
       // freee 取込用 Excel（仕様 §4.3〜§4.5）。本文・明細の文言は仕様の表のとおり。
       freee: Object.freeze({
         busy: 'freee 取込用を作っています…',
+        autoDownloaded: function(rows) {
+          return 'freee 取込用 Excel をダウンロードしました（' + rows + ' 行）。始まらないときは［もう一度ダウンロード］を押してください。';
+        },
+        downloadAgain: 'もう一度ダウンロード',
+        download: 'ダウンロード',
+        connection: '通信が途切れました。1〜2 分待ってから、もう一度［freee 取込用 Excel を作る］を押してください。',
         confirmTitle: 'freee 取込用 Excel',
         confirmText: function(problemCount) {
           return '最終確認で明細と一致していません（問題 ' + problemCount + ' 件）。\n' +
@@ -1110,6 +1125,8 @@
         },
         codes: Object.freeze({
           WORK_FOLDER_MISSING: '作業用フォルダが設定されていないため、freee 取込用を作れません。',
+          GOOGLE_TEMPORARY: 'Google 側の一時的な不具合です。1〜2 分待ってから、もう一度［freee 取込用 Excel を作る］を押してください。\n' +
+            '転記シートの中身は変わっていません。何度か試しても同じときは管理者へ連絡してください。',
           TEMPLATE_UNSUPPORTED: 'この顧客の転記シートには入金の列の設定が無いため、freee 取込用を作れません。',
           IMPORT_SHEET_MISSING: '転記シートに「取込用」のタブがありません。',
           HEADER_MISMATCH: function(stop) {
@@ -1606,6 +1623,7 @@
       , 'freee-count-note', 'freee-confirm-message', 'freee-confirm-cancel', 'freee-confirm-submit'
       , 'reimport-dialog', 'reimport-title', 'reimport-lines', 'reimport-ack-row', 'reimport-ack'
       , 'reimport-cancel', 'reimport-submit'
+      , 'busy-dialog', 'busy-title', 'busy-elapsed', 'busy-desc', 'busy-late'
     ].forEach(function(id) { el[id] = document.getElementById(id); });
     var activeProgressTimers = Object.create(null);
 
@@ -1784,6 +1802,40 @@
       if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '0:00';
       var seconds = Math.floor(ms / 1000);
       return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    }
+
+    // 取り込み直しの待ちの窓（仕様 §7）。時計は 1 つだけ持ち、開き直しでも増やさない。
+    var busyDialog = null;
+
+    function renderBusyDialog() {
+      var d = busyDialog;
+      if (!d) return;
+      var elapsed = Math.max(0, Date.now() - d.startedAt);
+      el['busy-elapsed'].textContent = '経過 ' + formatElapsed(elapsed);
+      el['busy-late'].hidden = elapsed < 90 * 1000;
+    }
+
+    function openBusyDialog(title, desc) {
+      if (busyDialog && busyDialog.timer !== null) clearInterval(busyDialog.timer);
+      busyDialog = {startedAt: Date.now(), timer: null};
+      el['busy-title'].textContent = title;
+      el['busy-desc'].textContent = desc;
+      el['busy-elapsed'].textContent = '経過 ' + formatElapsed(0);
+      el['busy-late'].textContent = 'いつもより時間がかかっています。7 分たっても終わらないときは、' +
+        '画面を読み込み直してください。途中で止まっていれば、ファイル一覧に［取り込み直しの続き］が出ます。';
+      el['busy-late'].hidden = true;
+      if (el['busy-dialog'].open !== true) {
+        if (typeof el['busy-dialog'].showModal === 'function') el['busy-dialog'].showModal();
+        else el['busy-dialog'].setAttribute('open', 'open');
+      }
+      busyDialog.timer = setInterval(renderBusyDialog, 1000);
+    }
+
+    function closeBusyDialog() {
+      if (busyDialog && busyDialog.timer !== null) clearInterval(busyDialog.timer);
+      busyDialog = null;
+      if (typeof el['busy-dialog'].close === 'function') el['busy-dialog'].close();
+      else el['busy-dialog'].removeAttribute('open');
     }
 
     function failedFileReasonLines(failReason) {
@@ -5179,10 +5231,46 @@
     }
 
     /**
-     * freee 取込用 Excel を作る（仕様 §4.3）。
+     * 取り出した Excel の中身を、新しいタブを開かずに保存する（仕様 §6.2）。
+     * 保存を始められなければ false（呼出し側は今までどおり［ダウンロード］ボタンで取れる）。
+     */
+    function saveBase64File(base64, mimeType, fileName) {
+      var url = null;
+      var link = null;
+      try {
+        var binary = atob(String(base64 || ''));
+        var bytes = new Uint8Array(binary.length);
+        for (var i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        var blob = new Blob([bytes], {type: mimeType});
+        url = URL.createObjectURL(blob);
+        link = document.createElement('a');
+        link.href = url;
+        link.download = fileName;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        link = null;
+        setTimeout(function() {
+          try { URL.revokeObjectURL(url); } catch (ignored) {}
+        }, 60 * 1000);
+        return true;
+      } catch (error) {
+        if (link && link.parentNode === document.body) document.body.removeChild(link);
+        if (url) {
+          try { URL.revokeObjectURL(url); } catch (ignored) {}
+        }
+        return false;
+      }
+    }
+
+    /**
+     * freee 取込用 Excel を作る（仕様 §4.3・§6.3）。
      *
-     * 作るとダウンロードを 2 段に分ける。サーバーの返事を待ってから
-     * `window.open` すると利用者の操作の外になり、ポップアップが止められるため。
+     * 作る返事に Excel の中身（`download`）も入れて返し、画面が保存する。
+     * 新しいタブは開かない（返事を待ってから `window.open` すると利用者の操作の外に
+     * なり、ポップアップが止められるため）。取り出せなかったとき・保存できなかった
+     * ときは、今までどおり［ダウンロード］ボタン（新しいタブ）で取れる。
      * `acceptUnbalanced` は確かめの画面で「実行する」を押したときだけ true。
      */
     async function createFreeeExport(acceptUnbalanced) {
@@ -5229,17 +5317,36 @@
           return;
         }
         var rows = Number(result.rows) || 0;
+        // 古い返事の確かめ（要求の番号・転記先）は済んでいる。保存はこの後で行う（S7）。
         state.freeeExport = {exportSpreadsheetId: result.exportSpreadsheetId,
           destinationId: destinationId, createdAtMs: Date.now(), rows: rows};
-        var status = TEXT.freee.created(rows);
+        var download = result.download;
+        var saved = false;
+        if (download && typeof download.base64 === 'string' && download.base64 !== '') {
+          saved = saveBase64File(download.base64, download.mimeType, result.fileName);
+        }
+        var status;
+        if (saved) {
+          state.freeeExport.file = {base64: download.base64,
+            mimeType: download.mimeType, fileName: result.fileName};
+          status = TEXT.freee.autoDownloaded(rows);
+          el['freee-download'].textContent = TEXT.freee.downloadAgain;
+        } else {
+          status = TEXT.freee.created(rows);
+          el['freee-download'].textContent = TEXT.freee.download;
+        }
         if (Number(result.emptyTaxRows) > 0) status += TEXT.freee.emptyTaxRows(Number(result.emptyTaxRows));
         if (result.unbalancedAccepted === true) status += TEXT.freee.unbalancedAccepted;
         el['freee-status'].textContent = status;
         el['freee-download'].hidden = false;
       } catch (error) {
         if (request === state.freeeRequest) {
-          showNotice(failureMessage(error), 'error');
-          el['freee-status'].textContent = TEXT.freee.stopped(failureMessage(error), 0);
+          var detail = (error && error.name ? String(error.name) : '') + ' ' +
+            (error && error.message ? String(error.message) : '');
+          var message = /NetworkError|Connection failure/.test(detail) ?
+            TEXT.freee.connection : failureMessage(error);
+          showNotice(message, 'error');
+          el['freee-status'].textContent = TEXT.freee.stopped(message, 0);
         }
       } finally {
         if (request === state.freeeRequest) {
@@ -5263,6 +5370,11 @@
         state.freeeExport = null;
         return;
       }
+      if (info.file && saveBase64File(info.file.base64, info.file.mimeType,
+          info.file.fileName)) {
+        el['freee-status'].textContent = TEXT.freee.downloaded(formatDate(new Date(), true));
+        return;
+      }
       var opened = window.open('https://docs.google.com/spreadsheets/d/' +
         encodeURIComponent(info.exportSpreadsheetId) + '/export?format=xlsx', '_blank');
       if (opened === null) {
@@ -5279,6 +5391,7 @@
       // 作っている途中で転記先や最終確認が変わったら、遅れて来る返事は捨てる。
       state.freeeBusy = false;
       el['freee-download'].hidden = true;
+      el['freee-download'].textContent = TEXT.freee.download;
       el['freee-status'].textContent = '';
     }
 
@@ -6454,8 +6567,15 @@
     }
 
     async function reimportFileAttempt(file) {
-      var preview = await gasCall('webAppPreviewReimport',
-        [state.selectedCustomerId, state.selectedFolderId, file.fileId]);
+      var preview;
+      openBusyDialog('確かめています',
+        '「' + reimportMessageFileName(null, file) + '」の取引・要確認・転記先の行を数えています。');
+      try {
+        preview = await gasCall('webAppPreviewReimport',
+          [state.selectedCustomerId, state.selectedFolderId, file.fileId]);
+      } finally {
+        closeBusyDialog();
+      }
       if (!preview || preview.ok !== true) {
         var previewCode = preview && preview.code;
         if (previewCode === 'STATE_CHANGED') {
@@ -6480,9 +6600,21 @@
       }
       var answer = await reimportConfirm(preview, file);
       if (!answer || answer.go !== true) return;
-      var result = await gasCall('webAppReimportFile', [state.selectedCustomerId,
-        state.selectedFolderId, file.fileId,
-        {token: preview.token, notImportedToFreee: answer.notImportedToFreee === true}]);
+      if (preview.resume === true) {
+        openBusyDialog('続きを実行しています',
+          '「' + reimportMessageFileName(null, file) + '」の取り込み直しの続きを実行しています。終わるまでこの画面を閉じないでください。');
+      } else {
+        openBusyDialog('取り込み直しています',
+          '「' + reimportMessageFileName(null, file) + '」を取込待ちに戻しています。20〜30 秒ほどかかります。終わるまでこの画面を閉じないでください。');
+      }
+      var result;
+      try {
+        result = await gasCall('webAppReimportFile', [state.selectedCustomerId,
+          state.selectedFolderId, file.fileId,
+          {token: preview.token, notImportedToFreee: answer.notImportedToFreee === true}]);
+      } finally {
+        closeBusyDialog();
+      }
       if (result && result.ok === true && result.code === 'ALREADY_DONE') {
         showNotice('「' + reimportMessageFileName(result, file) + '」の取り込み直しは前に終わっていました。記録を片付けました。',
           'success');
@@ -9104,6 +9236,9 @@
     el['wait-run'].addEventListener('click', function() {
       closeWaitDialog();
       startImport();
+    });
+    el['busy-dialog'].addEventListener('cancel', function(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
     });
     el['nav-settings'].addEventListener('click', openSettings);
     el['nav-import'].addEventListener('click', closeSettings);

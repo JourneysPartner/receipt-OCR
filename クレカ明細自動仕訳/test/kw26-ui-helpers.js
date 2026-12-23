@@ -18,6 +18,12 @@ const vm = require('node:vm');
     const intervals = new Map();
     const intervalDelays = new Map();
     let nextIntervalId = 1;
+    // 保存（`<a download>` の click）と Object URL の記録。
+    const savedFiles = [];
+    const objectUrls = [];
+    const revokedUrls = [];
+    let nextObjectUrlId = 1;
+    let urlFailure = options.urlFailure === true;
     class ObservedPromise extends Promise {
       static all(values) {
         const settled = values.map(() => false);
@@ -33,7 +39,7 @@ const vm = require('node:vm');
         this.listeners = {}; this._text = ''; this._value = ''; this.checked = false;
         this.selected = false; this.files = [];
         this.disabled = false; this.hidden = false; this.className = '';
-        this.dataset = {}; this.attributes = {};
+        this.dataset = {}; this.attributes = {}; this.style = {};
       }
       set textContent(value) {
         this.children.forEach((child) => { child.parentNode = null; });
@@ -98,6 +104,17 @@ const vm = require('node:vm');
       setAttribute(name, value) { this.attributes[name] = String(value); }
       getAttribute(name) { return this.attributes[name] || null; }
       scrollIntoView() { this.scrolled = true; }
+      click() {
+        if (this.tagName === 'A') {
+          const entry = objectUrls.find((item) => item.url === this.href);
+          savedFiles.push({
+            href: this.href, download: this.download, target: this.target,
+            attached: this.parentNode === root,
+            mimeType: entry ? entry.blob.type : null,
+            bytes: entry ? entry.blob.bytes.slice() : null
+          });
+        }
+      }
       showModal() { this.open = true; }
       close() { this.open = false; }
       querySelector(selector) { return find(this, selector)[0] || null; }
@@ -138,7 +155,8 @@ const vm = require('node:vm');
         return ids[id];
       },
       querySelector(selector) { return root.querySelector(selector); },
-      querySelectorAll(selector) { return root.querySelectorAll(selector); }
+      querySelectorAll(selector) { return root.querySelectorAll(selector); },
+      body: root
     };
     const calls = [];
     const pending = [];
@@ -192,19 +210,57 @@ const vm = require('node:vm');
     const script = /<script>([\s\S]*?)<\/script>/.exec(source)[1].replace(
       '    bootstrap();',
       '    globalThis.__ui = {state, el, startImport, startProgressTimer, TEXT, bootstrap, renderSelection, renderFiles, renderFormatPanel, previewFormat, saveFormat, returnFormatToCustomer, openFormat, chooseFolder, chooseCustomer, loadFinalReview, formatSetBusy, recheckCustomerFix: typeof recheckCustomerFix === "function" ? recheckCustomerFix : null, openSettings, closeSettings, loadRegistrationStart, inspectRegistration, chooseRegistrationFolder, chooseRegistrationStage, chooseRegistrationCustomer, submitRegistration, renderRegistration, registrationCanSubmit, registrationNameProblem, registrationCodeText, createFreeeExport, downloadFreeeExport, resetFreeeExport, chooseDestination, forgetFinalReview, markFinalReviewStale, switchSettingsView, loadFreeeCardStart, onFreeeCardCustomerChanged, renderFreeeCard, freeeCardChanges, freeeCardGroups, freeeCardStatusFor, uploadFreeeCardCsv, saveFreeeCardMappings, openFreeeCardForRegisteredCustomer, freeeCardFailureText, freeeStopText, chooseCashMode, applyViewMode, renderModeSwitch, loadCashOverview, renderCashPanel, startCashRunFromPanel, cashTrackRun, cashPollTick, pollCashStatus, applyCashStatus, renderCashBanner, dismissCashRun, cashResumeFromBootstrap, cashCodeText, cashClock, isMutationBusy, openCashRegistration, onCashRegCustomerChanged, inspectCashRegistration, chooseCashRegistrationFolder, submitCashRegistration, renderCashRegistration, openCashRegistrationForRegisteredCustomer, freeeConfigured, renderFreeeNav, openFreee, closeFreee, loadFreeeOverview, freeeScheduleRefresh, stopFreeeRefresh, renderFreeePanel, freeeCanPlan, freeeCanRun, freeeNewToken, openFreeeDialog, renderFreeeDialog, freeeDialogCount, submitFreeeDialog, closeFreeeDialog, freeeTrack, freeePollTick, applyFreeeStatus, freeeFinish, renderFreeeBanner, dismissFreeeResult, freeeCodeText, freeePhaseText, freeeCustomerLabel, freeeDateTime, freeeClock};');
+    class FakeBlob {
+      constructor(parts = [], options = {}) {
+        this.type = options && options.type ? String(options.type) : '';
+        const bytes = [];
+        for (const part of Array.isArray(parts) ? parts : [parts]) {
+          if (typeof part === 'string') {
+            bytes.push(...Buffer.from(part, 'utf8'));
+          } else if (part && typeof part.length === 'number') {
+            for (let index = 0; index < part.length; index += 1) {
+              bytes.push(Number(part[index]) & 0xff);
+            }
+          }
+        }
+        this.bytes = bytes;
+        this.size = bytes.length;
+      }
+    }
+    function fakeAtob(value) {
+      return Buffer.from(String(value), 'base64').toString('binary');
+    }
+    const URL = {
+      createObjectURL(blob) {
+        if (urlFailure) throw new Error('URL.createObjectURL failed');
+        const url = 'blob:fake-' + (nextObjectUrlId++);
+        objectUrls.push({url, blob});
+        return url;
+      },
+      revokeObjectURL(url) {
+        if (urlFailure) throw new Error('URL.revokeObjectURL failed');
+        revokedUrls.push(String(url));
+      }
+    };
+    const realSetTimeout = setTimeout;
     const sandbox = {document, Promise: ObservedPromise, google: {script: {run: runner}},
       window: {open(...args) {
         openedWindows.push(args);
         return typeof windowOpenResult === 'function' ? windowOpenResult(...args) : windowOpenResult;
       }},
       FileReader: FakeFileReader,
-      setTimeout, clearTimeout, setInterval(fn, ms) {
+      setTimeout(fn, delay, ...args) {
+        const handle = realSetTimeout(fn, delay, ...args);
+        if (Number(delay) >= 10000 && handle && typeof handle.unref === 'function') handle.unref();
+        return handle;
+      }, clearTimeout, setInterval(fn, ms) {
         const id = nextIntervalId++;
         intervals.set(id, fn);
         intervalDelays.set(id, ms);
         return id;
       },
       clearInterval(id) { intervals.delete(id); intervalDelays.delete(id); }, console,
+      atob: fakeAtob, Blob: FakeBlob, URL,
       crypto: options.crypto === undefined ? require('node:crypto').webcrypto : options.crypto,
       Date: options.clock === true ? FakeDate : RealDate};
     vm.runInNewContext(script, sandbox);
@@ -216,6 +272,7 @@ const vm = require('node:vm');
     }
     return {ui: sandbox.__ui, document, calls, pending, ids, root, Node, promiseGroups,
       intervals, intervalDelays, advance, setNow(ms) { nowValue = Number(ms); }, openedWindows,
+      savedFiles, objectUrls, revokedUrls, setUrlFailure(value) { urlFailure = value === true; },
       setWindowOpenResult(value) { windowOpenResult = value; },
       setFileReaderFailure(value) { fileReaderFailure = value === true; }};
   }
