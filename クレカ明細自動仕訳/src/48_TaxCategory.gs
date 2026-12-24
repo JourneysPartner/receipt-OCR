@@ -121,8 +121,8 @@ const TAX_REDUCED_EXCLUDE_WORDS_ = Object.freeze([
 /** G を決めない言葉（§3.3。課対仕入の行だけに当てる）。 */
 const TAX_UNDECIDED_WORDS_ = Object.freeze(['消費税', 'リボ', '分割']);
 
-/** 食品の言葉があっても 10% にする科目のコード（仕様 1.2 §5.2）。 */
-const TAX_SERVICE_FEE_CODES_ = Object.freeze([842, 854, 858, 859, 869]);
+/** 食品の言葉があっても 10% にする科目のコード（仕様 1.2 §5.2・1.3 §11.5）。 */
+const TAX_SERVICE_FEE_CODES_ = Object.freeze([842, 851, 854, 858, 859, 869]);
 
 /**
  * 食品の言葉があっても 10% にする言い方（仕様 1.2 §5.2。凍結）。
@@ -456,20 +456,28 @@ function taxWordsMatch_(purpose, words) {
 }
 
 /**
- * 用途に `TAX_SERVICE_FEE_PHRASES_` の言い方が、直後が「込み・含む・別・
- * 無し」でなく出るか（仕様 1.2 §5.2。純粋な関数）。
+ * 用途に、食品でも 10% にする言い方（`TAX_SERVICE_FEE_PHRASES_`・
+ * `ACCOUNT_STRONG_PHRASES_`・`ACCOUNT_CONNECTED_PHRASES_`）が出るか
+ * （仕様 1.2 §5.2・1.3 §11.5・1.4 §12.4。純粋な関数）。除外の注記があるときは
+ * 使わない。
+ *
+ * 限定・つながった言い方（`38_AccountCode.gs` の一覧）は、直後の条件か文脈の
+ * 言葉との間の理由の言葉があるときだけ使う。言い方は出る所を全部見る。
  */
 function taxServiceFeePhraseMatches_(purpose) {
   var key = usageWordKey_(purpose);
   if (!key) return false;
-  return TAX_SERVICE_FEE_PHRASES_.some(function(phrase) {
+  if (usageHasIncludedNote_(key)) return false;
+  var phrases = TAX_SERVICE_FEE_PHRASES_.concat(ACCOUNT_STRONG_PHRASES_ || [],
+    ACCOUNT_CONNECTED_PHRASES_ || []);
+  return phrases.some(function(phrase) {
     var phraseKey = usageWordKey_(phrase);
-    if (!phraseKey) return false;
+    if (phraseKey === '') return false;
     var from = 0;
     while (from <= key.length - phraseKey.length) {
       var at = key.indexOf(phraseKey, from);
       if (at < 0) break;
-      if (!usagePhraseExcludedAfter_(key.slice(at + phraseKey.length))) return true;
+      if (usagePhraseConditionOk_(key, phraseKey, at, true)) return true;
       from = at + 1;
     }
     return false;

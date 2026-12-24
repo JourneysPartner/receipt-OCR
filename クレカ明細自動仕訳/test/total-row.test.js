@@ -86,7 +86,7 @@ module.exports = ({test, assert, gas}) => {
 
   // ---------------- ttl 3 ----------------
 
-  test('ttl 3: 合　計・小計・半角空白入りも除外。日付がある行・読めない日付・店名が空・会員値引・用途の合計は残る', () => {
+  test('ttl 3: 合　計・小計・半角空白入り・合計額・【小計】・合計（税込）・ＥＴＣ利用合計も除外。日付がある行・読めない日付・店名が空・会員値引・用途の合計・合計で終わらない店名・会費などの合計は残る', () => {
     const rows = [
       ['利用日', '利用店名', '金額', '使用用途'],
       ['', '合　計', 100, ''],
@@ -96,15 +96,28 @@ module.exports = ({test, assert, gas}) => {
       ['不明', '合計', 500, ''],
       ['', '', 600, ''],
       ['', '会員値引（１回払い ￥５，４５６分）', -5456, ''],
-      ['', '架空店', 700, '合計']
+      ['', '架空店', 700, '合計'],
+      ['', 'ご利用合計額', 800, ''],
+      ['', '【小計】', 900, ''],
+      ['', '合計（税込）', 1000, ''],
+      ['', 'ＥＴＣ利用合計', 1100, ''],
+      ['', '東京小計器', 1200, ''],
+      ['', '合計企画', 1300, ''],
+      ['', '年会費合計', 1400, ''],
+      ['', '会員値引合計', 1500, ''],
+      ['', '分割払手数料合計', 1600, '']
     ];
     const parsed = parse(rows);
     assert.deepEqual(parsed.excludedRows.filter((entry) => entry.ruleId === '_totalRow'),
       [{sourceRow: 2, ruleId: '_totalRow'},
         {sourceRow: 3, ruleId: '_totalRow'},
-        {sourceRow: 4, ruleId: '_totalRow'}], JSON.stringify(parsed.excludedRows));
-    assert.deepEqual(parsed.txs.map((tx) => tx.sourceRow), [5, 6, 7, 8, 9],
-      JSON.stringify(parsed.txs));
+        {sourceRow: 4, ruleId: '_totalRow'},
+        {sourceRow: 10, ruleId: '_totalRow'},
+        {sourceRow: 11, ruleId: '_totalRow'},
+        {sourceRow: 12, ruleId: '_totalRow'},
+        {sourceRow: 13, ruleId: '_totalRow'}], JSON.stringify(parsed.excludedRows));
+    assert.deepEqual(parsed.txs.map((tx) => tx.sourceRow),
+      [5, 6, 7, 8, 9, 14, 15, 16, 17, 18], JSON.stringify(parsed.txs));
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 5).merchantOriginal, '合計商品');
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 6).dateUnreadable, true);
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 9).purpose, '合計');
