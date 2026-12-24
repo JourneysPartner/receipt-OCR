@@ -137,7 +137,7 @@ module.exports = ({test, assert, gas}) => {
 
   test('gt 1: 言葉の表と少額特例・印の 4 つの値・見出し', () => {
     assert.deepEqual(plain(evaluate('TAX_REDUCED_WORDS_')),
-      ['食品', '食材', '食料品', '食料', 'サプリ']);
+      ['食品', '食材', '食料品', '食料', 'サプリ', '菓子']);
     assert.deepEqual(plain(evaluate('TAX_REDUCED_EXCLUDE_WORDS_')),
       ['酒', 'アルコール', 'ビール', 'ワイン', '外食', 'イートイン']);
     assert.deepEqual(plain(evaluate('TAX_UNDECIDED_WORDS_')), ['消費税', 'リボ', '分割']);
@@ -203,7 +203,7 @@ module.exports = ({test, assert, gas}) => {
         name: '課対仕入10%'},
       {label: '859 年会費消費税',
         input: {accountCode: 859, purpose: '年会費消費税', amount: 110},
-        reason: 'UNDECIDED_WORD'},
+        name: '課対仕入10%'},
       {label: '866 家賃 フリマ',
         input: {accountCode: 866, purpose: '家賃', partnerName: '架空フリマ', amount: 50000},
         name: '課対仕入（控70）10%'},

@@ -338,6 +338,32 @@ function applyExclusionRules(row, rowNumber, cardFormat) {
     if (hit) return {excluded: true, ruleId: String(entry.id)};
   }
 
+  // 合計の行（店名の列に「合計」「小計」があり、日付が空）は金額の合計で
+  // あって取引ではない（仕様 1.2 §9）。形式ごとの規則の後に見るので、個別の
+  // 規則に当たった行はその規則の ID で記録される。形式ごとに
+  // `excludeTotalRows: false` で止められる。
+  var totalRowsDefault = rule.excludeTotalRows === undefined ?
+    true : toBool(rule.excludeTotalRows);
+  if (totalRowsDefault && dateBlank && dateIndex >= 0) {
+    var totalMerchantIndex = parserColumnIndex_(format.merchantColumn);
+    if (totalMerchantIndex >= 0) {
+      var totalMerchantCell = row[totalMerchantIndex];
+      var totalMerchantText = totalMerchantCell === null || totalMerchantCell === undefined ?
+        '' : cellToCanonicalString(totalMerchantCell);
+      var totalMerchantKey = String(totalMerchantText === null ? '' : totalMerchantText)
+        .normalize('NFKC').replace(/[\s\u3000*※=\-ー_・【】\[\]「」]/g, '');
+      // 合計・小計で終わる店名だけ。会費・手数料・値引などそれ自体が請求や
+      // 値引きの行かもしれないものは、今までどおり人が見る（仕様 1.3 §11.6・
+      // 1.5 §13.7・§13.12）。
+      var totalNamePattern = /(合計|小計)(\([^()]*\))?(金額|額)?[:：、。]?$/;
+      var notTotalName = !/会費|手数料|値引|割引|利息|利子|返金|キャッシュバック|金利|延滞|損害金|払戻|払い戻|還元|充当|保険料|サービス料|処理費|違約金|取消|返品|割戻/
+        .test(totalMerchantKey);
+      if (totalNamePattern.test(totalMerchantKey) && notTotalName) {
+        return {excluded: true, ruleId: '_totalRow'};
+      }
+    }
+  }
+
   // **日付・店名・用途が空で、金額の列が数として読めない行は取引ではない**
   // （2026-10-03）。家族カードの名義人ごとの小計行がこの形をしている ──
   // ドコモカード 11 列では利用金額の列に「＜甲野 太郎 様」、支払い金額の列に

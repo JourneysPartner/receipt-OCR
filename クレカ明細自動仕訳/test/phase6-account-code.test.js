@@ -728,14 +728,14 @@ module.exports = ({test, assert, gas}) => {
     const dry = plain(call('opsSeedAccountMasters', []));
     assert.equal(dry.applied, false);
     assert.equal(dry.accounts.toAdd.length, 39);
-    assert.equal(dry.words.toAdd.length, 99);
+    assert.equal(dry.words.toAdd.length, 120);
     assert.equal(accounts.getLastRow(), 1);
     assert.equal(words.getLastRow(), 1);
 
     const applied = plain(call('opsSeedAccountMasters', [true]));
     assert.equal(applied.applied, true);
     assert.equal(accounts.getLastRow(), 40);
-    assert.equal(words.getLastRow(), 100);
+    assert.equal(words.getLastRow(), 121);
     assert.notEqual(accounts.getRange(1, 2).getValue(), '');
     assert.notEqual(words.getRange(1, 2).getValue(), '');
     assert.equal(words.getRange(2, 6).getValue(), true);

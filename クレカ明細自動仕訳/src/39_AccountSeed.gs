@@ -78,8 +78,45 @@ var ACCOUNT_YIELD_TO_PURCHASE_WORDS_ = Object.freeze([
 /** 仕入高のコード。 */
 var ACCOUNT_PURCHASE_CODE_ = 712;
 
+// (B) で勝つ言い方。発送代は入れない（「仕入れ（発送代含む）」を仕入高のままにする）。
+var ACCOUNT_STRONG_PHRASES_ = Object.freeze([
+  '高速代', '高速費', '高速料', '高速利用料', '高速道路', '有料道路', 'ETC代', 'ETC料', 'ETC利用',
+  '駐車代', '駐車料', '駐車場', 'パーキング', 'タクシー', '電車代', '電車賃', '新幹線代', '新幹線料',
+  '航空券', '交通費', '宿泊', 'ホテル代', 'ガソリン代', 'ガソリン料', '給油', '事務手数料', '出張費'
+]);
+// 仕入の言葉と一緒のときだけ使う言い方（仕様 1.5 §13.2）。
+var ACCOUNT_PURCHASE_ONLY_PHRASES_ = Object.freeze(['出張費']);
+// 直後が「文の終わり・代・料・費・利用・(・)・・・、・,・行キ・帰リ・往復」の
+// ときだけ使う言い方（仕様 1.3 §11.3）。
+var ACCOUNT_BOUNDED_PHRASES_ = Object.freeze([
+  '駐車場', 'パーキング', 'タクシー', '宿泊', '給油', '高速道路', '有料道路'
+]);
+// 上の直後の条件に加えて、文脈の言葉との間に「タメ・為・際・時・行ク・行ツ・
+// 向カ」があるときだけ使う言い方（仕様 1.3 §11.3）。
+var ACCOUNT_CONNECTED_PHRASES_ = Object.freeze(['電車', '新幹線', 'ホテル', '高速']);
+// (B) で負ける言葉。答えがこの言葉だけで決まっていたときだけ (B) を見る。
+var ACCOUNT_CONTEXT_WORDS_ = Object.freeze([
+  '仕入', '携帯', 'スマホ', '電話', '仕入レ', '携帯電話', 'スマートフォン'
+]);
+// (A) の弱い言葉。ほかに当たる言葉があれば譲る。
+var ACCOUNT_WEAK_WORDS_ = Object.freeze([
+  '大会参加', '大会に必要', '大会費', '大会エントリー', '大会の参加', '大会出場',
+  '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明',
+  'オンラインサロン', 'オンランサロン', 'コワーキング', 'コーワーキング'
+]);
+// 弱い言葉も、この 3 つには譲らない（「住民票の発行手数料」「大会参加手数料」）。
+var ACCOUNT_FEE_WORDS_ = Object.freeze(['手数料', '事務手数料', '年会費']);
+// 仕入れの文脈の言葉と手数料だけなら譲らないサロン・コワーキングの言葉（仕様 1.5 §13.4）。
+var ACCOUNT_KEEP_OVER_PURCHASE_WORDS_ = Object.freeze([
+  'オンラインサロン', 'オンランサロン', 'コワーキング', 'コーワーキング'
+]);
+// 役所の証明書の言葉（仕様 1.3 §11.4 の 4）。
+var ACCOUNT_CERTIFICATE_WORDS_ = Object.freeze([
+  '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
+]);
+
 var ACCOUNT_SEED_WORDS_ = Object.freeze([
-  // 共通・優先なし（67 行）
+  // 共通・優先なし（88 行）
   {word: '仕入', code: 712, category: '共通', priority: false},
   {word: '仕入代', code: 712, category: '共通', priority: false},
   {word: '商品代', code: 712, category: '共通', priority: false},
@@ -147,6 +184,27 @@ var ACCOUNT_SEED_WORDS_ = Object.freeze([
   {word: '燃料', code: 851, category: '共通', priority: false},
   {word: '給油', code: 851, category: '共通', priority: false},
   {word: '梱包', code: 852, category: '共通', priority: false},
+  {word: '事務手数料', code: 869, category: '共通', priority: false},
+  {word: '大会参加', code: 869, category: '共通', priority: false},
+  {word: '大会に必要', code: 869, category: '共通', priority: false},
+  {word: '大会費', code: 869, category: '共通', priority: false},
+  {word: '大会エントリー', code: 869, category: '共通', priority: false},
+  {word: '大会の参加', code: 869, category: '共通', priority: false},
+  {word: '大会出場', code: 869, category: '共通', priority: false},
+  {word: 'オンラインサロン', code: 864, category: '共通', priority: false},
+  {word: 'オンランサロン', code: 864, category: '共通', priority: false},
+  {word: 'コワーキング', code: 846, category: '共通', priority: false},
+  {word: 'コーワーキング', code: 846, category: '共通', priority: false},
+  {word: '発送代', code: 854, category: '共通', priority: false},
+  {word: '発送費', code: 854, category: '共通', priority: false},
+  {word: '発送料', code: 854, category: '共通', priority: false},
+  {word: '住民票', code: 853, category: '共通', priority: false},
+  {word: '印鑑証明', code: 853, category: '共通', priority: false},
+  {word: '印鑑登録証明', code: 853, category: '共通', priority: false},
+  {word: '戸籍', code: 853, category: '共通', priority: false},
+  {word: '納税証明', code: 853, category: '共通', priority: false},
+  {word: '課税証明', code: 853, category: '共通', priority: false},
+  {word: '所得証明', code: 853, category: '共通', priority: false},
   // 個人だけ・優先（16 行）
   {word: '私用', code: 294, category: '個人だけ', priority: true},
   {word: '私的', code: 294, category: '個人だけ', priority: true},

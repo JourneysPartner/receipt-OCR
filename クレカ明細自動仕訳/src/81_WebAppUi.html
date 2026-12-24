@@ -5668,6 +5668,7 @@
 
     function formatExcludedReason(ruleId) {
       if (ruleId === '_dateAmountEmpty') return '利用日と金額が空';
+      if (ruleId === '_totalRow') return '合計の行';
       if (ruleId === '_noTransactionValue') {
         return '利用日・店名・用途が空で、金額の欄が数でない（名義人ごとの小計など）';
       }

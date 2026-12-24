@@ -110,8 +110,8 @@ const TAX_RATE_PERIODS_ = Object.freeze([
   Object.freeze({rate: 'REDUCED', suffix: '8%（軽）', from: '2019-10-01', to: '2027-03-31'})
 ]);
 
-/** 軽減 8% の言葉（§3.3。利用者の決定 2026-11-18）。 */
-const TAX_REDUCED_WORDS_ = Object.freeze(['食品', '食材', '食料品', '食料', 'サプリ']);
+/** 軽減 8% の言葉（§3.3。利用者の決定 2026-11-18・仕様 1.0 §5.1）。 */
+const TAX_REDUCED_WORDS_ = Object.freeze(['食品', '食材', '食料品', '食料', 'サプリ', '菓子']);
 
 /** 軽減にしない言葉（§3.3）。 */
 const TAX_REDUCED_EXCLUDE_WORDS_ = Object.freeze([
@@ -120,6 +120,38 @@ const TAX_REDUCED_EXCLUDE_WORDS_ = Object.freeze([
 
 /** G を決めない言葉（§3.3。課対仕入の行だけに当てる）。 */
 const TAX_UNDECIDED_WORDS_ = Object.freeze(['消費税', 'リボ', '分割']);
+
+/** 食品の言葉があっても 10% にする科目のコード（仕様 1.2 §5.2・1.3 §11.5）。 */
+const TAX_SERVICE_FEE_CODES_ = Object.freeze([842, 851, 854, 858, 859, 869]);
+
+/**
+ * 食品の言葉があっても 10% にする言い方（仕様 1.2 §5.2。凍結）。
+ * 直後が「込み・含む・別・無し」のときは使わない。
+ */
+const TAX_SERVICE_FEE_PHRASES_ = Object.freeze([
+  '発送代', '発送費', '発送料', '送料', '配送料', '配送代', '配送費', '宅配代', '宅配料', '運賃',
+  '高速代', '高速料', 'ETC代', '駐車代', '駐車料', '駐車場代', 'タクシー代', '電車代', '電車賃',
+  '新幹線代', '交通費', '宿泊費', '宿泊代', '宿泊料', 'ホテル代', 'ガソリン代', '手数料', '会費'
+]);
+
+/** お菓子だけの食品で、この言葉を含む 854 は 10% にする（仕様 1.5 §13.3）。 */
+const TAX_SWEETS_SHIPPING_WORDS_ = Object.freeze(['配送', '荷造']);
+
+/**
+ * お菓子だけの食品で標準 10% にする科目のコード（仕様 1.5 §13.12 の 5。凍結）。
+ * 通信・賃借・修繕・水道光熱・書籍・地代家賃など、食品を買うことが無い科目。
+ */
+const TAX_SWEETS_STANDARD_CODES_ = Object.freeze([
+  843, 846, 848, 849, 861, 863, 866
+]);
+
+/** 年会費の消費税を G を決めない言葉にしないための言葉（仕様 1.0 §5.3）。 */
+const TAX_ANNUAL_FEE_WORDS_ = Object.freeze(['年会費']);
+
+/** 役所の証明書（仕様 1.0 §5.4。コード 853 で非課仕入）。 */
+const TAX_NON_TAXABLE_WORDS_ = Object.freeze([
+  '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
+]);
 
 /** 少額特例（§3.4。税込 1 万円未満。絶対値で見る）。 */
 const TAX_SMALL_AMOUNT_ = Object.freeze({
@@ -434,6 +466,79 @@ function taxWordsMatch_(purpose, words) {
   });
 }
 
+/**
+ * 用途に、食品でも 10% にする言い方（`TAX_SERVICE_FEE_PHRASES_`・
+ * `ACCOUNT_STRONG_PHRASES_`・`ACCOUNT_CONNECTED_PHRASES_`）が出るか
+ * （仕様 1.2 §5.2・1.3 §11.5・1.4 §12.4・1.5 §13.1・§13.2。純粋な関数）。
+ * 除外の注記は言い方の出る所ごとに、その終わりより後ろで見る。仕入の言葉と
+ * 一緒のときだけ使う言い方（`出張費`）は、仕入が無ければ使わない。
+ *
+ * 限定・つながった言い方（`38_AccountCode.gs` の一覧）は、直後の条件か文脈の
+ * 言葉との間の理由の言葉があるときだけ使う。言い方は出る所を全部見る。
+ */
+function taxServiceFeePhraseMatches_(purpose) {
+  var key = usageWordKey_(purpose);
+  if (!key) return false;
+  var phrases = TAX_SERVICE_FEE_PHRASES_.concat(ACCOUNT_STRONG_PHRASES_ || [],
+    ACCOUNT_CONNECTED_PHRASES_ || []);
+  return phrases.some(function(phrase) {
+    var phraseKey = usageWordKey_(phrase);
+    if (phraseKey === '') return false;
+    if (!usagePurchaseOnlyOk_(key, phraseKey)) return false;
+    var from = 0;
+    while (from <= key.length - phraseKey.length) {
+      var at = key.indexOf(phraseKey, from);
+      if (at < 0) break;
+      var to = at + phraseKey.length;
+      if (usagePhraseConditionOk_(key, phraseKey, at, true) &&
+          !usageNoteForSpan_(key, to)) return true;
+      from = at + 1;
+    }
+    return false;
+  });
+}
+
+/**
+ * 食品の言葉があっても 10% にする科目か（仕様 1.5 §13.3・§13.11・§13.12。
+ * 純粋な関数）。
+ *
+ * 今の言い方（1。`TAX_SERVICE_FEE_CODES_` の科目だけ）のほか、851 はいつも、
+ * 842 は仕入の言葉があり文全体に注記が無ければ、854 は配送・荷造を含み
+ * 注記が無いか、菓子の送料などの形か、宅配便で注記が無ければ 10%。
+ * `TAX_SWEETS_STANDARD_CODES_` の科目は 10%。ただし 2〜5 は、用途に出る
+ * 軽減の言葉が `菓子` だけのときに限る（ほかの軽減の言葉があれば 1 だけで
+ * 決める）。
+ */
+function taxServiceFeeApplies_(code, purpose) {
+  var serviceCode = TAX_SERVICE_FEE_CODES_.indexOf(code) >= 0;
+  var sweetsCode = TAX_SWEETS_STANDARD_CODES_.indexOf(code) >= 0;
+  if (!serviceCode && !sweetsCode) return false;
+  if (serviceCode && taxServiceFeePhraseMatches_(purpose)) return true;
+  var matched = TAX_REDUCED_WORDS_.filter(function(word) {
+    return taxWordsMatch_(purpose, [word]);
+  });
+  var onlySweets = matched.length === 1 &&
+    usageWordKey_(matched[0]) === usageWordKey_('菓子');
+  if (!onlySweets) return false;
+  if (sweetsCode) return true;
+  var key = usageWordKey_(purpose);
+  if (!key) return false;
+  if (code === 851) return true;
+  if (code === 842 && key.indexOf(usageWordKey_('仕入')) >= 0 &&
+      !usageHasIncludedNote_(key)) return true;
+  if (code === 854) {
+    if (taxWordsMatch_(purpose, TAX_SWEETS_SHIPPING_WORDS_) &&
+        !usageHasIncludedNote_(key)) return true;
+    if (/菓子ノ(?:発送[代費料]|送料|配送[代費料]?|宅配便?[代料]?|荷造リ?)(?!込|コミ|含|別途|無|ナシ)/.test(key)) {
+      return true;
+    }
+    if (key.indexOf(usageWordKey_('宅配便')) >= 0 &&
+        !usageHasIncludedNote_(key)) return true;
+    return false;
+  }
+  return false;
+}
+
 function taxUndecided_(reason) {
   return {status: TAX_STATUS_.UNDECIDED, name: null, reason: reason};
 }
@@ -468,15 +573,29 @@ function resolveTaxCategory_(input, tables) {
   // 4. 表に無いコード。
   var rule = taxAccountRule_(code);
   if (!rule) return taxUndecided_('ACCOUNT_NOT_IN_TABLE');
-  // 5. 対象外・非課仕入は、日付・金額・言葉・印を見ない。
-  if (rule.kind !== TAX_KIND_.PURCHASE) return taxDecided_(rule.kind, null);
-
-  // 6. 課対仕入。
+  // 5. 対象外・非課仕入は、日付・金額・言葉・印を見ない。ただし 853 の
+  // 役所の証明書は非課仕入にする（仕様 1.0 §5.4）。
   var purpose = source.purpose === null || source.purpose === undefined ?
     '' : String(source.purpose);
-  if (taxWordsMatch_(purpose, TAX_UNDECIDED_WORDS_)) return taxUndecided_('UNDECIDED_WORD');
-  var reduced = taxWordsMatch_(purpose, TAX_REDUCED_WORDS_);
-  var excluded = taxWordsMatch_(purpose, TAX_REDUCED_EXCLUDE_WORDS_);
+  if (rule.kind !== TAX_KIND_.PURCHASE) {
+    if (code === 853 && taxWordsMatch_(purpose, TAX_NON_TAXABLE_WORDS_)) {
+      return taxDecided_(TAX_KIND_.NON_TAXABLE, null);
+    }
+    return taxDecided_(rule.kind, null);
+  }
+
+  // 6. 課対仕入。
+  var undecidedWords = TAX_UNDECIDED_WORDS_;
+  if (taxWordsMatch_(purpose, TAX_ANNUAL_FEE_WORDS_)) {
+    // 年会費の消費税だけは、G を決めない言葉にしない（仕様 1.0 §5.3）。
+    undecidedWords = TAX_UNDECIDED_WORDS_.filter(function(word) {
+      return usageWordKey_(word) !== '消費税';
+    });
+  }
+  if (taxWordsMatch_(purpose, undecidedWords)) return taxUndecided_('UNDECIDED_WORD');
+  var serviceFee = taxServiceFeeApplies_(code, purpose);
+  var reduced = !serviceFee && taxWordsMatch_(purpose, TAX_REDUCED_WORDS_);
+  var excluded = !serviceFee && taxWordsMatch_(purpose, TAX_REDUCED_EXCLUDE_WORDS_);
   if (reduced && excluded) return taxUndecided_('FOOD_AMBIGUOUS');
   var date = taxDateValue_(source.date);
   if (date === null) return taxUndecided_('DATE_INVALID');
