@@ -1187,7 +1187,12 @@ module.exports = ({test, assert, gas}) => {
       {purpose: '出張　食品仕入れ', code: 842, tax: '課対仕入8%（軽）'},
       {purpose: '出張で仕入れた食品', code: 842, tax: '課対仕入8%（軽）'},
       {purpose: '出張　お菓子仕入れ', code: 842, tax: '課対仕入10%'},
-      {purpose: '高速SAでお菓子仕入れ', code: 842, tax: '課対仕入10%'}
+      {purpose: '高速SAでお菓子仕入れ', code: 842, tax: '課対仕入10%'},
+      {purpose: '食品仕入れのための駐車場2時間', code: 842, tax: '課対仕入10%'},
+      {purpose: '食品仕入れのためのタクシー　東京駅から', code: 842, tax: '課対仕入10%'},
+      {purpose: '携帯契約　住民票込み', code: 843},
+      {purpose: '仕入れ　住民票込み', code: 712},
+      {purpose: '住民票代　携帯契約', code: 853, tax: '非課仕入'}
     ];
     const masters = seedMasters();
     const table = taxTables();
