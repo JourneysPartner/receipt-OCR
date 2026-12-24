@@ -137,6 +137,14 @@ const TAX_SERVICE_FEE_PHRASES_ = Object.freeze([
 /** お菓子だけの食品で、この言葉を含む 854 は 10% にする（仕様 1.5 §13.3）。 */
 const TAX_SWEETS_SHIPPING_WORDS_ = Object.freeze(['配送', '荷造']);
 
+/**
+ * お菓子だけの食品で標準 10% にする科目のコード（仕様 1.5 §13.12 の 5。凍結）。
+ * 通信・賃借・修繕・水道光熱・書籍・地代家賃など、食品を買うことが無い科目。
+ */
+const TAX_SWEETS_STANDARD_CODES_ = Object.freeze([
+  843, 846, 848, 849, 861, 863, 866
+]);
+
 /** 年会費の消費税を G を決めない言葉にしないための言葉（仕様 1.0 §5.3）。 */
 const TAX_ANNUAL_FEE_WORDS_ = Object.freeze(['年会費']);
 
@@ -491,30 +499,42 @@ function taxServiceFeePhraseMatches_(purpose) {
 }
 
 /**
- * 食品の言葉があっても 10% にする科目か（仕様 1.5 §13.3・§13.11。純粋な関数）。
+ * 食品の言葉があっても 10% にする科目か（仕様 1.5 §13.3・§13.11・§13.12。
+ * 純粋な関数）。
  *
- * 今の言い方（1）のほか、851 はいつも、842 は仕入の言葉があり文全体に注記が
- * 無ければ、854 は配送・荷造を含み注記が無ければ 10%。ただし 851・842・854
- * の 3 つは、用途に出る軽減の言葉が `菓子` だけのときに限る（ほかの軽減の
- * 言葉があれば 1 だけで決める）。
+ * 今の言い方（1。`TAX_SERVICE_FEE_CODES_` の科目だけ）のほか、851 はいつも、
+ * 842 は仕入の言葉があり文全体に注記が無ければ、854 は配送・荷造を含み
+ * 注記が無いか、菓子の送料などの形か、宅配便で注記が無ければ 10%。
+ * `TAX_SWEETS_STANDARD_CODES_` の科目は 10%。ただし 2〜5 は、用途に出る
+ * 軽減の言葉が `菓子` だけのときに限る（ほかの軽減の言葉があれば 1 だけで
+ * 決める）。
  */
 function taxServiceFeeApplies_(code, purpose) {
-  if (TAX_SERVICE_FEE_CODES_.indexOf(code) < 0) return false;
-  if (taxServiceFeePhraseMatches_(purpose)) return true;
+  var serviceCode = TAX_SERVICE_FEE_CODES_.indexOf(code) >= 0;
+  var sweetsCode = TAX_SWEETS_STANDARD_CODES_.indexOf(code) >= 0;
+  if (!serviceCode && !sweetsCode) return false;
+  if (serviceCode && taxServiceFeePhraseMatches_(purpose)) return true;
   var matched = TAX_REDUCED_WORDS_.filter(function(word) {
     return taxWordsMatch_(purpose, [word]);
   });
   var onlySweets = matched.length === 1 &&
     usageWordKey_(matched[0]) === usageWordKey_('菓子');
   if (!onlySweets) return false;
+  if (sweetsCode) return true;
   var key = usageWordKey_(purpose);
   if (!key) return false;
   if (code === 851) return true;
   if (code === 842 && key.indexOf(usageWordKey_('仕入')) >= 0 &&
       !usageHasIncludedNote_(key)) return true;
   if (code === 854) {
-    return taxWordsMatch_(purpose, TAX_SWEETS_SHIPPING_WORDS_) &&
-      !usageHasIncludedNote_(key);
+    if (taxWordsMatch_(purpose, TAX_SWEETS_SHIPPING_WORDS_) &&
+        !usageHasIncludedNote_(key)) return true;
+    if (/菓子ノ(?:発送[代費料]|送料|配送[代費料]?|宅配便?[代料]?|荷造リ?)(?!込|コミ|含|別途|無|ナシ)/.test(key)) {
+      return true;
+    }
+    if (key.indexOf(usageWordKey_('宅配便')) >= 0 &&
+        !usageHasIncludedNote_(key)) return true;
+    return false;
   }
   return false;
 }

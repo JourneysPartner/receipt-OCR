@@ -743,6 +743,8 @@ module.exports = ({test, assert, gas}) => {
       '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
     ]);
     assert.deepEqual(plain(evaluate('TAX_SERVICE_FEE_CODES_')), [842, 851, 854, 858, 859, 869]);
+    assert.deepEqual(plain(evaluate('TAX_SWEETS_STANDARD_CODES_')),
+      [843, 846, 848, 849, 861, 863, 866]);
     assert.deepEqual(plain(evaluate('TAX_SERVICE_FEE_PHRASES_')), [
       '発送代', '発送費', '発送料', '送料', '配送料', '配送代', '配送費', '宅配代', '宅配料', '運賃',
       '高速代', '高速料', 'ETC代', '駐車代', '駐車料', '駐車場代', 'タクシー代', '電車代', '電車賃',
@@ -776,6 +778,7 @@ module.exports = ({test, assert, gas}) => {
       'ACCOUNT_CERTIFICATE_WORDS_',
       'TAX_SERVICE_FEE_CODES_',
       'TAX_SERVICE_FEE_PHRASES_', 'TAX_SWEETS_SHIPPING_WORDS_',
+      'TAX_SWEETS_STANDARD_CODES_',
       'TAX_ANNUAL_FEE_WORDS_', 'TAX_NON_TAXABLE_WORDS_',
       'TAX_REDUCED_WORDS_']
       .forEach((name) => {
@@ -1192,7 +1195,40 @@ module.exports = ({test, assert, gas}) => {
       {purpose: '食品仕入れのためのタクシー　東京駅から', code: 842, tax: '課対仕入10%'},
       {purpose: '携帯契約　住民票込み', code: 843},
       {purpose: '仕入れ　住民票込み', code: 712},
-      {purpose: '住民票代　携帯契約', code: 853, tax: '非課仕入'}
+      {purpose: '住民票代　携帯契約', code: 853, tax: '非課仕入'},
+      // §13.12 の表
+      {purpose: '大会参加に必要なカード代（手数料込み）', code: 869},
+      {purpose: 'カードゲーム大会エントリー手数料', code: 869},
+      {purpose: '大会参加手数料　カード払い', code: 869},
+      {purpose: '住民票発行手数料　カード払い', code: 853, tax: '非課仕入'},
+      {purpose: '印鑑証明書発行手数料　マイナンバーカード', code: 853, tax: '非課仕入'},
+      {purpose: '住民票の事務手数料（カード払い）', code: 853, tax: '非課仕入'},
+      {purpose: 'コワーキングスペース年会費　カード払い', code: 846},
+      {purpose: 'オンラインサロンの決済手数料', code: 858},
+      {purpose: '大会参加費（カード決済手数料）', code: 858},
+      {purpose: '協会年会費　大会参加費', code: 859},
+      {purpose: '連盟年会費（大会参加のため）', code: 859},
+      {purpose: '大会出場のための年会費', code: 859},
+      {purpose: '携帯料金プラン変更の事務手数料', code: 869},
+      {purpose: '仕入れ　代々木　駐車場代', code: 842},
+      {purpose: '仕入れ　代官山　高速代', code: 842},
+      {purpose: '仕入れのための高速代　税別', code: 842},
+      {purpose: '仕入れ代（高速代）', code: 712},
+      {purpose: '仕入れ（交通費等なし）', code: 712},
+      {purpose: '仕入れ　駐車場利用なし', code: 712},
+      {purpose: 'お菓子の送料　税別', code: 854, tax: '課対仕入10%'},
+      {purpose: 'お菓子の送料　梱包代込み', code: 854, tax: '課対仕入10%'},
+      {purpose: 'お菓子の宅配便', code: 854, tax: '課対仕入10%'},
+      {purpose: 'お菓子　宅配便', code: 854, tax: '課対仕入10%'},
+      {purpose: 'お菓子の配送（梱包込み）', code: 854, tax: '課対仕入10%'},
+      {purpose: 'お菓子の送料込み', code: 854, tax: '課対仕入8%（軽）'},
+      {purpose: 'お菓子　送料込み', code: 854, tax: '課対仕入8%（軽）'},
+      {purpose: 'お菓子作りの書籍', code: 861, tax: '課対仕入10%'},
+      {purpose: '菓子製造機の修理', code: 848, tax: '課対仕入10%'},
+      {purpose: '菓子店の家賃', code: 866, tax: '課対仕入10%'},
+      {purpose: 'お菓子売場の電気代', code: 849, tax: '課対仕入10%'},
+      {purpose: 'オンラインサロン（仕入れセミナー）', code: 864},
+      {purpose: 'オンラインサロン　仕入れ研修', code: 864}
     ];
     const masters = seedMasters();
     const table = taxTables();
@@ -1238,25 +1274,26 @@ module.exports = ({test, assert, gas}) => {
     const codeOf = {};
     seed.forEach((row) => { codeOf[row.word] = row.code; });
 
-    // 弱い言葉が譲らない組（証明書とサロン等）と、手数料・年会費の例外。
+    // 弱い言葉が譲らない組（証明書とサロン等）と、手数料の例外。
+    // 年会費はサロン・コワーキングの語のときだけ例外（§13.12）。
     const EXCEPTIONS = {
-      '大会参加': ['手数料', '年会費'],
-      '大会に必要': ['手数料', '年会費'],
-      '大会費': ['手数料', '年会費'],
-      '大会エントリー': ['手数料', '年会費'],
-      '大会の参加': ['手数料', '年会費'],
-      '大会出場': ['手数料', '年会費'],
+      '大会参加': ['手数料'],
+      '大会に必要': ['手数料'],
+      '大会費': ['手数料'],
+      '大会エントリー': ['手数料'],
+      '大会の参加': ['手数料'],
+      '大会出場': ['手数料'],
       'オンラインサロン': ['手数料', '年会費', '仕入'],
       'オンランサロン': ['手数料', '年会費', '仕入'],
       'コワーキング': ['手数料', '年会費', '仕入'],
       'コーワーキング': ['手数料', '年会費', '仕入'],
-      '住民票': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
-      '印鑑証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
-      '印鑑登録証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
-      '戸籍': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
-      '納税証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
-      '課税証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
-      '所得証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話']
+      '住民票': ['手数料', '仕入', '携帯', 'スマホ', '電話'],
+      '印鑑証明': ['手数料', '仕入', '携帯', 'スマホ', '電話'],
+      '印鑑登録証明': ['手数料', '仕入', '携帯', 'スマホ', '電話'],
+      '戸籍': ['手数料', '仕入', '携帯', 'スマホ', '電話'],
+      '納税証明': ['手数料', '仕入', '携帯', 'スマホ', '電話'],
+      '課税証明': ['手数料', '仕入', '携帯', 'スマホ', '電話'],
+      '所得証明': ['手数料', '仕入', '携帯', 'スマホ', '電話']
     };
     assert.deepEqual(Object.keys(EXCEPTIONS).sort(), weakWords.slice().sort());
 
@@ -1325,13 +1362,18 @@ module.exports = ({test, assert, gas}) => {
       ['仕入れ　送料込み　交通費', '交通費', true],
       ['仕入れ　交通費（なし）', '交通費', true],
       ['仕入れ　交通費（込み）', '交通費', true],
-      ['仕入れ　交通費（別）', '交通費', true]
+      ['仕入れ　交通費（別）', '交通費', true],
+      ['仕入れ（交通費等なし）', '交通費', true],
+      ['仕入れ　駐車場利用なし', '駐車場', true],
+      ['仕入れのための高速代　税別', '高速代', false],
+      ['お菓子の送料　税別', '送料', false]
     ].forEach(([purpose, word, expected]) => {
       assert.equal(noteAfter(purpose, word), expected, purpose);
     });
     [
       ['無料', true], ['なし', true], ['送料なし', true], ['領収書なし', false],
-      ['インボイスなし', false], ['朝食込み', false], ['夕食込', false], ['食事込み', false]
+      ['インボイスなし', false], ['朝食込み', false], ['夕食込', false], ['食事込み', false],
+      ['交通費等なし', true], ['駐車場利用なし', true], ['高速代　税別', false]
     ].forEach(([purpose, expected]) => {
       assert.equal(call('usageHasIncludedNote_', [keyOf(purpose)]), expected, purpose);
     });
@@ -1359,7 +1401,11 @@ module.exports = ({test, assert, gas}) => {
       ['仕入れ費用で高速代', '高速代', false],
       ['仕入れ費用　高速代', '高速代', true],
       ['携帯料金の事務手数料', '事務手数料', false],
-      ['携帯代の事務手数料', '事務手数料', false]
+      ['携帯代の事務手数料', '事務手数料', false],
+      ['携帯料金プラン変更の事務手数料', '事務手数料', false],
+      ['仕入れ　代々木　駐車場代', '駐車場', false],
+      ['仕入れ　代官山　高速代', '高速代', false],
+      ['仕入れ代（高速代）', '高速代', true]
     ].forEach(([purpose, word, expected]) => {
       assert.equal(parallel(purpose, word, undefined), expected, purpose + ' key');
       assert.equal(parallel(purpose, word, call('usageJoinText_', [purpose])),

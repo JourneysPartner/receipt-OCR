@@ -353,9 +353,10 @@ function applyExclusionRules(row, rowNumber, cardFormat) {
       var totalMerchantKey = String(totalMerchantText === null ? '' : totalMerchantText)
         .normalize('NFKC').replace(/[\s\u3000*※=\-ー_・【】\[\]「」]/g, '');
       // 合計・小計で終わる店名だけ。会費・手数料・値引などそれ自体が請求や
-      // 値引きの行かもしれないものは、今までどおり人が見る（仕様 1.3 §11.6）。
+      // 値引きの行かもしれないものは、今までどおり人が見る（仕様 1.3 §11.6・
+      // 1.5 §13.7・§13.12）。
       var totalNamePattern = /(合計|小計)(\([^()]*\))?(金額|額)?[:：、。]?$/;
-      var notTotalName = !/会費|手数料|値引|割引|利息|返金|キャッシュバック|金利|延滞|損害金|払戻|払い戻|還元|充当|保険料/
+      var notTotalName = !/会費|手数料|値引|割引|利息|利子|返金|キャッシュバック|金利|延滞|損害金|払戻|払い戻|還元|充当|保険料|サービス料|処理費|違約金|取消|返品|割戻/
         .test(totalMerchantKey);
       if (totalNamePattern.test(totalMerchantKey) && notTotalName) {
         return {excluded: true, ruleId: '_totalRow'};

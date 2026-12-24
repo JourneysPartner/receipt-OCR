@@ -533,23 +533,24 @@ function appendAccountListEntries_(customer, fileId, leaseId, entries) {
  * §12.5・1.5 §13.1・§13.11。純粋な関数）。
  *
  * `key` は NFKC・カタカナにそろえたあとの文字列（`usageWordKey_`）を渡す。
- * 税金や申込みの言葉（税込・振込・申込など）の中の「込・別」は当てない。
- * 「高速代　別府」の「別」も当てない。朝食込み・夕食込み・食事込みは
- * 注記とみなさない。「無料・無シ・ナシ」は文の頭か費用の文字の直後だけ
- * （費用の文字の後に括弧が 1 つ入ってもよい）。
+ * 税金や申込みの言葉（税込・税抜・税別・振込・申込など）の中の「込・別」は
+ * 当てない。「高速代　別府」の「別」も当てない。朝食込み・夕食込み・食事込み
+ * は注記とみなさない。「無料・無シ・ナシ」は文の頭か費用の文字の直後だけ
+ * （費用の文字と「なし」の間に「等・ナド・利用・発生・請求」と括弧が 1 つ
+ * 入ってもよい。仕様 1.5 §13.12）。
  *
  * @param {string} key `usageWordKey_` の後の用途
  * @return {boolean} 除外の注記があるなら true
  */
 function usageHasIncludedNote_(key) {
   var text = key === null || key === undefined ? '' : String(key);
-  var removals = ['税込ミ', '税込', '税抜キ', '税抜', '振込', '振リ込ミ', '申込',
+  var removals = ['税込ミ', '税込', '税抜キ', '税抜', '税別', '振込', '振リ込ミ', '申込',
     '申シ込ミ', '払込', '払イ込ミ', '見込', '仕込', '特別', '個別',
     '朝食込ミ', '朝食込', '夕食込ミ', '夕食込', '食事込ミ', '食事込'];
   removals.forEach(function(word) {
     text = text.split(word).join('');
   });
-  return /込|コミ(?!ツ)|含|別途|[ハ代費料]別(?![府館荘棟])|別\)|別$|除[クキ]|抜[キク]|(?:^|[代費料賃金場][ハガモ]?\(?)(?:無料|無シ|ナシ)/.test(text);
+  return /込|コミ(?!ツ)|含|別途|[ハ代費料]別(?![府館荘棟])|別\)|別$|除[クキ]|抜[キク]|(?:^|[代費料賃金場](?:等|ナド|利用|発生|請求)?[ハガモ]?\(?)(?:無料|無シ|ナシ)/.test(text);
 }
 
 /**
@@ -626,9 +627,8 @@ function usageJoinWindow_(key, spanFrom, spanTo) {
  *
  * 区切りを見る前に日付の形を除く。間の文字をならしてから見る: まず理由の
  * 言葉の直後の `、` を除き、次に `とき`・`ところ`（`key` の側では `トキ`・
- * `トコロ`）を除く。文脈の言葉が区間の前にあり、間の文字が費用の言葉で
- * 始まるときは並べと見る（代金・料金・費用の途中で切れて当たらないように
- * する）。
+ * `トコロ`）を除く。文脈の言葉が区間の前にあり、間の文字が費用の言葉だけ
+ * （後ろが終わり・括弧・数字。仕様 1.5 §13.12）のときは並べと見る。
  */
 function usageParallelBetween_(key, joinText, spanFrom, spanTo) {
   var window = usageJoinWindow_(key, spanFrom, spanTo);
@@ -636,12 +636,7 @@ function usageParallelBetween_(key, joinText, spanFrom, spanTo) {
   var useJoin = typeof joinText === 'string' && joinText.length === key.length;
   var source = useJoin ? joinText : key;
   var segment = source.slice(window.start, window.end);
-  if (window.before) {
-    var header = useJoin ?
-      /^(代金|代(?!金)|料金|料(?!金)|費用|費(?!用))(?![行理のをにで])/ :
-      /^(代金|代(?!金)|料金|料(?!金)|費用|費(?!用))(?![行理ノヲニデ])/;
-    if (header.test(segment)) return true;
-  }
+  if (window.before && /^(代金|代|料金|料|費用|費)(?=$|[(\d])/.test(segment)) return true;
   segment = segment.replace(/\d+\/\d+/g, '');
   // 「仕入れのため、高速代」の「、」は並べと見ない。
   if (useJoin) {
@@ -743,26 +738,35 @@ function usagePhraseConditionOk_(key, phraseKey, at, taxSide) {
  * 弱い言葉を譲らない組の当たりか（仕様 1.5 §13.1・§13.4。純粋な関数）。
  *
  * 証明書は、ほかの当たりが文脈の言葉（顧客別でない）だけなら譲らない。
- * サロン・コワーキングの 4 語は、ほかの当たりがコード 712 の文脈の言葉だけ
- * なら譲らない。どちらも、当たりの終わりより後ろに注記があり、並べの区切り
+ * サロン・コワーキングの 4 語は、ほかの当たり（顧客別でない）がどれも
+ * コード 712 の文脈の言葉か、その語と同じコードなら譲らない（仕様 1.5
+ * §13.12）。どちらも、当たりの終わりより後ろに注記があり、並べの区切り
  * があり、用途が代行・書士・振込を含むときは譲る。両方あれば両方残す。
  */
 function accountHeldWeakHits_(key, joinText, weakHits, others, certKeys, keepOverKeys, contextKeys) {
   if (!others.length) return [];
-  var onlyContext = others.every(function(hit) {
-    return hit && hit.row && !hit.row.customerId &&
-      contextKeys.indexOf(usageWordKey_(hit.row.key)) >= 0;
-  });
-  var onlyPurchaseContext = onlyContext && others.every(function(hit) {
-    return hit.row.code === ACCOUNT_PURCHASE_CODE_;
-  });
-  if (!onlyContext && !onlyPurchaseContext) return [];
   return weakHits.filter(function(hit) {
     if (!hit || !hit.row) return false;
     var rowKey = usageWordKey_(hit.row.key);
     var isCert = certKeys.indexOf(rowKey) >= 0;
     var isKeepOver = keepOverKeys.indexOf(rowKey) >= 0;
-    if (!(isCert && onlyContext) && !(isKeepOver && onlyPurchaseContext)) return false;
+    var held = false;
+    if (isCert) {
+      held = others.every(function(other) {
+        return other && other.row && !other.row.customerId &&
+          contextKeys.indexOf(usageWordKey_(other.row.key)) >= 0;
+      });
+    }
+    if (!held && isKeepOver) {
+      held = others.every(function(other) {
+        if (!other || !other.row || other.row.customerId) return false;
+        var otherKey = usageWordKey_(other.row.key);
+        if (other.row.code === ACCOUNT_PURCHASE_CODE_ &&
+            contextKeys.indexOf(otherKey) >= 0) return true;
+        return other.row.code === hit.row.code;
+      });
+    }
+    if (!held) return false;
     if (/代行|書士|振込/.test(key)) return false;
     var to = hit.position + rowKey.length;
     if (usageNoteForSpan_(key, to)) return false;
@@ -772,7 +776,7 @@ function accountHeldWeakHits_(key, joinText, weakHits, others, certKeys, keepOve
 
 /**
  * 弱い言葉（`ACCOUNT_WEAK_WORDS_`）の当たりを、ほかの当たりに譲る
- * （仕様 1.2 §4.1・1.3 §11.4・1.4 §12.3・1.5 §13.1・§13.4。純粋な関数）。
+ * （仕様 1.2 §4.1・1.3 §11.4・1.4 §12.3・1.5 §13.1・§13.4・§13.12。純粋な関数）。
  * `hits` は書き換えない。
  *
  * @param {string} key `usageWordKey_` の後の用途
@@ -819,8 +823,17 @@ function accountWithoutWeakHits_(key, hits, joinText) {
   });
   // 弱い当たりが無ければ hits をそのまま返す。
   if (!weakHits.length) return source;
+  // 年会費を手数料と同じに扱うのは、弱い当たりにサロン・コワーキングの
+  // 言葉があるときだけ（大会・証明書の弱い言葉は年会費に譲る。§13.12）。
+  var keepOverFee = weakHits.some(function(hit) {
+    return hit && hit.row && keepOverKeys.indexOf(usageWordKey_(hit.row.key)) >= 0;
+  });
+  var annualFeeKey = usageWordKey_('年会費');
+  var feeKeysForWeak = keepOverFee ? feeKeys : feeKeys.filter(function(key) {
+    return key !== annualFeeKey;
+  });
   var feeHits = rest.filter(function(hit) {
-    return hit && hit.row && feeKeys.indexOf(usageWordKey_(hit.row.key)) >= 0 &&
+    return hit && hit.row && feeKeysForWeak.indexOf(usageWordKey_(hit.row.key)) >= 0 &&
       !hit.row.customerId;
   });
   var others = rest.filter(function(hit) {
@@ -839,8 +852,10 @@ function accountWithoutWeakHits_(key, hits, joinText) {
   });
   // 当たりが証明書の言葉だけで、代行・書士の用途なら決めない（人が決める）。
   if (rest.length === 0 && onlyCertificates && /代行|書士/.test(key)) return [];
-  // 手数料だけなら、代行業者・書士・振込・決済の手数料は課税の支払手数料にする。
-  if (feeHits.length && /代行|書士|振込|決済|カ-ド|システム/.test(key)) return rest;
+  // 手数料だけなら、代行業者・書士・振込・決済などの手数料は課税の支払
+  // 手数料にする（「カード払い」だけでは当たらない。§13.12）。
+  if (feeHits.length &&
+      /代行|書士|振込|(?:決済|カ-ド|システム)(?:決済|利用)?手数料/.test(key)) return rest;
   return weakHits;
 }
 

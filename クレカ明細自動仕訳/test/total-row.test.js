@@ -86,7 +86,7 @@ module.exports = ({test, assert, gas}) => {
 
   // ---------------- ttl 3 ----------------
 
-  test('ttl 3: 合　計・小計・半角空白入り・合計額・【小計】・合計（税込）・ＥＴＣ利用合計も除外。日付がある行・読めない日付・店名が空・会員値引・用途の合計・合計で終わらない店名・会費などの合計は残る', () => {
+  test('ttl 3: 合　計・小計・半角空白入り・合計額・【小計】・合計（税込）・ＥＴＣ利用合計も除外。日付がある行・読めない日付・店名が空・会員値引・用途の合計・合計で終わらない店名・会費や利子などの合計は残る', () => {
     const rows = [
       ['利用日', '利用店名', '金額', '使用用途'],
       ['', '合　計', 100, ''],
@@ -109,7 +109,11 @@ module.exports = ({test, assert, gas}) => {
       ['', '金利合計', 1700, ''],
       ['', '遅延損害金合計', 1800, ''],
       ['', '払戻合計', 1900, ''],
-      ['', '保険料合計', 2000, '']
+      ['', '保険料合計', 2000, ''],
+      ['', '分割払利子合計', 2100, ''],
+      ['', '違約金合計', 2200, ''],
+      ['', '取消合計', 2300, ''],
+      ['', '返品合計', 2400, '']
     ];
     const parsed = parse(rows);
     assert.deepEqual(parsed.excludedRows.filter((entry) => entry.ruleId === '_totalRow'),
@@ -121,12 +125,17 @@ module.exports = ({test, assert, gas}) => {
         {sourceRow: 12, ruleId: '_totalRow'},
         {sourceRow: 13, ruleId: '_totalRow'}], JSON.stringify(parsed.excludedRows));
     assert.deepEqual(parsed.txs.map((tx) => tx.sourceRow),
-      [5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21, 22], JSON.stringify(parsed.txs));
+      [5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26],
+      JSON.stringify(parsed.txs));
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 5).merchantOriginal, '合計商品');
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 6).dateUnreadable, true);
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 9).purpose, '合計');
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 19).merchantOriginal, '金利合計');
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 22).merchantOriginal, '保険料合計');
+    assert.equal(parsed.txs.find((tx) => tx.sourceRow === 23).merchantOriginal, '分割払利子合計');
+    assert.equal(parsed.txs.find((tx) => tx.sourceRow === 24).merchantOriginal, '違約金合計');
+    assert.equal(parsed.txs.find((tx) => tx.sourceRow === 25).merchantOriginal, '取消合計');
+    assert.equal(parsed.txs.find((tx) => tx.sourceRow === 26).merchantOriginal, '返品合計');
   });
 
   // ---------------- ttl 4 ----------------
