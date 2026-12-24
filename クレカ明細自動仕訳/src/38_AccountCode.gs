@@ -530,11 +530,13 @@ function appendAccountListEntries_(customer, fileId, leaseId, entries) {
 
 /**
  * 用途の文全体に「込み・含む・別・無し」があるか（仕様 1.3 §11.1・1.4
- * §12.5。純粋な関数）。
+ * §12.5・1.5 §13.1・§13.11。純粋な関数）。
  *
  * `key` は NFKC・カタカナにそろえたあとの文字列（`usageWordKey_`）を渡す。
  * 税金や申込みの言葉（税込・振込・申込など）の中の「込・別」は当てない。
- * 「高速代　別府」の「別」も当てない。
+ * 「高速代　別府」の「別」も当てない。朝食込み・夕食込み・食事込みは
+ * 注記とみなさない。「無料・無シ・ナシ」は文の頭か費用の文字の直後だけ
+ * （費用の文字の後に括弧が 1 つ入ってもよい）。
  *
  * @param {string} key `usageWordKey_` の後の用途
  * @return {boolean} 除外の注記があるなら true
@@ -542,11 +544,32 @@ function appendAccountListEntries_(customer, fileId, leaseId, entries) {
 function usageHasIncludedNote_(key) {
   var text = key === null || key === undefined ? '' : String(key);
   var removals = ['税込ミ', '税込', '税抜キ', '税抜', '振込', '振リ込ミ', '申込',
-    '申シ込ミ', '払込', '払イ込ミ', '見込', '仕込', '特別', '個別'];
+    '申シ込ミ', '払込', '払イ込ミ', '見込', '仕込', '特別', '個別',
+    '朝食込ミ', '朝食込', '夕食込ミ', '夕食込', '食事込ミ', '食事込'];
   removals.forEach(function(word) {
     text = text.split(word).join('');
   });
-  return /込|コミ(?!ツ)|含|別途|[ハ代費料]別(?![府館荘棟])|別\)|別$|除[クキ]|抜[キク]|無料|無シ|ナシ/.test(text);
+  return /込|コミ(?!ツ)|含|別途|[ハ代費料]別(?![府館荘棟])|別\)|別$|除[クキ]|抜[キク]|(?:^|[代費料賃金場][ハガモ]?\(?)(?:無料|無シ|ナシ)/.test(text);
+}
+
+/**
+ * 言い方の終わり `to` より後ろの注記（仕様 1.5 §13.1・§13.11。純粋な関数）。
+ *
+ * `to` まではそのまま残し、`to` より後ろの、注記で始まらない括弧の中身だけ
+ * を除いてから文として見る（言い方より前の注記も見る）。言い方より後ろの、
+ * 注記で始まらない括弧の中身は、その言い方の注記ではない（「高速代（駐車代
+ * 込み）」）。ほかの括弧は外さない。
+ *
+ * @param {string} key `usageWordKey_` の後の用途
+ * @param {number} to 言い方・言葉の終わりの位置
+ * @return {boolean} その文に除外の注記があるなら true
+ */
+function usageNoteForSpan_(key, to) {
+  var text = key === null || key === undefined ? '' : String(key);
+  var at = typeof to === 'number' && to > 0 ? to : 0;
+  var rest = text.slice(at)
+    .replace(/\((?![ハモヲガ]?(?:込|コミ|含|別|無|ナシ|除|抜))[^()]*\)/g, '');
+  return usageHasIncludedNote_(text.slice(0, at) + rest);
 }
 
 /**
@@ -591,18 +614,21 @@ function usageJoinWindow_(key, spanFrom, spanTo) {
     if (range.to <= spanFrom && range.to > prevEnd) prevEnd = range.to;
     if (range.from >= spanTo && (nextStart < 0 || range.from < nextStart)) nextStart = range.from;
   });
-  if (prevEnd >= 0) return {start: prevEnd, end: spanFrom};
-  if (nextStart >= 0) return {start: spanTo, end: nextStart};
+  if (prevEnd >= 0) return {start: prevEnd, end: spanFrom, before: true};
+  if (nextStart >= 0) return {start: spanTo, end: nextStart, before: false};
   return null;
 }
 
 /**
  * 区間と文脈の言葉の間に、並べた用途の区切りがあるか（仕様 1.3 §11.2・1.4
- * §12.1）。`joinText` と `key` の長さが違うときは `key` の側で `ト`・`ヤ` を
- * 見る。
+ * §12.1・1.5 §13.6・§13.11・§13.7）。`joinText` と `key` の長さが違うときは
+ * `key` の側で `ト`・`ヤ` を見る。
  *
- * 間の文字をならしてから見る: まず理由の言葉の直後の `、` を除き、次に
- * `とき`・`ところ`（`key` の側では `トキ`・`トコロ`）を除く。
+ * 区切りを見る前に日付の形を除く。間の文字をならしてから見る: まず理由の
+ * 言葉の直後の `、` を除き、次に `とき`・`ところ`（`key` の側では `トキ`・
+ * `トコロ`）を除く。文脈の言葉が区間の前にあり、間の文字が費用の言葉で
+ * 始まるときは並べと見る（代金・料金・費用の途中で切れて当たらないように
+ * する）。
  */
 function usageParallelBetween_(key, joinText, spanFrom, spanTo) {
   var window = usageJoinWindow_(key, spanFrom, spanTo);
@@ -610,6 +636,13 @@ function usageParallelBetween_(key, joinText, spanFrom, spanTo) {
   var useJoin = typeof joinText === 'string' && joinText.length === key.length;
   var source = useJoin ? joinText : key;
   var segment = source.slice(window.start, window.end);
+  if (window.before) {
+    var header = useJoin ?
+      /^(代金|代(?!金)|料金|料(?!金)|費用|費(?!用))(?![行理のをにで])/ :
+      /^(代金|代(?!金)|料金|料(?!金)|費用|費(?!用))(?![行理ノヲニデ])/;
+    if (header.test(segment)) return true;
+  }
+  segment = segment.replace(/\d+\/\d+/g, '');
   // 「仕入れのため、高速代」の「、」は並べと見ない。
   if (useJoin) {
     if (/(ため|為|際|時|とき)、$/.test(segment)) segment = segment.slice(0, segment.length - 1);
@@ -657,10 +690,25 @@ function usageReasonMarks_() {
  * な関数）。`key` と区間 `[spanFrom, spanTo)` を見る。
  */
 function usageHasReasonBetween_(key, spanFrom, spanTo) {
-  var segment = usageWindowSegment_(key, spanFrom, spanTo);
+  var segment = usageWindowSegment_(key, spanFrom, spanTo)
+    .split('時計').join('').split('国際').join('')
+    .split('交際').join('').split('為替').join('');
   return usageReasonMarks_().some(function(mark) {
     return segment.indexOf(mark) >= 0;
   });
+}
+
+/** 仕入の言葉と一緒のときだけ使う言い方か（仕様 1.5 §13.2）。 */
+function usagePurchaseOnlyPhrase_(phraseKey) {
+  return (ACCOUNT_PURCHASE_ONLY_PHRASES_ || []).some(function(word) {
+    return usageWordKey_(word) === phraseKey;
+  });
+}
+
+/** 言い方が、いまの用途で使えるか（仕入の言葉と一緒の言い方だけを見る）。 */
+function usagePurchaseOnlyOk_(key, phraseKey) {
+  if (!usagePurchaseOnlyPhrase_(phraseKey)) return true;
+  return key.indexOf(usageWordKey_('仕入')) >= 0;
 }
 
 /** 言い方の種類（`ACCOUNT_BOUNDED_PHRASES_`・`ACCOUNT_CONNECTED_PHRASES_`）。 */
@@ -692,8 +740,40 @@ function usagePhraseConditionOk_(key, phraseKey, at, taxSide) {
 }
 
 /**
+ * 弱い言葉を譲らない組の当たりか（仕様 1.5 §13.1・§13.4。純粋な関数）。
+ *
+ * 証明書は、ほかの当たりが文脈の言葉（顧客別でない）だけなら譲らない。
+ * サロン・コワーキングの 4 語は、ほかの当たりがコード 712 の文脈の言葉だけ
+ * なら譲らない。どちらも、当たりの終わりより後ろに注記があり、並べの区切り
+ * があり、用途が代行・書士・振込を含むときは譲る。両方あれば両方残す。
+ */
+function accountHeldWeakHits_(key, joinText, weakHits, others, certKeys, keepOverKeys, contextKeys) {
+  if (!others.length) return [];
+  var onlyContext = others.every(function(hit) {
+    return hit && hit.row && !hit.row.customerId &&
+      contextKeys.indexOf(usageWordKey_(hit.row.key)) >= 0;
+  });
+  var onlyPurchaseContext = onlyContext && others.every(function(hit) {
+    return hit.row.code === ACCOUNT_PURCHASE_CODE_;
+  });
+  if (!onlyContext && !onlyPurchaseContext) return [];
+  return weakHits.filter(function(hit) {
+    if (!hit || !hit.row) return false;
+    var rowKey = usageWordKey_(hit.row.key);
+    var isCert = certKeys.indexOf(rowKey) >= 0;
+    var isKeepOver = keepOverKeys.indexOf(rowKey) >= 0;
+    if (!(isCert && onlyContext) && !(isKeepOver && onlyPurchaseContext)) return false;
+    if (/代行|書士|振込/.test(key)) return false;
+    var to = hit.position + rowKey.length;
+    if (usageNoteForSpan_(key, to)) return false;
+    return !usageParallelBetween_(key, joinText, hit.position, to);
+  });
+}
+
+/**
  * 弱い言葉（`ACCOUNT_WEAK_WORDS_`）の当たりを、ほかの当たりに譲る
- * （仕様 1.2 §4.1・1.3 §11.4・1.4 §12.3。純粋な関数）。`hits` は書き換えない。
+ * （仕様 1.2 §4.1・1.3 §11.4・1.4 §12.3・1.5 §13.1・§13.4。純粋な関数）。
+ * `hits` は書き換えない。
  *
  * @param {string} key `usageWordKey_` の後の用途
  * @param {!Array<{row:!Object, position:number}>} hits 辞書の言葉の当たり
@@ -711,13 +791,15 @@ function accountWithoutWeakHits_(key, hits, joinText) {
   var certKeys = (ACCOUNT_CERTIFICATE_WORDS_ || []).map(function(word) {
     return usageWordKey_(word);
   });
+  var keepOverKeys = (ACCOUNT_KEEP_OVER_PURCHASE_WORDS_ || []).map(function(word) {
+    return usageWordKey_(word);
+  });
   var shipKeys = ['発送代', '発送費', '発送料'].map(function(word) {
     return usageWordKey_(word);
   });
   var contextKeys = (ACCOUNT_CONTEXT_WORDS_ || []).map(function(word) {
     return usageWordKey_(word);
   });
-  var included = usageHasIncludedNote_(key);
   var weakHits = [];
   var rest = [];
   source.forEach(function(hit) {
@@ -727,10 +809,11 @@ function accountWithoutWeakHits_(key, hits, joinText) {
     }
     var rowKey = usageWordKey_(hit.row.key);
     var plainRow = !hit.row.customerId && hit.row.priority !== true;
-    // 発送代・発送費・発送料は、除外の注記があるときだけ弱い言葉にする
-    // （「発送代込みの仕入れ」は仕入高）。
-    var weak = plainRow && (weakKeys.indexOf(rowKey) >= 0 ||
-      (included && shipKeys.indexOf(rowKey) >= 0));
+    // 発送代・発送費・発送料は、その当たりの終わりより後ろに除外の注記が
+    // あるときだけ弱い言葉にする（「発送代込みの仕入れ」は仕入高）。
+    var shipWeak = plainRow && shipKeys.indexOf(rowKey) >= 0 &&
+      usageNoteForSpan_(key, hit.position + rowKey.length);
+    var weak = plainRow && (weakKeys.indexOf(rowKey) >= 0 || shipWeak);
     if (weak) weakHits.push(hit);
     else rest.push(hit);
   });
@@ -743,26 +826,12 @@ function accountWithoutWeakHits_(key, hits, joinText) {
   var others = rest.filter(function(hit) {
     return feeHits.indexOf(hit) < 0;
   });
-  // ほかの当たりがあれば、弱い当たりを除いた残り（手数料も含む）。
+  // ほかの当たりがあれば、弱い当たりを除いた残り（手数料も含む）。ただし
+  // 証明書とサロン等を譲らない組は残す。
   if (others.length) {
-    var onlyContext = others.every(function(hit) {
-      return hit && hit.row && !hit.row.customerId &&
-        contextKeys.indexOf(usageWordKey_(hit.row.key)) >= 0;
-    });
-    var certHits = weakHits.filter(function(hit) {
-      return certKeys.indexOf(usageWordKey_(hit.row.key)) >= 0;
-    });
-    if (onlyContext && certHits.length && !/代行|書士|振込/.test(key)) {
-      // 役所の証明書は、ほかが文脈の言葉と手数料だけなら譲らない。ただし
-      // 除外の注記か並べの区切りがあるとき、代行・書士・振込のときは譲る。
-      var held = certHits.filter(function(hit) {
-        if (included) return false;
-        var from = hit.position;
-        var to = from + usageWordKey_(hit.row.key).length;
-        return !usageParallelBetween_(key, joinText, from, to);
-      });
-      if (held.length) return held;
-    }
+    var held = accountHeldWeakHits_(key, joinText, weakHits, others, certKeys,
+      keepOverKeys, contextKeys);
+    if (held.length) return held;
     return rest;
   }
   var onlyCertificates = weakHits.every(function(hit) {
@@ -770,8 +839,8 @@ function accountWithoutWeakHits_(key, hits, joinText) {
   });
   // 当たりが証明書の言葉だけで、代行・書士の用途なら決めない（人が決める）。
   if (rest.length === 0 && onlyCertificates && /代行|書士/.test(key)) return [];
-  // 手数料だけなら、代行業者・書士・振込の手数料は課税の支払手数料にする。
-  if (feeHits.length && /代行|書士|振込/.test(key)) return rest;
+  // 手数料だけなら、代行業者・書士・振込・決済の手数料は課税の支払手数料にする。
+  if (feeHits.length && /代行|書士|振込|決済|カ-ド|システム/.test(key)) return rest;
   return weakHits;
 }
 
@@ -801,7 +870,8 @@ function accountWinnerHits_(hits) {
 /**
  * 用件の言い方（`ACCOUNT_STRONG_PHRASES_`・`ACCOUNT_BOUNDED_PHRASES_`・
  * `ACCOUNT_CONNECTED_PHRASES_`）に重なる当たりを選ぶ（仕様 1.2 §4.2・1.3
- * §11.1〜§11.3・1.4 §12.2。純粋な関数）。`hits` は書き換えない。
+ * §11.1〜§11.3・1.4 §12.2・1.5 §13.1・§13.2。純粋な関数）。`hits` は
+ * 書き換えない。注記は言い方の出る所ごとに、その終わりより後ろで見る。
  *
  * @param {string} key `usageWordKey_` の後の用途
  * @param {!Array<{row:!Object, position:number}>} hits 辞書の言葉の当たり
@@ -810,7 +880,6 @@ function accountWinnerHits_(hits) {
  */
 function accountStrongHits_(key, hits, joinText) {
   if (!key) return [];
-  if (usageHasIncludedNote_(key)) return [];
   var phraseKeys = [];
   (ACCOUNT_STRONG_PHRASES_ || []).concat(ACCOUNT_CONNECTED_PHRASES_ || [])
     .forEach(function(phrase) {
@@ -824,7 +893,9 @@ function accountStrongHits_(key, hits, joinText) {
       var at = key.indexOf(phraseKey, from);
       if (at < 0) break;
       var to = at + phraseKey.length;
-      var usable = usagePhraseConditionOk_(key, phraseKey, at, false);
+      var usable = usagePurchaseOnlyOk_(key, phraseKey) &&
+        !usageNoteForSpan_(key, to) &&
+        usagePhraseConditionOk_(key, phraseKey, at, false);
       // 並べた用途（1 回の支払いに 2 つの用件）は今までの答えのまま。
       if (usable && usageParallelBetween_(key, joinText, at, to)) usable = false;
       if (usable) spans.push({from: at, to: to});

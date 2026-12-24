@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * 用途の言葉から決める科目と税区分の直し（`.tmp-spec_usage_word_fixes.md` 1.4
- * §7 の uwf 1〜17）。
+ * 用途の言葉から決める科目と税区分の直し（`.tmp-spec_usage_word_fixes.md` 1.5
+ * §13・§7〜§13.9 の uwf 1〜20）。
  *
  * 値はすべて架空である。実在の顧客名・店名・明細の値は使わない。
  */
@@ -290,8 +290,10 @@ module.exports = ({test, assert, gas}) => {
       ['仕入れのための', '携帯の'].forEach((prefix) => {
         const purpose = prefix + phrase;
         const result = resolveAccount(purpose, CUSTOMER, masters, FULL_LIST);
+        // 出張費は仕入の言葉と一緒のときだけ言い方に使う（仕様 1.5 §13.2）。
+        const wantCode = phrase === '出張費' && prefix === '携帯の' ? 843 : expected[phrase];
         assert.equal(result.status, 'MATCHED', purpose + ' ' + JSON.stringify(result));
-        assert.equal(result.code, expected[phrase], purpose + ' -> ' + show(result));
+        assert.equal(result.code, wantCode, purpose + ' -> ' + show(result));
         assert.equal(hasPriority(result), false, purpose);
       });
       // 込・含む・別途が直後にあると、言い方を使わない（712・843 のまま）。
@@ -685,20 +687,21 @@ module.exports = ({test, assert, gas}) => {
 
   // ---------------- uwf 11: 種の表 ----------------
 
-  test('uwf 11: 足した 19 行が共通・優先なし、鍵とコードと対象の組に重なりなし、足した一覧が全部凍結（1.2）', () => {
+  test('uwf 11: 足した 21 行が共通・優先なし、鍵とコードと対象の組に重なりなし、足した一覧が全部凍結（1.5）', () => {
     const seed = plain(evaluate('ACCOUNT_SEED_WORDS_'));
-    assert.equal(seed.length, 118);
+    assert.equal(seed.length, 120);
     const packing = seed.findIndex((row) => row.word === '梱包');
     assert.equal(packing, 66, '梱包の位置');
     const added = [
       ['事務手数料', 869], ['大会参加', 869], ['大会に必要', 869], ['大会費', 869],
-      ['大会エントリー', 869], ['オンラインサロン', 864], ['オンランサロン', 864],
+      ['大会エントリー', 869], ['大会の参加', 869], ['大会出場', 869],
+      ['オンラインサロン', 864], ['オンランサロン', 864],
       ['コワーキング', 846], ['コーワーキング', 846], ['発送代', 854], ['発送費', 854],
       ['発送料', 854], ['住民票', 853], ['印鑑証明', 853], ['印鑑登録証明', 853],
       ['戸籍', 853], ['納税証明', 853], ['課税証明', 853], ['所得証明', 853]
     ];
-    assert.equal(added.length, 19);
-    const addedRows = seed.slice(packing + 1, packing + 1 + 19).map((row) => [
+    assert.equal(added.length, 21);
+    const addedRows = seed.slice(packing + 1, packing + 1 + 21).map((row) => [
       row.word, row.code, row.category, row.priority]);
     assert.deepEqual(addedRows, added.map(([word, code]) => [word, code, '共通', false]));
 
@@ -727,10 +730,15 @@ module.exports = ({test, assert, gas}) => {
     assert.deepEqual(plain(evaluate('ACCOUNT_CONTEXT_WORDS_')),
       ['仕入', '携帯', 'スマホ', '電話', '仕入レ', '携帯電話', 'スマートフォン']);
     assert.deepEqual(plain(evaluate('ACCOUNT_WEAK_WORDS_')), [
-      '大会参加', '大会に必要', '大会費', '大会エントリー',
-      '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
+      '大会参加', '大会に必要', '大会費', '大会エントリー', '大会の参加', '大会出場',
+      '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明',
+      'オンラインサロン', 'オンランサロン', 'コワーキング', 'コーワーキング'
     ]);
-    assert.deepEqual(plain(evaluate('ACCOUNT_FEE_WORDS_')), ['手数料', '事務手数料']);
+    assert.deepEqual(plain(evaluate('ACCOUNT_FEE_WORDS_')),
+      ['手数料', '事務手数料', '年会費']);
+    assert.deepEqual(plain(evaluate('ACCOUNT_KEEP_OVER_PURCHASE_WORDS_')),
+      ['オンラインサロン', 'オンランサロン', 'コワーキング', 'コーワーキング']);
+    assert.deepEqual(plain(evaluate('ACCOUNT_PURCHASE_ONLY_PHRASES_')), ['出張費']);
     assert.deepEqual(plain(evaluate('ACCOUNT_CERTIFICATE_WORDS_')), [
       '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
     ]);
@@ -740,6 +748,7 @@ module.exports = ({test, assert, gas}) => {
       '高速代', '高速料', 'ETC代', '駐車代', '駐車料', '駐車場代', 'タクシー代', '電車代', '電車賃',
       '新幹線代', '交通費', '宿泊費', '宿泊代', '宿泊料', 'ホテル代', 'ガソリン代', '手数料', '会費'
     ]);
+    assert.deepEqual(plain(evaluate('TAX_SWEETS_SHIPPING_WORDS_')), ['配送', '荷造']);
     assert.deepEqual(plain(evaluate('TAX_ANNUAL_FEE_WORDS_')), ['年会費']);
     assert.deepEqual(plain(evaluate('TAX_NON_TAXABLE_WORDS_')),
       ['住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明']);
@@ -760,11 +769,14 @@ module.exports = ({test, assert, gas}) => {
         'ACCOUNT_CONTEXT_WORDS_ の言葉が種にある ' + word);
     });
 
-    ['ACCOUNT_SEED_WORDS_', 'ACCOUNT_STRONG_PHRASES_', 'ACCOUNT_BOUNDED_PHRASES_',
+    ['ACCOUNT_SEED_WORDS_', 'ACCOUNT_STRONG_PHRASES_', 'ACCOUNT_PURCHASE_ONLY_PHRASES_',
+      'ACCOUNT_BOUNDED_PHRASES_',
       'ACCOUNT_CONNECTED_PHRASES_', 'ACCOUNT_CONTEXT_WORDS_',
-      'ACCOUNT_WEAK_WORDS_', 'ACCOUNT_FEE_WORDS_', 'ACCOUNT_CERTIFICATE_WORDS_',
+      'ACCOUNT_WEAK_WORDS_', 'ACCOUNT_FEE_WORDS_', 'ACCOUNT_KEEP_OVER_PURCHASE_WORDS_',
+      'ACCOUNT_CERTIFICATE_WORDS_',
       'TAX_SERVICE_FEE_CODES_',
-      'TAX_SERVICE_FEE_PHRASES_', 'TAX_ANNUAL_FEE_WORDS_', 'TAX_NON_TAXABLE_WORDS_',
+      'TAX_SERVICE_FEE_PHRASES_', 'TAX_SWEETS_SHIPPING_WORDS_',
+      'TAX_ANNUAL_FEE_WORDS_', 'TAX_NON_TAXABLE_WORDS_',
       'TAX_REDUCED_WORDS_']
       .forEach((name) => {
         assert.equal(Object.isFrozen(evaluate(name)), true, name + ' は凍結');
@@ -776,7 +788,7 @@ module.exports = ({test, assert, gas}) => {
   test('uwf 12: 種の言葉を 2 つ並べた全部の組で、答えが変わるのは仕入・携帯・スマホ・電話で決まっていた組で言い方があるときだけ', () => {
     const seed = plain(evaluate('ACCOUNT_SEED_WORDS_'));
     const packing = seed.findIndex((row) => row.word === '梱包');
-    const oldWords = seed.filter((row, index) => index <= packing || index > packing + 19);
+    const oldWords = seed.filter((row, index) => index <= packing || index > packing + 21);
     assert.equal(oldWords.length, 99);
     const accounts = plain(evaluate('ACCOUNT_SEED_ACCOUNTS_'));
     const accountRows = accounts.map((account) =>
@@ -789,7 +801,7 @@ module.exports = ({test, assert, gas}) => {
       .map((word) => call('usageWordKey_', [word]));
     const purchaseCode = plain(evaluate('ACCOUNT_PURCHASE_CODE_'));
 
-    /** 1.0 より前の決め方（弱い言葉・用件の言い方なし、足した 19 語なし）。 */
+    /** 1.0 より前の決め方（弱い言葉・用件の言い方なし、足した 21 語なし）。 */
     function oldResolve(key, customer) {
       if (!key) return {status: 'NO_MATCH', code: null, hits: [], winnerKeys: []};
       const customerCategory = customer.customerCategory === 'INDIVIDUAL' ?
@@ -876,7 +888,7 @@ module.exports = ({test, assert, gas}) => {
 
   // ---------------- uwf 13: 確定の決め直し・種まき前 ----------------
 
-  test('uwf 13: 確定の決め直しが新しい決まりで動き、辞書に 19 語が無くても §1 の #2・#4 は正しい（1.2）', () => {
+  test('uwf 13: 確定の決め直しが新しい決まりで動き、辞書に 21 語が無くても §1 の #2・#4 は正しい（1.2）', () => {
     const table = taxTables([], []);
     const customer = {customerId: 'K9001', customerCategory: 'CORPORATE', cashbackMerchants: []};
     const recomputed = (purpose, planned) => plain(call('taxCategoryRecomputed_', [customer,
@@ -893,10 +905,10 @@ module.exports = ({test, assert, gas}) => {
       {c: 852, b: '2026-11-01', m: 1000, f: '', g: '課対仕入10%'}),
     {changed: false, g: '課対仕入10%'}, '変わらない行は changed: false');
 
-    // 辞書に 19 語が無い間（本番の種まき前）も例外にならず、#2・#4 は正しい。
+    // 辞書に 21 語が無い間（本番の種まき前）も例外にならず、#2・#4 は正しい。
     const seed = plain(evaluate('ACCOUNT_SEED_WORDS_'));
     const packing = seed.findIndex((row) => row.word === '梱包');
-    const wordRows = seed.filter((row, index) => index <= packing || index > packing + 19)
+    const wordRows = seed.filter((row, index) => index <= packing || index > packing + 21)
       .map((word) => [word.word, word.code, word.category, '',
         priorityCell(word), true, '', '', '']);
     const accountRows = plain(evaluate('ACCOUNT_SEED_ACCOUNTS_')).map((account) =>
@@ -1091,6 +1103,293 @@ module.exports = ({test, assert, gas}) => {
           assert.deepEqual(tax, decided(item.tax), label);
         }
       });
+    });
+  });
+
+  // ---------------- uwf 18: §13.8 の答えの見本 ----------------
+
+  test('uwf 18: §13.8 の表の全部（個人・法人）、税区分のある行は税区分も（1.5）', () => {
+    const TABLE_13_8 = [
+      {purpose: 'お菓子の送料（梱包代込み）', code: 854, tax: '課対仕入10%'},
+      {purpose: 'お菓子の送料　領収書なし', code: 854, tax: '課対仕入10%'},
+      {purpose: 'お菓子展示会の交通費　領収書なし', code: 842, tax: '課対仕入10%'},
+      {purpose: 'お菓子展示会のホテル代（朝食込み）', code: 842, tax: '課対仕入10%'},
+      {purpose: 'お菓子　送料込み', code: 854, tax: '課対仕入8%（軽）'},
+      {purpose: 'お菓子（送料込み）', code: 854, tax: '課対仕入8%（軽）'},
+      {purpose: '仕入れのための高速代　領収書なし', code: 842},
+      {purpose: '仕入れのための高速代　インボイスなし', code: 842},
+      {purpose: '仕入れのための高速代（駐車代込み）', code: 842},
+      {purpose: '仕入れのための宿泊費（朝食込み）', code: 842},
+      {purpose: '仕入れのための宿泊費　朝食込み', code: 842},
+      {purpose: '携帯電話契約に必要な事務手数料　領収書なし', code: 869},
+      {purpose: '携帯電話契約に必要な事務手数料（SIM代込み）', code: 869},
+      {purpose: '買取屋さんへの発送代（梱包代込み）', code: 854},
+      {purpose: '仕入れ（交通費なし）', code: 712},
+      {purpose: '仕入れ　送料なし', code: 712},
+      {purpose: '仕入れ　交通費なし', code: 712},
+      {purpose: '仕入れ（発送代・梱包代込み）', code: 712},
+      {purpose: '出張費　食料品', code: 842, tax: '課対仕入8%（軽）'},
+      {purpose: '出張費（食材）', code: 842, tax: '課対仕入8%（軽）'},
+      {purpose: 'お菓子仕入れの出張費', code: 842, tax: '課対仕入10%'},
+      {purpose: 'ETC　お菓子仕入れ', code: 842, tax: '課対仕入10%'},
+      {purpose: '電車　お菓子仕入れ', code: 842, tax: '課対仕入10%'},
+      {purpose: '駐車場　お菓子の仕入れ', code: 842, tax: '課対仕入10%'},
+      {purpose: 'ガソリン　お菓子の配達', code: 851, tax: '課対仕入10%'},
+      {purpose: 'お菓子配達の給油　20L', code: 851, tax: '課対仕入10%'},
+      {purpose: 'お菓子の配送', code: 854, tax: '課対仕入10%'},
+      {purpose: 'お菓子の荷造り', code: 854, tax: '課対仕入10%'},
+      {purpose: '食品の配送', code: 854, tax: '課対仕入8%（軽）'},
+      {purpose: '食材宅配', code: 854, tax: '課対仕入8%（軽）'},
+      {purpose: 'コワーキングスペースまでの交通費', code: 842},
+      {purpose: 'コワーキングスペースの駐車場代', code: 842},
+      {purpose: 'オンラインサロンのオフ会　ホテル', code: 842},
+      {purpose: 'オンラインサロンの広告費', code: 857},
+      {purpose: 'オンラインサロンの会食', code: 844},
+      {purpose: 'コワーキングスペースで使うスマホ代', code: 843},
+      {purpose: 'オンラインサロン（仕入れ勉強）', code: 864},
+      {purpose: '仕入れ勉強のオンラインサロン', code: 864},
+      {purpose: 'オンラインサロン年会費', code: 864},
+      {purpose: 'オンラインサロン会費', code: 864},
+      {purpose: 'コワーキングスペース年会費', code: 846},
+      {purpose: 'コワーキングスペース代', code: 846},
+      {purpose: '携帯代　事務手数料', code: 843},
+      {purpose: '携帯電話料金　事務手数料', code: 843},
+      {purpose: '携帯・住民票', code: 843},
+      {purpose: '携帯代　住民票', code: 843},
+      {purpose: '仕入れ代　高速代', code: 712},
+      {purpose: '仕入れ代金　交通費', code: 712},
+      {purpose: '仕入れ　11/3　高速代', code: 842},
+      {purpose: '仕入れ代行のための高速代', code: 842},
+      {purpose: '大会参加費　決済手数料', code: 858},
+      {purpose: '大会参加費（カード手数料）', code: 858},
+      {purpose: '大会の参加費', code: 869},
+      {purpose: '大会出場費', code: 869},
+      {purpose: '大会の参加に必要なカード代', code: 869},
+      {purpose: '仕入れ　目覚まし時計　新幹線', code: 712},
+      {purpose: '電話工事　出張費', code: 843},
+      // §13.11 の表
+      {purpose: '仕入れ　別途交通費', code: 712},
+      {purpose: '仕入れ（別途高速代）', code: 712},
+      {purpose: '仕入れ（含む交通費）', code: 712},
+      {purpose: '仕入れ　送料込み　交通費', code: 712},
+      {purpose: '仕入れ（交通費等別）3点', code: 712},
+      {purpose: '別途発送代　仕入れ', code: 712},
+      {purpose: '仕入れ　交通費（なし）', code: 712},
+      {purpose: '仕入れ　交通費（込み）', code: 712},
+      {purpose: '仕入れ　交通費（別）', code: 712},
+      {purpose: '仕入れ代金のための高速代', code: 842},
+      {purpose: '仕入れ費用で高速代', code: 842},
+      {purpose: '仕入れのための高速代（領収書なし）', code: 842},
+      {purpose: '携帯料金の事務手数料', code: 869},
+      {purpose: '携帯代の事務手数料', code: 869},
+      {purpose: 'ガソリンスタンドで食品', code: 851, tax: '課対仕入8%（軽）'},
+      {purpose: 'ガソリン　食品', code: 851, tax: '課対仕入8%（軽）'},
+      {purpose: '出張　食品仕入れ', code: 842, tax: '課対仕入8%（軽）'},
+      {purpose: '出張で仕入れた食品', code: 842, tax: '課対仕入8%（軽）'},
+      {purpose: '出張　お菓子仕入れ', code: 842, tax: '課対仕入10%'},
+      {purpose: '高速SAでお菓子仕入れ', code: 842, tax: '課対仕入10%'}
+    ];
+    const masters = seedMasters();
+    const table = taxTables();
+    [INDIVIDUAL, CUSTOMER].forEach((customer) => {
+      TABLE_13_8.forEach((item) => {
+        const label = customer.customerCategory + ' ' + item.purpose;
+        const result = resolveAccount(item.purpose, customer, masters, FULL_LIST);
+        assert.equal(result.status, 'MATCHED', label + ' ' + JSON.stringify(result));
+        assert.equal(result.code, item.code, label);
+        assert.equal(hasPriority(result), false, label);
+        if (item.tax) {
+          const tax = resolveTax({accountCode: item.code, purpose: item.purpose,
+            customer: {customerId: 'K9001'}, partnerName: '', amount: 1000}, table);
+          assert.deepEqual(tax, decided(item.tax), label);
+        }
+      });
+    });
+  });
+
+  // ---------------- uwf 19: 足した言葉 × 前からの共通の言葉 ----------------
+
+  test('uwf 19: 足した 21 語のうち弱い 17 語 × 前からの共通の言葉は、例外のほか前の答えのまま（1.5 §13.9）', () => {
+    const seed = plain(evaluate('ACCOUNT_SEED_WORDS_'));
+    const packing = seed.findIndex((row) => row.word === '梱包');
+    const addedRows = seed.slice(packing + 1, packing + 22);
+    assert.equal(addedRows.length, 21);
+    const weakWords = addedRows.map((row) => row.word).filter((word) =>
+      ['事務手数料', '発送代', '発送費', '発送料'].indexOf(word) < 0);
+    assert.equal(weakWords.length, 17);
+    const oldCommon = seed.filter((row, index) =>
+      (index <= packing || index > packing + 21) && row.category === '共通')
+      .map((row) => row.word);
+    assert.equal(oldCommon.length, 67);
+
+    const accounts = plain(evaluate('ACCOUNT_SEED_ACCOUNTS_'));
+    const accountRows = accounts.map((account) =>
+      [account.code, account.name, account.category, true, '']);
+    const oldWordRows = seed.filter((row, index) =>
+      index <= packing || index > packing + 21).map((row) =>
+      [row.word, row.code, row.category, '', priorityCell(row), true, '', '', '']);
+    const oldMasters = plain(call('accountMastersFromValues_', [accountRows, oldWordRows]));
+    const newMasters = seedMasters();
+    const codeOf = {};
+    seed.forEach((row) => { codeOf[row.word] = row.code; });
+
+    // 弱い言葉が譲らない組（証明書とサロン等）と、手数料・年会費の例外。
+    const EXCEPTIONS = {
+      '大会参加': ['手数料', '年会費'],
+      '大会に必要': ['手数料', '年会費'],
+      '大会費': ['手数料', '年会費'],
+      '大会エントリー': ['手数料', '年会費'],
+      '大会の参加': ['手数料', '年会費'],
+      '大会出場': ['手数料', '年会費'],
+      'オンラインサロン': ['手数料', '年会費', '仕入'],
+      'オンランサロン': ['手数料', '年会費', '仕入'],
+      'コワーキング': ['手数料', '年会費', '仕入'],
+      'コーワーキング': ['手数料', '年会費', '仕入'],
+      '住民票': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
+      '印鑑証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
+      '印鑑登録証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
+      '戸籍': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
+      '納税証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
+      '課税証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話'],
+      '所得証明': ['手数料', '年会費', '仕入', '携帯', 'スマホ', '電話']
+    };
+    assert.deepEqual(Object.keys(EXCEPTIONS).sort(), weakWords.slice().sort());
+
+    const separators = ['の', '　'];
+    [INDIVIDUAL, CUSTOMER].forEach((customer) => {
+      const changed = [];
+      weakWords.forEach((weak) => {
+        oldCommon.forEach((other) => {
+          separators.forEach((separator) => {
+            [weak + separator + other, other + separator + weak].forEach((purpose) => {
+              const before = plain(call('resolveAccountCode_',
+                [purpose, customer, oldMasters, FULL_LIST]));
+              if (before.status !== 'MATCHED') return;
+              const after = plain(call('resolveAccountCode_',
+                [purpose, customer, newMasters, FULL_LIST]));
+              if (before.status === after.status && before.code === after.code) return;
+              changed.push([customer.customerCategory, purpose, before.code, after.code]);
+            });
+          });
+        });
+      });
+      const expected = [];
+      Object.keys(EXCEPTIONS).forEach((weak) => {
+        EXCEPTIONS[weak].forEach((other) => {
+          separators.forEach((separator) => {
+            [weak + separator + other, other + separator + weak].forEach((purpose) => {
+              expected.push([customer.customerCategory, purpose,
+                codeOf[other], codeOf[weak]]);
+            });
+          });
+        });
+      });
+      const sorted = (list) => list.map((item) => JSON.stringify(item)).sort();
+      assert.deepEqual(sorted(changed), sorted(expected));
+      assert.ok(changed.length > 0, '例外がある');
+    });
+  });
+
+  // ---------------- uwf 20: 注記と言い方の直接確認 ----------------
+
+  test('uwf 20: usageNoteForSpan_ と usageParallelBetween_ を直接見る（1.5 §13.1・§13.6・§13.7）', () => {
+    const keyOf = (value) => call('usageWordKey_', [value]);
+    const noteAfter = (purpose, word) => {
+      const key = keyOf(purpose);
+      const wordKey = keyOf(word);
+      const at = key.indexOf(wordKey);
+      assert.ok(at >= 0, purpose + ' の ' + word);
+      return call('usageNoteForSpan_', [key, at + wordKey.length]);
+    };
+    [
+      ['高速代（駐車代込み）', '高速代', false],
+      ['高速代（込み）', '高速代', true],
+      ['高速代なし', '高速代', true],
+      ['高速代　領収書なし', '高速代', false],
+      ['高速代　インボイスなし', '高速代', false],
+      ['高速代　朝食込み', '高速代', false],
+      ['高速代　夕食込み', '高速代', false],
+      ['仕入れ（交通費なし）', '交通費', true],
+      ['仕入れ（交通費を含む）', '交通費', true],
+      ['仕入れ（交通費・宿泊費込み）', '交通費', true],
+      ['仕入れ（送料無料）', '送料', true],
+      ['仕入れ　送料無料', '送料', true],
+      ['高速代（税込）', '高速代', false],
+      ['仕入れ　別途交通費', '交通費', true],
+      ['仕入れ（別途高速代）', '高速代', true],
+      ['仕入れ　送料込み　交通費', '交通費', true],
+      ['仕入れ　交通費（なし）', '交通費', true],
+      ['仕入れ　交通費（込み）', '交通費', true],
+      ['仕入れ　交通費（別）', '交通費', true]
+    ].forEach(([purpose, word, expected]) => {
+      assert.equal(noteAfter(purpose, word), expected, purpose);
+    });
+    [
+      ['無料', true], ['なし', true], ['送料なし', true], ['領収書なし', false],
+      ['インボイスなし', false], ['朝食込み', false], ['夕食込', false], ['食事込み', false]
+    ].forEach(([purpose, expected]) => {
+      assert.equal(call('usageHasIncludedNote_', [keyOf(purpose)]), expected, purpose);
+    });
+
+    const parallel = (purpose, word, joinText) => {
+      const key = keyOf(purpose);
+      const wordKey = keyOf(word);
+      const from = key.indexOf(wordKey);
+      assert.ok(from >= 0, purpose + ' の ' + word);
+      return call('usageParallelBetween_',
+        [key, joinText, from, from + wordKey.length]);
+    };
+    [
+      ['携帯代　事務手数料', '事務手数料', true],
+      ['携帯電話料金　事務手数料', '事務手数料', true],
+      ['仕入れ代　高速代', '高速代', true],
+      ['仕入れ代金　交通費', '交通費', true],
+      ['仕入れ代行のための高速代', '高速代', false],
+      ['仕入れ　11/3　高速代', '高速代', false],
+      ['仕入れ　11/3と高速代', '高速代', true],
+      ['仕入れのため、高速代', '高速代', false],
+      ['仕入れのときの高速代', '高速代', false],
+      ['仕入れのための高速代', '高速代', false],
+      ['仕入れ代金のための高速代', '高速代', false],
+      ['仕入れ費用で高速代', '高速代', false],
+      ['仕入れ費用　高速代', '高速代', true],
+      ['携帯料金の事務手数料', '事務手数料', false],
+      ['携帯代の事務手数料', '事務手数料', false]
+    ].forEach(([purpose, word, expected]) => {
+      assert.equal(parallel(purpose, word, undefined), expected, purpose + ' key');
+      assert.equal(parallel(purpose, word, call('usageJoinText_', [purpose])),
+        expected, purpose + ' join');
+    });
+
+    const reasonBetween = (purpose, word) => {
+      const key = keyOf(purpose);
+      const wordKey = keyOf(word);
+      const from = key.indexOf(wordKey);
+      assert.ok(from >= 0, purpose + ' の ' + word);
+      return call('usageHasReasonBetween_', [key, from, from + wordKey.length]);
+    };
+    [
+      ['仕入れ　目覚まし時計　新幹線', '新幹線', false],
+      ['仕入れ　国際　新幹線', '新幹線', false],
+      ['仕入れ　交際　新幹線', '新幹線', false],
+      ['仕入れ　為替　新幹線', '新幹線', false],
+      ['仕入れのための新幹線', '新幹線', true]
+    ].forEach(([purpose, word, expected]) => {
+      assert.equal(reasonBetween(purpose, word), expected, purpose);
+    });
+
+    // 所ごとの注記と、手数料の例外を足す場所（§13.1・§13.3・§13.7）。
+    const masters = seedMasters();
+    [
+      ['携帯電話契約に必要な住民票（住所変更込み）', 853],
+      ['オンラインサロン（仕入れ勉強込み）', 864],
+      ['携帯決済　住民票', 853],
+      ['住民票決済', 853],
+      ['大会参加費　システム手数料', 858]
+    ].forEach(([purpose, code]) => {
+      const result = resolveAccount(purpose, CUSTOMER, masters, FULL_LIST);
+      assert.equal(result.status, 'MATCHED', purpose + ' ' + JSON.stringify(result));
+      assert.equal(result.code, code, purpose);
     });
   });
 };

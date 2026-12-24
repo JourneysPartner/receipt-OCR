@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 /**
- * 合計の行を取引にしない（`.tmp-spec_usage_word_fixes.md` 1.2 §9 の
+ * 合計の行を取引にしない（`.tmp-spec_usage_word_fixes.md` 1.5 §9・§13.7 の
  * ttl 1〜6）。
  *
  * 値はすべて架空である。実在の顧客名・店名・明細の値は使わない。
@@ -105,7 +105,11 @@ module.exports = ({test, assert, gas}) => {
       ['', '合計企画', 1300, ''],
       ['', '年会費合計', 1400, ''],
       ['', '会員値引合計', 1500, ''],
-      ['', '分割払手数料合計', 1600, '']
+      ['', '分割払手数料合計', 1600, ''],
+      ['', '金利合計', 1700, ''],
+      ['', '遅延損害金合計', 1800, ''],
+      ['', '払戻合計', 1900, ''],
+      ['', '保険料合計', 2000, '']
     ];
     const parsed = parse(rows);
     assert.deepEqual(parsed.excludedRows.filter((entry) => entry.ruleId === '_totalRow'),
@@ -117,10 +121,12 @@ module.exports = ({test, assert, gas}) => {
         {sourceRow: 12, ruleId: '_totalRow'},
         {sourceRow: 13, ruleId: '_totalRow'}], JSON.stringify(parsed.excludedRows));
     assert.deepEqual(parsed.txs.map((tx) => tx.sourceRow),
-      [5, 6, 7, 8, 9, 14, 15, 16, 17, 18], JSON.stringify(parsed.txs));
+      [5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21, 22], JSON.stringify(parsed.txs));
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 5).merchantOriginal, '合計商品');
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 6).dateUnreadable, true);
     assert.equal(parsed.txs.find((tx) => tx.sourceRow === 9).purpose, '合計');
+    assert.equal(parsed.txs.find((tx) => tx.sourceRow === 19).merchantOriginal, '金利合計');
+    assert.equal(parsed.txs.find((tx) => tx.sourceRow === 22).merchantOriginal, '保険料合計');
   });
 
   // ---------------- ttl 4 ----------------

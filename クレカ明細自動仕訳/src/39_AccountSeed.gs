@@ -84,6 +84,8 @@ var ACCOUNT_STRONG_PHRASES_ = Object.freeze([
   '駐車代', '駐車料', '駐車場', 'パーキング', 'タクシー', '電車代', '電車賃', '新幹線代', '新幹線料',
   '航空券', '交通費', '宿泊', 'ホテル代', 'ガソリン代', 'ガソリン料', '給油', '事務手数料', '出張費'
 ]);
+// 仕入の言葉と一緒のときだけ使う言い方（仕様 1.5 §13.2）。
+var ACCOUNT_PURCHASE_ONLY_PHRASES_ = Object.freeze(['出張費']);
 // 直後が「文の終わり・代・料・費・利用・(・)・・・、・,・行キ・帰リ・往復」の
 // ときだけ使う言い方（仕様 1.3 §11.3）。
 var ACCOUNT_BOUNDED_PHRASES_ = Object.freeze([
@@ -98,18 +100,23 @@ var ACCOUNT_CONTEXT_WORDS_ = Object.freeze([
 ]);
 // (A) の弱い言葉。ほかに当たる言葉があれば譲る。
 var ACCOUNT_WEAK_WORDS_ = Object.freeze([
-  '大会参加', '大会に必要', '大会費', '大会エントリー',
-  '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
+  '大会参加', '大会に必要', '大会費', '大会エントリー', '大会の参加', '大会出場',
+  '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明',
+  'オンラインサロン', 'オンランサロン', 'コワーキング', 'コーワーキング'
 ]);
-// 弱い言葉も、この 2 つには譲らない（「住民票の発行手数料」「大会参加手数料」）。
-var ACCOUNT_FEE_WORDS_ = Object.freeze(['手数料', '事務手数料']);
+// 弱い言葉も、この 3 つには譲らない（「住民票の発行手数料」「大会参加手数料」）。
+var ACCOUNT_FEE_WORDS_ = Object.freeze(['手数料', '事務手数料', '年会費']);
+// 仕入れの文脈の言葉と手数料だけなら譲らないサロン・コワーキングの言葉（仕様 1.5 §13.4）。
+var ACCOUNT_KEEP_OVER_PURCHASE_WORDS_ = Object.freeze([
+  'オンラインサロン', 'オンランサロン', 'コワーキング', 'コーワーキング'
+]);
 // 役所の証明書の言葉（仕様 1.3 §11.4 の 4）。
 var ACCOUNT_CERTIFICATE_WORDS_ = Object.freeze([
   '住民票', '印鑑証明', '印鑑登録証明', '戸籍', '納税証明', '課税証明', '所得証明'
 ]);
 
 var ACCOUNT_SEED_WORDS_ = Object.freeze([
-  // 共通・優先なし（86 行）
+  // 共通・優先なし（88 行）
   {word: '仕入', code: 712, category: '共通', priority: false},
   {word: '仕入代', code: 712, category: '共通', priority: false},
   {word: '商品代', code: 712, category: '共通', priority: false},
@@ -182,6 +189,8 @@ var ACCOUNT_SEED_WORDS_ = Object.freeze([
   {word: '大会に必要', code: 869, category: '共通', priority: false},
   {word: '大会費', code: 869, category: '共通', priority: false},
   {word: '大会エントリー', code: 869, category: '共通', priority: false},
+  {word: '大会の参加', code: 869, category: '共通', priority: false},
+  {word: '大会出場', code: 869, category: '共通', priority: false},
   {word: 'オンラインサロン', code: 864, category: '共通', priority: false},
   {word: 'オンランサロン', code: 864, category: '共通', priority: false},
   {word: 'コワーキング', code: 846, category: '共通', priority: false},

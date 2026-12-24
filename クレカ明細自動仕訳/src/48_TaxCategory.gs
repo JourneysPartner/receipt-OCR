@@ -134,6 +134,9 @@ const TAX_SERVICE_FEE_PHRASES_ = Object.freeze([
   '新幹線代', '交通費', '宿泊費', '宿泊代', '宿泊料', 'ホテル代', 'ガソリン代', '手数料', '会費'
 ]);
 
+/** お菓子だけの食品で、この言葉を含む 854 は 10% にする（仕様 1.5 §13.3）。 */
+const TAX_SWEETS_SHIPPING_WORDS_ = Object.freeze(['配送', '荷造']);
+
 /** 年会費の消費税を G を決めない言葉にしないための言葉（仕様 1.0 §5.3）。 */
 const TAX_ANNUAL_FEE_WORDS_ = Object.freeze(['年会費']);
 
@@ -458,8 +461,9 @@ function taxWordsMatch_(purpose, words) {
 /**
  * 用途に、食品でも 10% にする言い方（`TAX_SERVICE_FEE_PHRASES_`・
  * `ACCOUNT_STRONG_PHRASES_`・`ACCOUNT_CONNECTED_PHRASES_`）が出るか
- * （仕様 1.2 §5.2・1.3 §11.5・1.4 §12.4。純粋な関数）。除外の注記があるときは
- * 使わない。
+ * （仕様 1.2 §5.2・1.3 §11.5・1.4 §12.4・1.5 §13.1・§13.2。純粋な関数）。
+ * 除外の注記は言い方の出る所ごとに、その終わりより後ろで見る。仕入の言葉と
+ * 一緒のときだけ使う言い方（`出張費`）は、仕入が無ければ使わない。
  *
  * 限定・つながった言い方（`38_AccountCode.gs` の一覧）は、直後の条件か文脈の
  * 言葉との間の理由の言葉があるときだけ使う。言い方は出る所を全部見る。
@@ -467,21 +471,52 @@ function taxWordsMatch_(purpose, words) {
 function taxServiceFeePhraseMatches_(purpose) {
   var key = usageWordKey_(purpose);
   if (!key) return false;
-  if (usageHasIncludedNote_(key)) return false;
   var phrases = TAX_SERVICE_FEE_PHRASES_.concat(ACCOUNT_STRONG_PHRASES_ || [],
     ACCOUNT_CONNECTED_PHRASES_ || []);
   return phrases.some(function(phrase) {
     var phraseKey = usageWordKey_(phrase);
     if (phraseKey === '') return false;
+    if (!usagePurchaseOnlyOk_(key, phraseKey)) return false;
     var from = 0;
     while (from <= key.length - phraseKey.length) {
       var at = key.indexOf(phraseKey, from);
       if (at < 0) break;
-      if (usagePhraseConditionOk_(key, phraseKey, at, true)) return true;
+      var to = at + phraseKey.length;
+      if (usagePhraseConditionOk_(key, phraseKey, at, true) &&
+          !usageNoteForSpan_(key, to)) return true;
       from = at + 1;
     }
     return false;
   });
+}
+
+/**
+ * 食品の言葉があっても 10% にする科目か（仕様 1.5 §13.3・§13.11。純粋な関数）。
+ *
+ * 今の言い方（1）のほか、851 はいつも、842 は仕入の言葉があり文全体に注記が
+ * 無ければ、854 は配送・荷造を含み注記が無ければ 10%。ただし 851・842・854
+ * の 3 つは、用途に出る軽減の言葉が `菓子` だけのときに限る（ほかの軽減の
+ * 言葉があれば 1 だけで決める）。
+ */
+function taxServiceFeeApplies_(code, purpose) {
+  if (TAX_SERVICE_FEE_CODES_.indexOf(code) < 0) return false;
+  if (taxServiceFeePhraseMatches_(purpose)) return true;
+  var matched = TAX_REDUCED_WORDS_.filter(function(word) {
+    return taxWordsMatch_(purpose, [word]);
+  });
+  var onlySweets = matched.length === 1 &&
+    usageWordKey_(matched[0]) === usageWordKey_('菓子');
+  if (!onlySweets) return false;
+  var key = usageWordKey_(purpose);
+  if (!key) return false;
+  if (code === 851) return true;
+  if (code === 842 && key.indexOf(usageWordKey_('仕入')) >= 0 &&
+      !usageHasIncludedNote_(key)) return true;
+  if (code === 854) {
+    return taxWordsMatch_(purpose, TAX_SWEETS_SHIPPING_WORDS_) &&
+      !usageHasIncludedNote_(key);
+  }
+  return false;
 }
 
 function taxUndecided_(reason) {
@@ -538,8 +573,7 @@ function resolveTaxCategory_(input, tables) {
     });
   }
   if (taxWordsMatch_(purpose, undecidedWords)) return taxUndecided_('UNDECIDED_WORD');
-  var serviceFee = TAX_SERVICE_FEE_CODES_.indexOf(code) >= 0 &&
-    taxServiceFeePhraseMatches_(purpose);
+  var serviceFee = taxServiceFeeApplies_(code, purpose);
   var reduced = !serviceFee && taxWordsMatch_(purpose, TAX_REDUCED_WORDS_);
   var excluded = !serviceFee && taxWordsMatch_(purpose, TAX_REDUCED_EXCLUDE_WORDS_);
   if (reduced && excluded) return taxUndecided_('FOOD_AMBIGUOUS');
