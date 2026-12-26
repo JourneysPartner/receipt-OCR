@@ -436,7 +436,7 @@ module.exports = ({test, assert}) => {
     assert.equal(w.runCalls().length, 1);
     assert.equal(w.startCalls().length, 2, '実行の後に読み直していない');
     assert.deepEqual(plain(w.startCalls()[1].args), ['K9001']);
-    assert.equal(w.ui.state.freeeCardBusy, 1, '読み直しの間、作業中になっていない');
+    assert.equal(w.ui.state.freeeCardBusy, 2, '読み直しの間、作業中になっていない');
     assert.equal(w.notice().indexOf(successText), -1, '読み直しの前に知らせを出している');
     assert.equal(w.namedCalls('webAppListFolder').length, 0, '読み直しの前に一覧を読み直している');
 
@@ -582,13 +582,15 @@ module.exports = ({test, assert}) => {
     assert.equal(reason('TARGET_CHANGED', null), 'フォルダの名前が先に変わっていました');
     assert.equal(reason('NOT_EMPTY', null), 'フォルダにファイルが入っていました');
     assert.equal(reason('FILLED_DURING_RENAME', null),
-      '名前を変えている間にファイルが入りました。中を確かめてください');
+      '名前を変えている間にファイルが入りました。中のファイルがこのカードのものかを確かめるまで、下の表の対応を保存しないでください');
+    assert.equal(reason('CHECK_FAILED', null),
+      '中にファイルが無いことを確かめられませんでした。中を確かめてください');
     assert.equal(reason('VERIFY_FAILED', null), '変わったかを確かめられませんでした');
     assert.equal(reason('LOCK_BUSY', null),
-      'ほかの処理が動いていました。少し待ってからもう一度押してください');
+      'ほかの処理が動いていました。少し待ってから、もう一度選んで押してください');
     assert.equal(reason('DRIVE_ERROR', null), 'Google ドライブの操作に失敗しました');
-    assert.equal(reason('TIME_BUDGET', null), 'まだ行っていません。もう一度押してください');
-    assert.equal(reason('STOPPED', null), 'まだ行っていません。もう一度押してください');
+    assert.equal(reason('TIME_BUDGET', null), 'まだ行っていません。もう一度選んで押してください');
+    assert.equal(reason('STOPPED', null), 'まだ行っていません。もう一度選んで押してください');
     assert.equal(reason('SOMETHING_NEW', null), 'できませんでした（コード：SOMETHING_NEW）');
     assert.equal(reason(null, null), 'できませんでした（コード：UNKNOWN）');
   });
@@ -783,8 +785,9 @@ module.exports = ({test, assert}) => {
     assert.equal(runReject.runCalls().length, 1);
     assert.equal(runReject.startCalls().length, 2, '例外の後に読み直していない');
     assert.equal(runReject.startCalls()[1].args[0], 'K9001');
-    assert.equal(runReject.ui.state.freeeCardBusy, 1);
-    assert.equal(runReject.ui.state.freeeCardMutating, false);
+    assert.equal(runReject.ui.state.freeeCardBusy, 2);
+    assert.equal(runReject.ui.state.freeeCardMutating, true,
+      '読み直しの間、顧客を選べる状態に戻している');
     assert.equal(runReject.notice().indexOf('run connection lost'), -1,
       '読み直しの前に知らせを出している');
     runReject.pending[0].reply(plain(startReply()));
@@ -883,6 +886,234 @@ module.exports = ({test, assert}) => {
     assert.equal(w.ui.state.freeeCardFolderPicks.size, 50);
     assert.equal(w.ids['freee-card-folders-hint'].textContent, '50 件を選んでいます。');
     assert.equal(w.ids['freee-card-folders-run'].disabled, false);
+  });
+
+  // fcfu 11
+  asyncTest('fcfu 11: 実行の後の読み直しの間も顧客を選べず、知らせが必ず出て、読み直しの失敗後も作業中が 0 に戻る', async () => {
+    const successText = 'カードのフォルダを用意しました（名前の変更 1 件・新しく作成 1 件）。' +
+      'freee のカード名の対応も保存しました。';
+    let startCount = 0;
+    const w = world({
+      webAppFreeeCardNamesStart: () => {
+        startCount += 1;
+        return startCount === 1 ? plain(startReply()) : {defer: true};
+      }
+    });
+    await w.freee();
+    await w.choose('K9001');
+    w.ids['freee-card-folders-all'].fire('click');
+    await settle();
+    await w.clickRun();
+    assert.equal(w.ids['confirm-dialog'].open, true);
+    w.ids['confirm-submit'].fire('click');
+    await settle();
+    assert.equal(w.runCalls().length, 1);
+    assert.equal(w.startCalls().length, 2);
+    assert.equal(w.ui.state.freeeCardBusy, 2, '読み直しの間、作業中でない');
+    assert.equal(w.ui.state.freeeCardMutating, true, '読み直しの間、顧客を選べる状態に戻している');
+    assert.equal(w.ids['freee-card-customer'].disabled, true, '読み直しの間に顧客を選べる');
+    assert.equal(w.ids['freee-card-customer'].value, 'K9001');
+    w.ids['freee-card-customer'].value = 'K9002';
+    w.ids['freee-card-customer'].fire('change');
+    await settle();
+    assert.equal(w.ui.state.freeeCardCustomerId, 'K9001', '読み直しの間に顧客が変わった');
+    assert.equal(w.startCalls().length, 2, '読み直しの間に別の顧客を読み込んだ');
+    w.ids['freee-card-customer'].value = 'K9001';
+    w.pending[0].reply(plain(startReply()));
+    await settle();
+    assert.equal(w.ui.state.freeeCardBusy, 0);
+    assert.equal(w.ui.state.freeeCardMutating, false);
+    assert.equal(w.ids['freee-card-customer'].disabled, false);
+    assert.equal(w.ui.state.freeeCardFolderPhase, '');
+    assert.equal(w.notice(), successText, '知らせが無い: ' + w.notice());
+    assert.equal(w.noticeKind(), 'success');
+
+    // 読み直しが失敗しても、作業中が 0 に戻り知らせが出る。
+    let failedCount = 0;
+    const reloadFailed = world({
+      webAppFreeeCardNamesStart: () => {
+        failedCount += 1;
+        return failedCount === 1 ? plain(startReply()) : {ok: false, code: 'NO_CSV'};
+      }
+    });
+    await reloadFailed.freee();
+    await reloadFailed.choose('K9001');
+    reloadFailed.ids['freee-card-folders-all'].fire('click');
+    await settle();
+    await reloadFailed.clickRun();
+    await reloadFailed.submitConfirm();
+    assert.equal(reloadFailed.ui.state.freeeCardBusy, 0,
+      '読み直しの失敗後に作業中が 0 に戻らない');
+    assert.equal(reloadFailed.ui.state.freeeCardMutating, false);
+    assert.equal(reloadFailed.ids['freee-card-customer'].disabled, false);
+    assert.ok(reloadFailed.notice().indexOf(successText) >= 0,
+      '読み直しが失敗すると知らせが消える: ' + reloadFailed.notice());
+
+    // 読み直しの間に世代が変わっても、知らせは顧客名付きで必ず出る。
+    let switchCount = 0;
+    const switched = world({
+      webAppFreeeCardNamesStart: (customerId) => {
+        switchCount += 1;
+        if (switchCount === 1) return plain(startReply());
+        if (switchCount === 2) return {defer: true};
+        return plain(startReply({
+          customerId: customerId,
+          customerName: customerId === 'K9002' ? '架空 花子' : '架空 太郎'
+        }));
+      }
+    });
+    await switched.freee();
+    await switched.choose('K9001');
+    switched.ids['freee-card-folders-all'].fire('click');
+    await settle();
+    await switched.clickRun();
+    switched.ids['confirm-submit'].fire('click');
+    await settle();
+    assert.equal(switched.ui.state.freeeCardBusy, 2);
+    // 画面からは変えられないが、世代が進んだ場合を直接作る。
+    switched.ui.loadFreeeCardStart('K9002');
+    await settle();
+    switched.pending[0].reply(plain(startReply()));
+    await settle();
+    assert.ok(switched.notice().indexOf('（架空 太郎）：' + successText) >= 0,
+      '知らせに顧客名が付かない、または知らせが無い: ' + switched.notice());
+  });
+
+  // fcfu 12
+  asyncTest('fcfu 12: 読み直した結果に未保存の提案があれば warning と明細、例外の後も同じ、無ければ success', async () => {
+    const successText = 'カードのフォルダを用意しました（名前の変更 1 件・新しく作成 1 件）。' +
+      'freee のカード名の対応も保存しました。';
+    const unsavedLine =
+      '下の表に、まだ保存していない対応があります。確かめてから［保存する］を押してください。';
+    const suggestionReply = startReply({
+      folders: [{folderId: 'f-a', folderName: '架空カードA',
+        savedAccountName: null, savedValid: false, suggestion: '架空カードA'}]
+    });
+    let count = 0;
+    const w = world({
+      webAppFreeeCardNamesStart: () => {
+        count += 1;
+        return count === 1 ? plain(startReply()) : plain(suggestionReply);
+      }
+    });
+    await w.freee();
+    await w.choose('K9001');
+    w.ids['freee-card-folders-all'].fire('click');
+    await settle();
+    await w.clickRun();
+    await w.submitConfirm();
+    assert.equal(w.noticeKind(), 'warning', '未保存の提案があるのに success');
+    assert.equal(w.notice(), successText + unsavedLine);
+    assert.deepEqual(w.noticeItems(), [unsavedLine]);
+
+    // 提案が無ければ success。
+    const plainWorld = world();
+    await plainWorld.freee();
+    await plainWorld.choose('K9001');
+    plainWorld.ids['freee-card-folders-all'].fire('click');
+    await settle();
+    await plainWorld.clickRun();
+    await plainWorld.submitConfirm();
+    assert.equal(plainWorld.noticeKind(), 'success');
+    assert.equal(plainWorld.notice(), successText);
+    assert.deepEqual(plainWorld.noticeItems(), []);
+
+    // 例外の後も同じ明細を足し、前に「どこまで進んだか」を足す。
+    let errorCount = 0;
+    const failed = world({
+      webAppFreeeCardNamesStart: () => {
+        errorCount += 1;
+        return errorCount === 1 ? plain(startReply()) : plain(suggestionReply);
+      },
+      webAppFreeeCardFoldersRun: new Error('run connection lost')
+    });
+    await failed.freee();
+    await failed.choose('K9001');
+    failed.ids['freee-card-folders-all'].fire('click');
+    await settle();
+    await failed.clickRun();
+    await failed.submitConfirm();
+    assert.equal(failed.noticeKind(), 'error');
+    assert.equal(failed.notice(),
+      'run connection lost' + 'どこまで進んだかは、下の表で確かめてください。' + unsavedLine);
+    assert.deepEqual(failed.noticeItems(),
+      ['どこまで進んだかは、下の表で確かめてください。', unsavedLine]);
+
+    // mapping.status === 'FAILED' のときは、同じ意味の文を重ねない。
+    let mappingCount = 0;
+    const mappingFailed = world({
+      webAppFreeeCardNamesStart: () => {
+        mappingCount += 1;
+        return mappingCount === 1 ? plain(startReply()) : plain(suggestionReply);
+      },
+      webAppFreeeCardFoldersRun: plain(runReply({mapping: {status: 'FAILED', code: 'STALE'}}))
+    });
+    await mappingFailed.freee();
+    await mappingFailed.choose('K9001');
+    mappingFailed.ids['freee-card-folders-all'].fire('click');
+    await settle();
+    await mappingFailed.clickRun();
+    await mappingFailed.submitConfirm();
+    assert.equal(mappingFailed.noticeKind(), 'warning');
+    assert.deepEqual(mappingFailed.noticeItems(),
+      ['対応を保存できませんでした。下の表を確かめて［保存する］を押してください。']);
+  });
+
+  // fcfu 13
+  asyncTest('fcfu 13: 一覧の読み直しが失敗しても結果の知らせが残り、下見・実行の間は hint を作業中用にする', async () => {
+    const successText = 'カードのフォルダを用意しました（名前の変更 1 件・新しく作成 1 件）。' +
+      'freee のカード名の対応も保存しました。';
+    const w = world({webAppListFolder: new Error('folder list failed')});
+    w.ui.state.selectedCustomerId = 'K9001';
+    await w.freee();
+    await w.choose('K9001');
+    w.ui.state.selectedCustomerId = 'K9001';
+    w.ids['freee-card-folders-all'].fire('click');
+    await settle();
+    await w.clickRun();
+    await w.submitConfirm();
+    assert.equal(w.namedCalls('webAppListFolder').length, 1);
+    assert.equal(w.noticeKind(), 'success');
+    assert.equal(w.notice(), successText, '一覧の失敗の知らせに上書きされた: ' + w.notice());
+
+    // 下見の間の hint。
+    const previewPending = world({webAppFreeeCardFoldersPreview: () => ({defer: true})});
+    await previewPending.freee();
+    await previewPending.choose('K9001');
+    await previewPending.toggle('架空カードA', true);
+    previewPending.ids['freee-card-folders-run'].fire('click');
+    await settle();
+    assert.equal(previewPending.ui.state.freeeCardFolderPhase, 'PREVIEW');
+    assert.equal(previewPending.ids['freee-card-folders-hint'].textContent,
+      'フォルダを調べています…');
+    previewPending.pending[0].reply(plain(previewReply()));
+    await settle();
+    assert.equal(previewPending.ids['confirm-dialog'].open, true);
+    assert.equal(previewPending.ids['freee-card-folders-hint'].textContent,
+      '1 件を選んでいます。');
+    previewPending.ids['confirm-cancel'].fire('click');
+    await settle();
+
+    // 実行の間の hint。
+    const runPending = world({webAppFreeeCardFoldersRun: () => ({defer: true})});
+    await runPending.freee();
+    await runPending.choose('K9001');
+    await runPending.toggle('架空カードA', true);
+    await runPending.clickRun();
+    assert.equal(runPending.ids['confirm-dialog'].open, true);
+    runPending.ids['confirm-submit'].fire('click');
+    await settle();
+    assert.equal(runPending.ui.state.freeeCardBusy, 1);
+    assert.equal(runPending.ui.state.freeeCardFolderPhase, 'RUN');
+    assert.equal(runPending.ids['freee-card-folders-hint'].textContent,
+      'フォルダを用意しています。数分かかることがあります。このままお待ちください。');
+    assert.equal(runPending.ids['freee-card-customer'].disabled, true);
+    runPending.pending[0].reply(plain(runReply()));
+    await settle();
+    assert.equal(runPending.ui.state.freeeCardBusy, 0);
+    assert.equal(runPending.ui.state.freeeCardFolderPhase, '');
+    assert.equal(runPending.noticeKind(), 'success');
+    assert.equal(runPending.notice(), successText);
   });
 };
 

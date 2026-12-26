@@ -1073,11 +1073,12 @@
           if (key === 'MAPPED_ELSEWHERE') return '「' + freeeCardText(folderName) + '」に対応済みです';
           if (key === 'TARGET_CHANGED') return 'フォルダの名前が先に変わっていました';
           if (key === 'NOT_EMPTY') return 'フォルダにファイルが入っていました';
-          if (key === 'FILLED_DURING_RENAME') return '名前を変えている間にファイルが入りました。中を確かめてください';
+          if (key === 'FILLED_DURING_RENAME') return '名前を変えている間にファイルが入りました。中のファイルがこのカードのものかを確かめるまで、下の表の対応を保存しないでください';
+          if (key === 'CHECK_FAILED') return '中にファイルが無いことを確かめられませんでした。中を確かめてください';
           if (key === 'VERIFY_FAILED') return '変わったかを確かめられませんでした';
-          if (key === 'LOCK_BUSY') return 'ほかの処理が動いていました。少し待ってからもう一度押してください';
+          if (key === 'LOCK_BUSY') return 'ほかの処理が動いていました。少し待ってから、もう一度選んで押してください';
           if (key === 'DRIVE_ERROR') return 'Google ドライブの操作に失敗しました';
-          if (key === 'TIME_BUDGET' || key === 'STOPPED') return 'まだ行っていません。もう一度押してください';
+          if (key === 'TIME_BUDGET' || key === 'STOPPED') return 'まだ行っていません。もう一度選んで押してください';
           return 'できませんでした（コード：' + (key || 'UNKNOWN') + '）';
         },
         codeText: function(code, detail, sentChanges) {
@@ -1528,6 +1529,7 @@
       freeeCardSelections: {},
       freeeCardRemovals: new Set(),
       freeeCardFolderPicks: new Set(),
+      freeeCardFolderPhase: '',
       registrationBusy: false,
       registrationPending: 0,
       registrationGeneration: 0,
@@ -7165,6 +7167,19 @@
       return Boolean(removals && typeof removals.size === 'number' && removals.size > 0);
     }
 
+    /** 実行の後に読み直した結果に、まだ保存していない自動の提案があるか（§15.2-2）。 */
+    function freeeCardFolderHasUnsavedSuggestion() {
+      var data = state.freeeCard;
+      var folders = data && Array.isArray(data.folders) ? data.folders : [];
+      for (var index = 0; index < folders.length; index += 1) {
+        var folder = folders[index] || {};
+        if (folder.savedAccountName === null && typeof folder.suggestion === 'string') {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function freeeCardFolderSelectedNames() {
       var data = state.freeeCard;
       var candidates = data && Array.isArray(data.candidates) ? data.candidates : [];
@@ -7192,6 +7207,7 @@
         return;
       }
       var picks = state.freeeCardFolderPicks;
+      var folderPhase = state.freeeCardFolderPhase || '';
       candidates.forEach(function(candidate) {
         var name = freeeCardText(candidate);
         var rowState = freeeCardFolderStateFor(name);
@@ -7229,7 +7245,11 @@
       el['freee-card-folders-all'].disabled = busy;
       el['freee-card-folders-none'].disabled = busy;
       el['freee-card-folders-run'].disabled = busy || unsaved || count === 0 || tooMany;
-      if (unsaved) {
+      if (folderPhase === 'PREVIEW') {
+        hint.textContent = 'フォルダを調べています…';
+      } else if (folderPhase === 'RUN') {
+        hint.textContent = 'フォルダを用意しています。数分かかることがあります。このままお待ちください。';
+      } else if (unsaved) {
         hint.textContent =
           '下の表に、まだ保存していない変更があります。先に［保存する］を押してください。';
       } else if (count === 0) {
@@ -7319,6 +7339,7 @@
       state.freeeCardSelections = {};
       state.freeeCardRemovals = new Set();
       state.freeeCardFolderPicks = new Set();
+      state.freeeCardFolderPhase = '';
       state.freeeCardLoading = false;
       state.freeeCardMutating = false;
       freeeCardClearFileSelection();
@@ -7735,6 +7756,7 @@
       var previewError = null;
       state.freeeCardMutating = true;
       freeeCardSetBusy(1);
+      state.freeeCardFolderPhase = 'PREVIEW';
       renderFreeeCard();
       try {
         preview = await gasCall('webAppFreeeCardFoldersPreview',
@@ -7744,6 +7766,7 @@
       } finally {
         state.freeeCardMutating = false;
         freeeCardSetBusy(-1);
+        state.freeeCardFolderPhase = '';
         renderFreeeCard();
       }
       if (previewError) {
@@ -7779,90 +7802,127 @@
       var runError = null;
       state.freeeCardMutating = true;
       freeeCardSetBusy(1);
+      state.freeeCardFolderPhase = 'RUN';
       renderFreeeCard();
       try {
-        runResult = await gasCall('webAppFreeeCardFoldersRun',
-          [customerId, names, version, token]);
-      } catch (error) {
-        runError = error;
+        try {
+          runResult = await gasCall('webAppFreeeCardFoldersRun',
+            [customerId, names, version, token]);
+        } catch (error) {
+          runError = error;
+        }
+
+        if (runError) {
+          var errorChanged = generation !== state.freeeCardGeneration ||
+            customerId !== state.freeeCardCustomerId;
+          var errorReloadText = '';
+          if (!errorChanged) {
+            var expectedAfterError = state.freeeCardGeneration + 1;
+            await loadFreeeCardStart(customerId);
+            errorChanged = state.freeeCardGeneration !== expectedAfterError ||
+              state.freeeCardCustomerId !== customerId;
+            if (!errorChanged) {
+              errorReloadText = !state.freeeCard ? el.notice.textContent : '';
+            }
+          }
+          var errorDetails = [];
+          if (errorReloadText) errorDetails.push(errorReloadText);
+          if (!errorChanged && freeeCardFolderHasUnsavedSuggestion()) {
+            errorDetails.push('どこまで進んだかは、下の表で確かめてください。');
+            errorDetails.push(
+              '下の表に、まだ保存していない対応があります。確かめてから［保存する］を押してください。');
+          }
+          var errorMessage = freeeCardFailureText(runError);
+          if (errorChanged) errorMessage = '（' + customerName + '）：' + errorMessage;
+          showNotice(errorMessage, 'error', errorDetails);
+          return;
+        }
+
+        if (!runResult || runResult.ok !== true) {
+          var falseChanged = generation !== state.freeeCardGeneration ||
+            customerId !== state.freeeCardCustomerId;
+          var falseMessage = TEXT.freeeCard.resultText(runResult, names);
+          if (falseChanged) falseMessage = '（' + customerName + '）：' + falseMessage;
+          showNotice(falseMessage, 'error');
+          return;
+        }
+
+        var runChanged = generation !== state.freeeCardGeneration ||
+          customerId !== state.freeeCardCustomerId;
+        var reloadFailedText = '';
+        if (!runChanged) {
+          var expectedAfterRun = state.freeeCardGeneration + 1;
+          await loadFreeeCardStart(customerId);
+          runChanged = state.freeeCardGeneration !== expectedAfterRun ||
+            state.freeeCardCustomerId !== customerId;
+          if (!runChanged) reloadFailedText = !state.freeeCard ? el.notice.textContent : '';
+        }
+        var hasSuggestion = !runChanged && freeeCardFolderHasUnsavedSuggestion();
+
+        var items = Array.isArray(runResult.items) ? runResult.items : [];
+        var doneRename = 0;
+        var doneCreate = 0;
+        var doneTotal = 0;
+        var failedItems = [];
+        items.forEach(function(item) {
+          var action = item && item.action ? String(item.action) : '';
+          var status = item && item.status ? String(item.status) : '';
+          if (status === 'DONE') {
+            doneTotal += 1;
+            if (action === 'RENAME') doneRename += 1;
+            else if (action === 'CREATE') doneCreate += 1;
+          } else if (status === 'SKIPPED' && action === 'SKIP') {
+            // 計画どおりに変えない件は「できなかったもの」に数えない。
+          } else {
+            failedItems.push(item);
+          }
+        });
+        var mapping = runResult.mapping && typeof runResult.mapping === 'object' ?
+          runResult.mapping : {};
+        var allDone = failedItems.length === 0 && mapping.status === 'SAVED' &&
+          runResult.auditIncomplete !== true;
+        var noticeKind = 'success';
+        var noticeMessage;
+        var noticeDetails = [];
+        var mappingFailedLineShown = false;
+        if (allDone) {
+          noticeMessage = 'カードのフォルダを用意しました（名前の変更 ' + doneRename +
+            ' 件・新しく作成 ' + doneCreate +
+            ' 件）。freee のカード名の対応も保存しました。';
+        } else {
+          noticeKind = 'warning';
+          noticeMessage = 'カードのフォルダの用意が、途中までになりました（済み ' +
+            doneTotal + ' 件・できなかったもの ' + failedItems.length + ' 件）。';
+          failedItems.forEach(function(item) {
+            noticeDetails.push(freeeCardText(item && item.accountName) + '：' +
+              TEXT.freeeCard.folderReason(item && item.reason, item && item.folderName));
+          });
+          if (mapping.status === 'FAILED') {
+            mappingFailedLineShown = true;
+            noticeDetails.push(
+              '対応を保存できませんでした。下の表を確かめて［保存する］を押してください。');
+          }
+          if (runResult.auditIncomplete === true) {
+            noticeDetails.push('監査ログの終わりの記録を書けませんでした。');
+          }
+        }
+        if (hasSuggestion && !mappingFailedLineShown) {
+          if (allDone) noticeKind = 'warning';
+          noticeDetails.push(
+            '下の表に、まだ保存していない対応があります。確かめてから［保存する］を押してください。');
+        }
+        if (reloadFailedText) noticeDetails.push(reloadFailedText);
+        if (String(state.selectedCustomerId) === customerId &&
+            !customerIsCashOnly(selectedCustomer())) {
+          await loadFolders(state.selectedCustomerId, state.viewGeneration);
+        }
+        if (runChanged) noticeMessage = '（' + customerName + '）：' + noticeMessage;
+        showNotice(noticeMessage, noticeKind, noticeDetails);
       } finally {
         state.freeeCardMutating = false;
         freeeCardSetBusy(-1);
+        state.freeeCardFolderPhase = '';
         renderFreeeCard();
-      }
-      if (generation !== state.freeeCardGeneration) return;
-
-      if (runError) {
-        var expectedAfterError = state.freeeCardGeneration + 1;
-        await loadFreeeCardStart(customerId);
-        if (state.freeeCardGeneration !== expectedAfterError ||
-            state.freeeCardCustomerId !== customerId) return;
-        var errorReloadText = !state.freeeCard ? el.notice.textContent : '';
-        showNotice(freeeCardFailureText(runError), 'error',
-          errorReloadText ? [errorReloadText] : []);
-        return;
-      }
-      if (!runResult || runResult.ok !== true) {
-        showNotice(TEXT.freeeCard.resultText(runResult, names), 'error');
-        return;
-      }
-
-      var expectedAfterRun = state.freeeCardGeneration + 1;
-      await loadFreeeCardStart(customerId);
-      if (state.freeeCardGeneration !== expectedAfterRun ||
-          state.freeeCardCustomerId !== customerId) return;
-      var reloadFailedText = !state.freeeCard ? el.notice.textContent : '';
-
-      var items = Array.isArray(runResult.items) ? runResult.items : [];
-      var doneRename = 0;
-      var doneCreate = 0;
-      var doneTotal = 0;
-      var failedItems = [];
-      items.forEach(function(item) {
-        var action = item && item.action ? String(item.action) : '';
-        var status = item && item.status ? String(item.status) : '';
-        if (status === 'DONE') {
-          doneTotal += 1;
-          if (action === 'RENAME') doneRename += 1;
-          else if (action === 'CREATE') doneCreate += 1;
-        } else if (status === 'SKIPPED' && action === 'SKIP') {
-          // 計画どおりに変えない件は「できなかったもの」に数えない。
-        } else {
-          failedItems.push(item);
-        }
-      });
-      var mapping = runResult.mapping && typeof runResult.mapping === 'object' ?
-        runResult.mapping : {};
-      var allDone = failedItems.length === 0 && mapping.status === 'SAVED' &&
-        runResult.auditIncomplete !== true;
-      var noticeKind = 'success';
-      var noticeMessage;
-      var noticeDetails = [];
-      if (allDone) {
-        noticeMessage = 'カードのフォルダを用意しました（名前の変更 ' + doneRename +
-          ' 件・新しく作成 ' + doneCreate +
-          ' 件）。freee のカード名の対応も保存しました。';
-      } else {
-        noticeKind = 'warning';
-        noticeMessage = 'カードのフォルダの用意が、途中までになりました（済み ' +
-          doneTotal + ' 件・できなかったもの ' + failedItems.length + ' 件）。';
-        failedItems.forEach(function(item) {
-          noticeDetails.push(freeeCardText(item && item.accountName) + '：' +
-            TEXT.freeeCard.folderReason(item && item.reason, item && item.folderName));
-        });
-        if (mapping.status === 'FAILED') {
-          noticeDetails.push(
-            '対応を保存できませんでした。下の表を確かめて［保存する］を押してください。');
-        }
-        if (runResult.auditIncomplete === true) {
-          noticeDetails.push('監査ログの終わりの記録を書けませんでした。');
-        }
-      }
-      if (reloadFailedText) noticeDetails.push(reloadFailedText);
-      showNotice(noticeMessage, noticeKind, noticeDetails);
-      if (String(state.selectedCustomerId) === customerId &&
-          !customerIsCashOnly(selectedCustomer())) {
-        loadFolders(state.selectedCustomerId, state.viewGeneration);
       }
     }
 

@@ -601,6 +601,10 @@ module.exports = ({test, assert, gas}) => {
     });
     assert.equal(writes.filter((entry) => entry.op === 'renameFolder').length, 2);
     assert.equal(writes.filter((entry) => entry.op === 'createFolder').length, 1);
+    gas.stubs.getDriveOps().forEach((entry) => {
+      assert.ok(['getFolderById', 'listFiles', 'listFilesByName', 'renameFolder', 'createFolder']
+        .indexOf(entry.op) >= 0, 'S1 に反する Drive 操作: ' + entry.op);
+    });
     assert.deepEqual(gas.stubs.getDriveRemovedIds(), [], 'S1 に反する削除');
   });
 
@@ -1382,5 +1386,216 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(scanned.indexOf('file-in-nested-import'), -1,
       'インポート2 の中のインポートを読んでいる');
     assert.ok(scanned.indexOf('file-in-import2') >= 0, 'インポート2 を読んでいない');
+  });
+
+  // ================= fcf 24 =================
+  test('fcf 24: 空の確かめの間に名前を変えられた・ゴミ箱に入れられたら TARGET_CHANGED で顧客の名前が残る', () => {
+    // 顧客が名前を変えた。
+    buildWorld();
+    addFolder('ph', '〇〇〇カード');
+    seedTable([tableRow({candidates: ['架空カードA']})]);
+    const pRenamed = publicPreview(['架空カードA'], 1);
+    resetCounters();
+    let listCalls = 0;
+    gas.stubs.onDriveOp((entry) => {
+      if (entry.op === 'listFiles' && entry.id === 'ph') {
+        listCalls += 1;
+        if (listCalls === 2) {
+          gas.stubs.setFolderOptions('ph', {name: '顧客が付けた名前'});
+        }
+      }
+    });
+    let renamedResult;
+    try {
+      renamedResult = run(['架空カードA'], 1, pRenamed.token);
+    } finally {
+      gas.stubs.onDriveOp(null);
+    }
+    assert.equal(renamedResult.ok, true);
+    assert.ok(listCalls >= 2, '空の確かめの間に割り込んでいない');
+    assert.deepEqual(renamedResult.items.map((item) => [item.status, item.reason]),
+      [['SKIPPED', 'TARGET_CHANGED']]);
+    assert.equal(gas.stubs.getFolder('ph').name, '顧客が付けた名前', '顧客の名前が残らない');
+    assert.deepEqual(renamedResult.mapping, {status: 'NONE'});
+    assert.deepEqual(gas.stubs.getDriveWrites(), []);
+    assert.deepEqual(tableRowObject().mappings, {});
+    assert.equal(tableRowObject().version, 1);
+
+    // 顧客がゴミ箱に入れた。
+    buildWorld();
+    addFolder('ph', '〇〇〇カード');
+    seedTable([tableRow({candidates: ['架空カードA']})]);
+    const pTrashed = publicPreview(['架空カードA'], 1);
+    resetCounters();
+    listCalls = 0;
+    gas.stubs.onDriveOp((entry) => {
+      if (entry.op === 'listFiles' && entry.id === 'ph') {
+        listCalls += 1;
+        if (listCalls === 2) {
+          gas.stubs.setFolderOptions('ph', {trashed: true});
+        }
+      }
+    });
+    let trashedResult;
+    try {
+      trashedResult = run(['架空カードA'], 1, pTrashed.token);
+    } finally {
+      gas.stubs.onDriveOp(null);
+    }
+    assert.equal(trashedResult.ok, true);
+    assert.ok(listCalls >= 2);
+    assert.deepEqual(trashedResult.items.map((item) => [item.status, item.reason]),
+      [['SKIPPED', 'TARGET_CHANGED']]);
+    assert.equal(gas.stubs.getFolder('ph').name, '〇〇〇カード');
+    assert.equal(gas.stubs.getFolder('ph').trashed, true);
+    assert.deepEqual(trashedResult.mapping, {status: 'NONE'});
+    assert.deepEqual(gas.stubs.getDriveWrites(), []);
+    assert.deepEqual(tableRowObject().mappings, {});
+    assert.equal(tableRowObject().version, 1);
+  });
+
+  // ================= fcf 25 =================
+  test('fcf 25: 改名の前・後で中を読めないときは CHECK_FAILED で対応を保存しない', () => {
+    function wrapDrive(shouldThrow) {
+      const realDrive = gas.context.DriveApp;
+      const realGetFolderById = realDrive.getFolderById;
+      const wrapHandle = (handle) => {
+        const copy = Object.create(handle);
+        copy.getFiles = function() {
+          if (shouldThrow(handle)) throw new Error('fcf-content-unreadable');
+          return handle.getFiles();
+        };
+        return copy;
+      };
+      const wrapped = Object.create(realDrive);
+      wrapped.getFolderById = function(id) {
+        const handle = realGetFolderById.call(realDrive, id);
+        if (String(id) === SOURCE) {
+          const sourceCopy = Object.create(handle);
+          sourceCopy.getFolders = function() {
+            const iterator = handle.getFolders();
+            return {
+              hasNext: function() { return iterator.hasNext(); },
+              next: function() { return wrapHandle(iterator.next()); }
+            };
+          };
+          return sourceCopy;
+        }
+        return wrapHandle(handle);
+      };
+      return wrapped;
+    }
+
+    // 改名の前。
+    buildWorld();
+    addFolder('ph', '〇〇〇カード');
+    seedTable([tableRow({candidates: ['架空カードA']})]);
+    const beforePreview = publicPreview(['架空カードA'], 1);
+    resetCounters();
+    let failBefore = false;
+    const beforeDrive = wrapDrive(() => failBefore);
+    const beforeResult = mutateBeforeNthLock(2, () => { failBefore = true; }, () =>
+      withMocks({DriveApp: beforeDrive}, () => run(['架空カードA'], 1, beforePreview.token)));
+    assert.equal(beforeResult.ok, true);
+    assert.deepEqual(beforeResult.items.map((item) => [item.status, item.reason]),
+      [['SKIPPED', 'CHECK_FAILED']]);
+    assert.equal(beforeResult.placeholdersLeft, 1);
+    assert.deepEqual(beforeResult.mapping, {status: 'NONE'});
+    assert.equal(gas.stubs.getFolder('ph').name, '〇〇〇カード');
+    assert.deepEqual(gas.stubs.getDriveWrites(), []);
+    assert.deepEqual(tableRowObject().mappings, {});
+    assert.equal(tableRowObject().version, 1);
+
+    // 改名の後（名前が変わった後の中の確かめ）。
+    buildWorld();
+    addFolder('ph', '〇〇〇カード');
+    seedTable([tableRow({candidates: ['架空カードA']})]);
+    const afterPreview = publicPreview(['架空カードA'], 1);
+    resetCounters();
+    const afterDrive = wrapDrive((handle) =>
+      String(handle.getId()) === 'ph' && String(handle.getName()) === '架空カードA');
+    const afterResult = withMocks({DriveApp: afterDrive}, () =>
+      run(['架空カードA'], 1, afterPreview.token));
+    assert.equal(afterResult.ok, true);
+    assert.deepEqual(afterResult.items.map((item) => [item.status, item.reason]),
+      [['FAILED', 'CHECK_FAILED']]);
+    assert.equal(afterResult.placeholdersLeft, 1);
+    assert.deepEqual(afterResult.mapping, {status: 'NONE'});
+    assert.equal(gas.stubs.getFolder('ph').name, '架空カードA', '改名はしている');
+    assert.deepEqual(gas.stubs.getDriveWrites().map((entry) => entry.op), ['renameFolder']);
+    assert.deepEqual(tableRowObject().mappings, {});
+    assert.equal(tableRowObject().version, 1);
+    assert.equal(auditOf('FREEE_CARD_MAPPING').length, 0);
+
+    // 状態そのものの確かめ（§15.1-3）。
+    assert.equal(gas.call('freeeCardFoldersContentState_', [{
+      getId: () => 'fcf-broken-state',
+      getFiles: () => { throw new Error('fcf-broken'); }
+    }]), 'UNKNOWN');
+  });
+
+  // ================= fcf 26 =================
+  test('fcf 26: 違う名前の候補 51 件は SELECTION_INVALID で、50 件は通る', () => {
+    buildWorld();
+    const many = Array.from({length: 51}, (_, index) =>
+      '架空カード' + String(index + 1).padStart(2, '0'));
+    seedTable([tableRow({accountNames: many, candidates: many})]);
+    const result51 = preview(many, 1);
+    assert.equal(result51.ok, false);
+    assert.equal(result51.code, 'SELECTION_INVALID');
+    const fifty = many.slice(0, 50);
+    const result50 = publicPreview(fifty, 1);
+    assert.equal(result50.items.length, 50);
+    assert.equal(result50.createCount, 50);
+  });
+
+  // ================= fcf 27 =================
+  test('fcf 27: 全角・空白・大文字小文字だけ違う同名フォルダは計画でも 1 件の直前でも FOLDER_EXISTS', () => {
+    // 計画。
+    buildWorld();
+    addFolder('existing', 'visa カード');
+    seedTable([tableRow({accountNames: ['ＶＩＳＡカード'], candidates: ['ＶＩＳＡカード']})]);
+    const planResult = preview(['ＶＩＳＡカード'], 1);
+    assert.equal(planResult.ok, false);
+    assert.equal(planResult.code, 'NOTHING_TO_DO');
+    assert.deepEqual(planResult.detail.items, [
+      {accountName: 'ＶＩＳＡカード', action: 'SKIP', folderName: null, reason: 'FOLDER_EXISTS'}
+    ]);
+
+    // 1 件の直前。
+    buildWorld();
+    seedTable([tableRow({accountNames: ['ＶＩＳＡカード'], candidates: ['ＶＩＳＡカード']})]);
+    const p = publicPreview(['ＶＩＳＡカード'], 1);
+    assert.deepEqual(p.items.map((item) => item.action), ['CREATE']);
+    resetCounters();
+    const result = mutateBeforeNthLock(2, () => addFolder('added', 'visa カード'), () =>
+      run(['ＶＩＳＡカード'], 1, p.token));
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.items.map((item) => [item.status, item.reason]),
+      [['SKIPPED', 'FOLDER_EXISTS']]);
+    assert.deepEqual(result.mapping, {status: 'NONE'});
+    assert.equal(sourceFolderNames().indexOf('ＶＩＳＡカード'), -1, '似た名前なのに作った');
+    assert.equal(gas.stubs.getFolder('added').name, 'visa カード');
+    assert.deepEqual(gas.stubs.getDriveWrites(), []);
+  });
+
+  // ================= fcf 28 =================
+  test('fcf 28: 計画の後・始めの監査のロックの中で版が変わったら STALE で Drive も監査も書かない', () => {
+    buildWorld();
+    addFolder('ph', '〇〇〇カード');
+    seedTable([tableRow({candidates: ['架空カードA']})]);
+    const p = publicPreview(['架空カードA'], 1);
+    resetCounters();
+    const result = mutateBeforeNthLock(1, () => {
+      master().getSheetByName(TABLE).getRange(2, 11).setValue(2);
+    }, () => run(['架空カードA'], 1, p.token));
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'STALE');
+    assert.equal(gas.stubs.getFolder('ph').name, '〇〇〇カード');
+    assert.equal(sourceFolderNames().indexOf('架空カードA'), -1);
+    assert.deepEqual(gas.stubs.getDriveWrites(), []);
+    assert.equal(auditOf('FREEE_CARD_FOLDERS').length, 0);
+    assert.deepEqual(tableRowObject().mappings, {});
+    assert.equal(tableRowObject().version, 2);
   });
 };

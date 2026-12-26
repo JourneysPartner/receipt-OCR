@@ -10,7 +10,7 @@
  */
 
 var FREEE_CARD_FOLDERS_MAX_ITEMS_ = 50;          // 1 回に選べる数
-var FREEE_CARD_FOLDERS_BUDGET_MS_ = 240000;      // 新しい 1 件を始めてよい時間
+var FREEE_CARD_FOLDERS_BUDGET_MS_ = 150000;      // 新しい 1 件を始めてよい時間
 var FREEE_CARD_FOLDERS_PLACEHOLDER_ = /^[〇○◯]+カード$/;   // U+3007・U+25CB・U+25EF
 
 /** 初期名のフォルダか（§4.1）。照合の鍵（NFKC・空白なし・英小文字）で見る。 */
@@ -47,11 +47,11 @@ function freeeCardFoldersLive_(customer) {
 }
 
 /**
- * 中のどの深さにもファイルが無いか（§4.1）。ゴミ箱のファイルも、読み飛ばす
- * 名前のフォルダの中も数える（安全側）。`SOURCE_FOLDER_MAX_DEPTH_` より深い
- * フォルダが残れば false。例外が出たら false。
+ * 中のファイルの状態（§15.1-3）。`EMPTY`・`HAS_FILES`・`UNKNOWN`（例外・
+ * 深さの上限）を返す。ゴミ箱のファイルも、読み飛ばす名前のフォルダの中も
+ * 数える（安全側）。訪ねた ID を覚えて輪を避ける。
  */
-function freeeCardFoldersHasNoFiles_(folder) {
+function freeeCardFoldersContentState_(folder) {
   try {
     var queue = [{folder: folder, depth: 0}];
     var visited = Object.create(null);
@@ -65,22 +65,29 @@ function freeeCardFoldersHasNoFiles_(folder) {
       var files = current.folder.getFiles();
       while (files.hasNext()) {
         var file = files.next();
-        if (file) return false;
+        if (file) return 'HAS_FILES';
       }
       if (typeof current.folder.getFolders !== 'function') continue;
       var folderIterator = current.folder.getFolders();
       var children = [];
       while (folderIterator.hasNext()) children.push(folderIterator.next());
       if (!children.length) continue;
-      if (current.depth >= SOURCE_FOLDER_MAX_DEPTH_) return false;
+      if (current.depth >= SOURCE_FOLDER_MAX_DEPTH_) return 'UNKNOWN';
       for (var index = 0; index < children.length; index += 1) {
         queue.push({folder: children[index], depth: current.depth + 1});
       }
     }
-    return true;
+    return 'EMPTY';
   } catch (error) {
-    return false;
+    return 'UNKNOWN';
   }
+}
+
+/**
+ * 中のどの深さにもファイルが無いか（§4.1）。計画はこれを使う（§15.1-3）。
+ */
+function freeeCardFoldersHasNoFiles_(folder) {
+  return freeeCardFoldersContentState_(folder) === 'EMPTY';
 }
 
 /**
@@ -497,16 +504,30 @@ function freeeCardFoldersApplyItem_(customer, item) {
     if (!target || !freeeCardFoldersIsPlaceholder_(target.folderName)) {
       return {status: 'SKIPPED', reason: 'TARGET_CHANGED', folderId: item.folderId};
     }
-    if (!freeeCardFoldersHasNoFiles_(target.folder)) {
+    var beforeState = freeeCardFoldersContentState_(target.folder);
+    if (beforeState === 'HAS_FILES') {
       return {status: 'SKIPPED', reason: 'NOT_EMPTY', folderId: item.folderId};
     }
-    target.folder.setName(item.accountName);
+    if (beforeState === 'UNKNOWN') {
+      return {status: 'SKIPPED', reason: 'CHECK_FAILED', folderId: item.folderId};
+    }
+    // 空の確かめの後、改名の直前に名前とゴミ箱をもう一度見る（§15.1-1）。
+    var fresh = DriveApp.getFolderById(item.folderId);
+    if (fresh.isTrashed() === true ||
+        !freeeCardFoldersIsPlaceholder_(String(fresh.getName() || ''))) {
+      return {status: 'SKIPPED', reason: 'TARGET_CHANGED', folderId: item.folderId};
+    }
+    fresh.setName(item.accountName);
     var renamed = DriveApp.getFolderById(item.folderId);
     if (String(renamed.getName()) !== String(item.accountName)) {
       return {status: 'FAILED', reason: 'VERIFY_FAILED', folderId: item.folderId};
     }
-    if (!freeeCardFoldersHasNoFiles_(renamed)) {
+    var afterState = freeeCardFoldersContentState_(renamed);
+    if (afterState === 'HAS_FILES') {
       return {status: 'FAILED', reason: 'FILLED_DURING_RENAME', folderId: item.folderId};
+    }
+    if (afterState === 'UNKNOWN') {
+      return {status: 'FAILED', reason: 'CHECK_FAILED', folderId: item.folderId};
     }
     return {status: 'DONE', reason: null, folderId: item.folderId};
   }
