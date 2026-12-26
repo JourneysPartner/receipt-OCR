@@ -715,12 +715,23 @@ function createGasStubs() {
   //   renameFile   … ファイル・スプレッドシートの setName
   //   copyFile     … スプレッドシートの makeCopy
   //   createFolder … フォルダの createFolder
-  const DRIVE_WRITE_OPS_ = ['renameFile', 'copyFile', 'createFolder', 'updateFile'];
+  const DRIVE_WRITE_OPS_ = ['renameFile', 'copyFile', 'createFolder', 'updateFile', 'renameFolder'];
   const isDriveWrite = (operation) => DRIVE_WRITE_OPS_.indexOf(String(operation.op)) >= 0;
   let folderCounter = 0;
   let folderCreateCounter = 0;
   let folderCreateFileCalls = 0;
   let folderCreateFileFailure = 'none';
+  // フォルダの改名・作成の失敗の差し込み（§10.1）。op ごとに 1 件だけ。
+  const folderMutationFailures = {rename: null, create: null};
+  const folderMutationCounts = {rename: 0, create: 0};
+  const consumeFolderMutationFailure = (op) => {
+    folderMutationCounts[op] = Number(folderMutationCounts[op] || 0) + 1;
+    const spec = folderMutationFailures[op];
+    if (!spec) return null;
+    if (folderMutationCounts[op] !== spec.onCall) return null;
+    folderMutationFailures[op] = null;
+    return spec;
+  };
   let folderGetFilesByNameFailures = [];
   let folderGetFilesByNameFailuresByFolder = {};
   let folderGetFilesByNameEmptyByFolder = {};
@@ -898,6 +909,16 @@ function createGasStubs() {
   folderHandle = (folder) => ({
     getId: () => folder.id,
     getName: () => folder.name,
+    setName(name) {
+      const spec = consumeFolderMutationFailure('rename');
+      if (spec && spec.mode === 'before') throw new Error('Fake folder rename failure');
+      if (!spec || spec.mode !== 'ignore') {
+        folder.name = String(name);
+        recordDrive('renameFolder', folder.id, {name: String(name)});
+      }
+      if (spec && spec.mode === 'after') throw new Error('Fake folder rename failure after');
+      return this;
+    },
     getParents: () => iteratorFor(Array.from(folders.values())
       .filter((parent) => parent.readAllowed !== false &&
         (parent.subFolderIds || []).map(String).includes(String(folder.id)))
@@ -985,11 +1006,16 @@ function createGasStubs() {
       .map((id) => folders.get(String(id))).filter((item) => item && item.readAllowed !== false)
       .map((item) => folderHandle(item))),
     createFolder(name) {
+      const spec = consumeFolderMutationFailure('create');
+      if (spec && spec.mode === 'before') throw new Error('Fake folder create failure');
       folderCounter += 1;
       while (folders.has(`stub_folder_${folderCounter}`)) { folderCounter += 1; }
       const resolvedId = `stub_folder_${folderCounter}`;
-      const child = newFolder(resolvedId, {name: String(name), parentId: folder.id});
-      recordDrive('createFolder', resolvedId, {parentId: folder.id, name: String(name)});
+      const createdName = spec && spec.mode === 'ignore' ?
+        String(name) + '（別名）' : String(name);
+      const child = newFolder(resolvedId, {name: createdName, parentId: folder.id});
+      recordDrive('createFolder', resolvedId, {parentId: folder.id, name: createdName});
+      if (spec && spec.mode === 'after') throw new Error('Fake folder create failure after');
       return folderHandle(child);
     },
     getEditors() {
@@ -1985,6 +2011,23 @@ function createGasStubs() {
       return folder;
     },
     setFolderCreateFileFailure(mode) { folderCreateFileFailure = String(mode || 'none'); },
+    /** フォルダの改名・作成を失敗させる（op: 'rename'|'create'）。 */
+    setFolderMutationFailure(op, spec) {
+      const key = String(op);
+      if (key !== 'rename' && key !== 'create') {
+        throw new Error(`Unknown folder mutation op: ${op}`);
+      }
+      if (spec === null || spec === undefined) {
+        folderMutationFailures[key] = null;
+        folderMutationCounts[key] = 0;
+        return;
+      }
+      folderMutationFailures[key] = {
+        onCall: Math.max(1, Number(spec.onCall === undefined ? 1 : spec.onCall)),
+        mode: String(spec.mode || 'before')
+      };
+      folderMutationCounts[key] = 0;
+    },
     getFolderCreateFileCalls: () => folderCreateFileCalls,
     setFolderGetFilesByNameFailures(failures) { folderGetFilesByNameFailures = (failures || []).slice(); },
     setFolderGetFilesByNameFailuresFor(folderId, failures) {
@@ -2185,7 +2228,7 @@ function createGasStubs() {
     roundTrips() { return {rangeReads: roundTrips.rangeReads, rangeWrites: roundTrips.rangeWrites, flushes: roundTrips.flushes}; },
     resetRoundTrips() { roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; },
     resetApiCallCounts() { apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; },
-    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; driveCreateFailures = []; driveUpdateFailures = []; driveGetHook = null; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; folderCreateCounter = 0; folderCreateFileCalls = 0; folderCreateFileFailure = 'none'; folderGetFilesByNameFailures = []; folderGetFilesByNameFailuresByFolder = {}; folderGetFilesByNameEmptyByFolder = {}; folderSharingAccessCalls = 0; rootFolderId = 'stub_root'; driveOpListener = null; }
+    reset() { writeLog.length = 0; spreadsheets.clear(); files.clear(); folders.clear(); properties.clear(); scriptCacheValues.clear(); driveOps.length = 0; openedSpreadsheetIds.length = 0; folderCounter = 0; valuesUpdateListener = null; Object.keys(scriptCacheFailures).forEach((key) => { scriptCacheFailures[key] = []; }); scriptLock.reset(); sheetsBatchGetFailures = []; sheetsGetFailures = []; getScriptPropertiesFailures = []; spreadsheetCopyCounter = 0; htmlTemplates.clear(); activeSpreadsheetId = null; activeUserEmail = 'tester@example.com'; effectiveUserEmail = 'tester@example.com'; mailQuota = 100; mailFailures = []; sentMails.length = 0; propertyWrites.length = 0; Object.keys(propertyCallCounts).forEach((key) => { propertyCallCounts[key] = 0; }); uiAvailable = true; uiEvents.length = 0; menus.length = 0; promptResponses = []; alertResponses = []; apiCallCounts.batchGet = 0; apiCallCounts.get = 0; apiCallCounts.cellsRead = 0; apiCallCounts.batchUpdate = 0; apiCallCounts.rangesWritten = 0; apiCallCounts.cellsWritten = 0; logLines.length = 0; sleepCalls.length = 0; sleepHook = null; clearContentIgnored = false; driveListFailures = []; driveCreateFailures = []; driveUpdateFailures = []; driveGetHook = null; triggers.length = 0; roundTrips.rangeReads = 0; roundTrips.rangeWrites = 0; roundTrips.flushes = 0; roundTrips._depth = 0; stubClock = null; driveCreateCounter = 0; driveRemovedIds.length = 0; driveRemoveFailures = []; freeeExportCorruptCell = null; sheetsBatchUpdateListener = null; sheetsBatchUpdateRequests.length = 0; staleAppReadDepth = 0; urlFetchCalls.length = 0; urlFetchResponses.length = 0; urlFetchHandler = null; folderCreateCounter = 0; folderCreateFileCalls = 0; folderCreateFileFailure = 'none'; folderMutationFailures.rename = null; folderMutationFailures.create = null; folderMutationCounts.rename = 0; folderMutationCounts.create = 0; folderGetFilesByNameFailures = []; folderGetFilesByNameFailuresByFolder = {}; folderGetFilesByNameEmptyByFolder = {}; folderSharingAccessCalls = 0; rootFolderId = 'stub_root'; driveOpListener = null; }
   };
   return {Utilities, SpreadsheetApp, Sheets, DriveApp, Drive, Logger, LockService, Session,
     PropertiesService, CacheService, ScriptApp, MailApp, HtmlService, UrlFetchApp, MimeType, control};

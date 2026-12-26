@@ -705,6 +705,42 @@ function webAppFreeeCardNamesSave(customerId, changes, expectedVersion) {
   });
 }
 
+/** カードフォルダを用意する下見（本体は 49）。 */
+function webAppFreeeCardFoldersPreview(customerId, accountNames, expectedVersion) {
+  return webAppInvoke_(function() {
+    var auth = authorizeOwner('WEBAPP:freeeカード名');
+    loadSettingsFromProperties();
+    var customer = getCustomerById(String(customerId));
+    if (customer.isActive !== true) return {ok: false, code: 'CUSTOMER_INACTIVE'};
+    try {
+      return freeeCardFoldersPreview_(auth, customer, accountNames, expectedVersion);
+    } catch (error) {
+      if (error && error.code === 'FREEE_CARD_TABLE_INVALID') {
+        return {ok: false, code: 'TABLE_INVALID'};
+      }
+      throw error;
+    }
+  });
+}
+
+/** カードフォルダを用意する実行（本体は 49）。 */
+function webAppFreeeCardFoldersRun(customerId, accountNames, expectedVersion, token) {
+  return webAppInvoke_(function() {
+    var auth = authorizeOwner('WEBAPP:freeeカード名');
+    loadSettingsFromProperties();
+    var customer = getCustomerById(String(customerId));
+    if (customer.isActive !== true) return {ok: false, code: 'CUSTOMER_INACTIVE'};
+    try {
+      return freeeCardFoldersRun_(auth, customer, accountNames, expectedVersion, token);
+    } catch (error) {
+      if (error && error.code === 'FREEE_CARD_TABLE_INVALID') {
+        return {ok: false, code: 'TABLE_INVALID'};
+      }
+      throw error;
+    }
+  });
+}
+
 /** 顧客直下のカードフォルダ、または選択したカードフォルダのファイルを返す。 */
 function webAppListFolder(customerId, folderId) {
   return webAppInvoke_(function() {

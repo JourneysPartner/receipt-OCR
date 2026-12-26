@@ -40,8 +40,9 @@
 | `test/kw26-ui-helpers.js` | 入口の名前の一覧に 2 つ足す |
 | `test/freee-card-folders.test.js`・`test/freee-card-folders-ui.test.js`（新規） | §10 |
 | `test/card-subfolders.test.js` | csf 1 の `インポート` を「読まない」の側へ移すだけ |
+| `test/webapp-settings-load.test.js` | wsl 5 の入口の数を 38 → 40 にするだけ（題名も。1.0 の実装で見つけた） |
 
-ほかの `src` は変えない（`47` も 1 行も変えない）。既にあるテストの期待値は、上の csf 1 のほかは変えない。
+ほかの `src` は変えない（`47` も 1 行も変えない）。既にあるテストの期待値は、上の csf 1・wsl 5 のほかは変えない。
 
 ## 3. 安全の条件（すべてテストで確かめる）
 

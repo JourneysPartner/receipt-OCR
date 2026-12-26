@@ -337,6 +337,6 @@ const VERSIONS = Object.freeze({
 
 // 明細フォルダの下で、中を読まないフォルダの名前。
 // 比べ方は sourceFolderNameKey_（NFKC・空白を全部除く）で、全体が一致したときだけ。
-var IGNORED_SOURCE_FOLDER_NAMES_ = Object.freeze(['インポートシート']);
+var IGNORED_SOURCE_FOLDER_NAMES_ = Object.freeze(['インポートシート', 'インポート']);
 // 画面がカードフォルダの中をたどる深さの上限（カードフォルダ自身が 0）。
 var SOURCE_FOLDER_MAX_DEPTH_ = 8;

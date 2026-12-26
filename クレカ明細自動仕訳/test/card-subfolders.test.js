@@ -242,10 +242,10 @@ module.exports = ({test, assert, gas}) => {
 
   test('csf 1: 読まない名前は NFKC・空白を除いた全体の一致だけで決める', () => {
     const fn = (name) => gas.call('isIgnoredSourceFolderName_', [name]);
-    ['インポートシート', 'ｲﾝﾎﾟｰﾄｼｰﾄ', '　インポート シート '].forEach((name) => {
+    ['インポートシート', 'ｲﾝﾎﾟｰﾄｼｰﾄ', '　インポート シート ', 'インポート'].forEach((name) => {
       assert.equal(fn(name), true, JSON.stringify(name));
     });
-    ['インポートシート2', 'インポートシート（旧）', 'インポート', '家族カード', '',
+    ['インポートシート2', 'インポートシート（旧）', '家族カード', '',
       null, 123].forEach((name) => {
       assert.equal(fn(name), false, JSON.stringify(name));
     });
