@@ -705,6 +705,23 @@ function webAppFreeeCardNamesSave(customerId, changes, expectedVersion) {
   });
 }
 
+function webAppFreeeCardNamesSaveSubCards(customerId, subCards, expectedVersion) {
+  return webAppInvoke_(function() {
+    var auth = authorizeOwner('WEBAPP:freeeカード名');
+    loadSettingsFromProperties();
+    var customer = getCustomerById(String(customerId));
+    if (customer.isActive !== true) return {ok: false, code: 'CUSTOMER_INACTIVE'};
+    try {
+      return freeeCardNamesSaveSubCards_(auth, customer, subCards, expectedVersion);
+    } catch (error) {
+      if (error && error.code === 'FREEE_CARD_TABLE_INVALID') {
+        return {ok: false, code: 'TABLE_INVALID'};
+      }
+      throw error;
+    }
+  });
+}
+
 /** カードフォルダを用意する下見（本体は 49）。 */
 function webAppFreeeCardFoldersPreview(customerId, accountNames, expectedVersion) {
   return webAppInvoke_(function() {

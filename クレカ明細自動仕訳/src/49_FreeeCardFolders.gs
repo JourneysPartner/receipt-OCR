@@ -122,9 +122,10 @@ function freeeCardFoldersParseNames_(accountNames, candidates) {
 function freeeCardFoldersPlan_(customer, row, names) {
   var live = freeeCardFoldersLive_(customer);
   var candidates = Array.isArray(row && row.candidates) ? row.candidates : [];
+  var hasSubCards = Boolean(row && Array.isArray(row.subCards) && row.subCards.length > 0);
   var keyCounts = Object.create(null);
   candidates.forEach(function(name) {
-    var key = freeeCardNamesNameKey_(name);
+    var key = freeeCardNamesNameKey_(freeeCardFolderNameFor_(row, name));
     keyCounts[key] = (keyCounts[key] || 0) + 1;
   });
 
@@ -148,12 +149,16 @@ function freeeCardFoldersPlan_(customer, row, names) {
   var skipCount = 0;
 
   (Array.isArray(names) ? names : []).forEach(function(name) {
-    var key = freeeCardNamesNameKey_(name);
-    var item = {accountName: name, action: null, folderId: null, folderName: null, reason: null};
+    var newFolderName = freeeCardFolderNameFor_(row, name);
+    var key = freeeCardNamesNameKey_(newFolderName);
+    var item = {accountName: name, newFolderName: newFolderName,
+      action: null, folderId: null, folderName: null, reason: null};
+    item.includeNewFolderName = hasSubCards || newFolderName !== name;
     if ((keyCounts[key] || 0) >= 2) {
       item.action = 'SKIP';
       item.reason = 'AMBIGUOUS_NAME';
-    } else if (freeeCardFoldersIsPlaceholder_(name) || isIgnoredSourceFolderName_(name)) {
+    } else if (freeeCardFoldersIsPlaceholder_(newFolderName) ||
+        isIgnoredSourceFolderName_(newFolderName)) {
       item.action = 'SKIP';
       item.reason = 'NAME_UNUSABLE';
     } else {
@@ -203,7 +208,7 @@ function freeeCardFoldersPlan_(customer, row, names) {
     String(customer.sourceFolderId),
     row.version,
     items.map(function(item) {
-      return [item.accountName, item.action, item.folderId, item.reason];
+      return [item.accountName, item.newFolderName, item.action, item.folderId, item.reason];
     })
   ])));
 
@@ -219,12 +224,16 @@ function freeeCardFoldersPlan_(customer, row, names) {
 
 /** 画面へ返す 1 件（`folderId` を外す）。 */
 function freeeCardFoldersPublicItem_(item) {
-  return {
+  var result = {
     accountName: item.accountName,
     action: item.action,
     folderName: item.folderName,
     reason: item.reason
   };
+  if (item.includeNewFolderName || item.newFolderName !== item.accountName) {
+    result.newFolderName = item.newFolderName;
+  }
+  return result;
 }
 
 /** ログはコードと件数だけ（S12）。 */
@@ -301,7 +310,9 @@ function freeeCardFoldersRun_(auth, customer, accountNames, expectedVersion, tok
     items: plan.items.filter(function(item) {
       return item.action === 'RENAME';
     }).map(function(item) {
-      return {folderId: item.folderId, folderName: item.folderName};
+      var entry = {folderId: item.folderId, folderName: item.folderName};
+      if (item.includeNewFolderName) entry.newFolderName = item.newFolderName;
+      return entry;
     })
   };
   var startAfter = {
@@ -309,7 +320,9 @@ function freeeCardFoldersRun_(auth, customer, accountNames, expectedVersion, tok
     items: plan.items.filter(function(item) {
       return item.action === 'RENAME' || item.action === 'CREATE';
     }).map(function(item) {
-      return {accountName: item.accountName, action: item.action, folderId: item.folderId};
+      var entry = {accountName: item.accountName, action: item.action, folderId: item.folderId};
+      if (item.includeNewFolderName) entry.newFolderName = item.newFolderName;
+      return entry;
     })
   };
   var startOutcome = withScriptLock_(function() {
@@ -396,7 +409,7 @@ function freeeCardFoldersRun_(auth, customer, accountNames, expectedVersion, tok
     mapping = {status: 'NONE'};
   } else {
     var changes = doneItems.map(function(item) {
-      return {folderName: item.accountName, accountName: item.accountName};
+      return {folderName: item.newFolderName, accountName: item.accountName};
     });
     try {
       var saved = freeeCardNamesSave_(auth, customer, changes, expectedVersion);
@@ -414,13 +427,15 @@ function freeeCardFoldersRun_(auth, customer, accountNames, expectedVersion, tok
   // §6 の 5: 終わりの監査。書けなければ投げずに auditIncomplete。
   var auditIncomplete = false;
   var endItems = plan.items.map(function(item, position) {
-    return {
+    var entry = {
       accountName: item.accountName,
       action: item.action,
       folderId: results[position].folderId,
       status: results[position].status,
       reason: results[position].reason
     };
+    if (item.includeNewFolderName) entry.newFolderName = item.newFolderName;
+    return entry;
   });
   try {
     withScriptLock_(function() {
@@ -447,13 +462,15 @@ function freeeCardFoldersRun_(auth, customer, accountNames, expectedVersion, tok
   var failedRename = 0;
   var outItems = plan.items.map(function(item, position) {
     if (item.action === 'RENAME' && results[position].status !== 'DONE') failedRename += 1;
-    return {
+    var entry = {
       accountName: item.accountName,
       action: item.action,
       status: results[position].status,
       reason: results[position].reason === undefined ? null : results[position].reason,
       folderName: item.folderName
     };
+    if (item.includeNewFolderName) entry.newFolderName = item.newFolderName;
+    return entry;
   });
 
   var doneCount = 0;
@@ -484,7 +501,7 @@ function freeeCardFoldersRun_(auth, customer, accountNames, expectedVersion, tok
  * @return {{status: string, reason: (string|null), folderId: (string|null)}}
  */
 function freeeCardFoldersApplyItem_(customer, item) {
-  var accountKey = freeeCardNamesNameKey_(item.accountName);
+  var accountKey = freeeCardNamesNameKey_(item.newFolderName);
   var live = freeeCardFoldersLive_(customer);
   for (var index = 0; index < live.length; index += 1) {
     if (live[index].nameKey === accountKey) {
@@ -517,9 +534,9 @@ function freeeCardFoldersApplyItem_(customer, item) {
         !freeeCardFoldersIsPlaceholder_(String(fresh.getName() || ''))) {
       return {status: 'SKIPPED', reason: 'TARGET_CHANGED', folderId: item.folderId};
     }
-    fresh.setName(item.accountName);
+    fresh.setName(item.newFolderName);
     var renamed = DriveApp.getFolderById(item.folderId);
-    if (String(renamed.getName()) !== String(item.accountName)) {
+    if (String(renamed.getName()) !== String(item.newFolderName)) {
       return {status: 'FAILED', reason: 'VERIFY_FAILED', folderId: item.folderId};
     }
     var afterState = freeeCardFoldersContentState_(renamed);
@@ -534,10 +551,10 @@ function freeeCardFoldersApplyItem_(customer, item) {
 
   if (item.action === 'CREATE') {
     var parent = DriveApp.getFolderById(customer.sourceFolderId);
-    var created = parent.createFolder(item.accountName);
+    var created = parent.createFolder(item.newFolderName);
     var createdId = String(created.getId());
     var readBack = DriveApp.getFolderById(createdId);
-    if (String(readBack.getName()) !== String(item.accountName)) {
+    if (String(readBack.getName()) !== String(item.newFolderName)) {
       return {status: 'FAILED', reason: 'VERIFY_FAILED', folderId: createdId};
     }
     return {status: 'DONE', reason: null, folderId: createdId};

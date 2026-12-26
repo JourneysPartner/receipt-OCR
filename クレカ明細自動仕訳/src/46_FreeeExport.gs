@@ -792,6 +792,52 @@ function freeeVerifyWritten_(fileId, expectedRows) {
 }
 
 /**
+ * 補助のカードの行を、勘定科目とカード側の取引先・品目に分ける（§6.2）。
+ * `dataRows` も中の `cells` も書き換えず、写しを返す。
+ */
+function freeeSplitCardSide_(dataRows, cardName, sub) {
+  var rows = [];
+  var problems = [];
+  (Array.isArray(dataRows) ? dataRows : []).forEach(function(dataRow) {
+    var original = dataRow && Array.isArray(dataRow.cells) ? dataRow.cells : [];
+    var cells = original.slice();
+    var importRow = dataRow ? dataRow.importRow : 0;
+    var credit = cells[17] === cardName;
+    var debit = cells[3] === cardName;
+    if (credit === debit) {
+      problems.push({importRow: importRow, reason: 'CARD_SIDE_UNCLEAR'});
+      rows.push({importRow: importRow, cells: cells});
+      return;
+    }
+    var tagIndex;
+    if (credit) {
+      cells[17] = FREEE_CARD_SUB_PARENT_;
+      tagIndex = sub.kind === 'PARTNER' ? 20 : 23;
+    } else {
+      cells[3] = FREEE_CARD_SUB_PARENT_;
+      tagIndex = sub.kind === 'PARTNER' ? 6 : 9;
+    }
+    if (freeeEmptyValue_(cells[tagIndex])) {
+      cells[tagIndex] = sub.name;
+    } else {
+      problems.push({importRow: importRow, reason: 'CARD_TAG_OCCUPIED'});
+    }
+    var labelLeft = false;
+    for (var index = 0; index < FREEE_IMPORT_HEADERS_.length; index += 1) {
+      if (cells[index] === cardName) {
+        labelLeft = true;
+        break;
+      }
+    }
+    if (labelLeft) {
+      problems.push({importRow: importRow, reason: 'LABEL_LEFT'});
+    }
+    rows.push({importRow: importRow, cells: cells});
+  });
+  return {rows: rows, problems: problems};
+}
+
+/**
  * freee 取込用 Excel を作る本体（§3）。一時的な失敗は 30 秒までの待ちで
  * やり直し、監査の後で xlsx を取り出して返事に添える（§5）。
  *
@@ -911,6 +957,8 @@ function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) 
 
   // §3.9 CONTENT の止め（この順で全部）。
   var stops = [];
+  var cardSplit = null;
+  var cardSubKind = null;
   var cardText = freeeEmptyValue_(cardName) ? '' : String(cardName);
   if (freeeEmptyValue_(cardName) || cardText.indexOf('○') >= 0 || cardText.indexOf('〇') >= 0) {
     stops.push(freeeStopEntry_('CARD_NAME_PLACEHOLDER'));
@@ -918,8 +966,25 @@ function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) 
     // §3.10 CSV を登録した顧客では、B1 が CSV の勘定科目に無ければ止める。
     // B1 が `○○カード` のままなら、ここへ来ない（表を読まない）。
     var cardRow = freeeCardNamesRowFor_(customer.customerId);
-    if (cardRow && cardRow.accountNames.indexOf(String(cardName)) < 0) {
-      stops.push(freeeStopEntry_('CARD_NAME_NOT_IN_FREEE', {cardName: String(cardName)}));
+    if (cardRow) {
+      var sub = freeeCardSubByLabel_(cardRow, cardText);
+      if (sub) {
+        cardSplit = freeeSplitCardSide_(dataRows, cardText, sub);
+        if (cardSplit.problems.length) {
+          stops.push(freeeStopEntry_('CARD_SIDE_INVALID', {
+            count: cardSplit.problems.length,
+            rows: cardSplit.problems.slice(0, FREEE_EXPORT_MAX_ROW_PROBLEMS_)
+          }));
+        } else {
+          cardSubKind = sub.kind;
+        }
+      } else if (cardText === FREEE_CARD_SUB_PARENT_ && cardRow.subCards.length > 0) {
+        stops.push(freeeStopEntry_('CARD_NAME_NEEDS_SUB'));
+      } else if (cardRow.accountNames.indexOf(cardText) < 0) {
+        var missingDetail = {cardName: cardText};
+        if (cardRow.subCards.length > 0) missingDetail.hasSubCards = true;
+        stops.push(freeeStopEntry_('CARD_NAME_NOT_IN_FREEE', missingDetail));
+      }
     }
   }
   if (!dataRows.length) stops.push(freeeStopEntry_('NO_DATA_ROWS'));
@@ -1016,7 +1081,8 @@ function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) 
     } else {
       var sheetId = Number(sheets[0].properties.sheetId);
       var exportRows = [FREEE_IMPORT_HEADERS_.slice()];
-      dataRows.forEach(function(dataRow) {
+      var exportSource = cardSplit ? cardSplit.rows : dataRows;
+      exportSource.forEach(function(dataRow) {
         exportRows.push(freeeExportValues_(dataRow.cells));
       });
       var requests = [{
@@ -1086,7 +1152,8 @@ function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) 
             total: total,
             emptyTaxRows: emptyTaxRows,
             unbalancedAccepted: unbalancedAccepted,
-            problemCount: (reconciliation.problems || []).length
+            problemCount: (reconciliation.problems || []).length,
+            cardSubKind: cardSubKind
           },
           reason: 'FREEE_EXPORT'
         });

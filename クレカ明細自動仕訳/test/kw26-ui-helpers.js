@@ -190,6 +190,7 @@ const vm = require('node:vm');
       'webAppRecheckCustomerFixFile', 'webAppRegistrationStart', 'webAppRegistrationInspect',
       'webAppRegisterCustomer', 'webAppCreateFreeeExport', 'webAppFreeeCardNamesStart',
       'webAppFreeeCardNamesUploadCsv', 'webAppFreeeCardNamesSave',
+      'webAppFreeeCardNamesSaveSubCards',
       'webAppFreeeCardFoldersPreview', 'webAppFreeeCardFoldersRun',
       'webAppCashOverview', 'webAppCashStatus', 'webAppStartCashRun',
       'webAppCashRegistrationInspect', 'webAppRegisterCashReceipts', 'webAppRegisterCashOnly',

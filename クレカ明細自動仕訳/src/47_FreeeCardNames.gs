@@ -32,6 +32,12 @@ var FREEE_CARD_NAMES_HEADERS_ = Object.freeze([
 ]);
 
 var FREEE_CARD_NAMES_WIDTH_ = FREEE_CARD_NAMES_HEADERS_.length;
+var FREEE_CARD_NAMES_SUB_HEADER_ = '補助のカード';
+var FREEE_CARD_NAMES_TOTAL_WIDTH_ = 12;
+var FREEE_CARD_SUB_PARENT_ = '未払金';
+var FREEE_CARD_SUB_SEPARATOR_ = '／';
+var FREEE_CARD_SUB_MAX_ = 50;
+var FREEE_CARD_SUB_MAX_LENGTH_ = Object.freeze({PARTNER: 255, ITEM: 30});
 var FREEE_CARD_NAMES_MAX_CSV_BYTES_ = 1048576;
 var FREEE_CARD_NAMES_MAX_BASE64_CHARS_ = 4000000;
 var FREEE_CARD_NAMES_MAX_ACCOUNTS_ = 3000;
@@ -133,6 +139,95 @@ function freeeCardNamesParseCandidates_(raw, accountNames, rowNumber) {
   });
 }
 
+/** 補助のカード 1 件を確かめる（§4.4）。 */
+function freeeCardSubNormalize_(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return {ok: false, reason: 'ENTRY_INVALID'};
+  }
+  var kind = entry.kind;
+  if (kind !== 'PARTNER' && kind !== 'ITEM') {
+    return {ok: false, reason: 'KIND_INVALID'};
+  }
+  if (typeof entry.name !== 'string') {
+    return {ok: false, reason: 'NAME_INVALID'};
+  }
+  var name = entry.name.trim();
+  if (name === '' || FREEE_CARD_NAMES_CONTROL_.test(entry.name)) {
+    return {ok: false, reason: 'NAME_INVALID'};
+  }
+  if (name.length > FREEE_CARD_SUB_MAX_LENGTH_[kind]) {
+    return {ok: false, reason: 'NAME_TOO_LONG'};
+  }
+  if (/[○〇◯]/.test(name) || freeeCardFoldersIsPlaceholder_(name) ||
+      isIgnoredSourceFolderName_(name)) {
+    return {ok: false, reason: 'NAME_UNUSABLE'};
+  }
+  return {ok: true, value: {kind: kind, name: name}};
+}
+
+/** L 列（補助のカード）を読む（§4.2）。空は `[]`。 */
+function freeeCardNamesParseSubCards_(raw, accountNames, rowNumber) {
+  var text = raw === null || raw === undefined ? '' : String(raw);
+  if (text === '') return [];
+  var parsed = freeeCardNamesJsonCell_(text);
+  if (!Array.isArray(parsed)) {
+    throw freeeCardNamesRowInvalid_(rowNumber, 'L', 'NOT_ARRAY');
+  }
+  if (parsed.length > FREEE_CARD_SUB_MAX_) {
+    throw freeeCardNamesRowInvalid_(rowNumber, 'L', 'TOO_MANY');
+  }
+  var seen = Object.create(null);
+  var result = [];
+  for (var index = 0; index < parsed.length; index += 1) {
+    var normalized = freeeCardSubNormalize_(parsed[index]);
+    if (!normalized.ok) {
+      throw freeeCardNamesRowInvalid_(rowNumber, 'L', normalized.reason);
+    }
+    var card = normalized.value;
+    var label = FREEE_CARD_SUB_PARENT_ + FREEE_CARD_SUB_SEPARATOR_ + card.name;
+    if (accountNames.indexOf(label) >= 0) {
+      throw freeeCardNamesRowInvalid_(rowNumber, 'L', 'CONFLICT');
+    }
+    var key = freeeCardNamesNameKey_(card.name);
+    if (seen[key]) {
+      throw freeeCardNamesRowInvalid_(rowNumber, 'L', 'DUPLICATE');
+    }
+    seen[key] = true;
+    result.push({kind: card.kind, name: card.name, label: label});
+  }
+  return result;
+}
+
+/** 組の名前から補助のカードを引く（§4.3、完全一致だけ）。 */
+function freeeCardSubByLabel_(row, label) {
+  if (!row || !Array.isArray(row.subCards)) return null;
+  for (var index = 0; index < row.subCards.length; index += 1) {
+    if (row.subCards[index].label === label) return row.subCards[index];
+  }
+  return null;
+}
+
+/** フォルダの名前（§4.3）。補助のカードならカード名、ほかはそのまま。 */
+function freeeCardFolderNameFor_(row, name) {
+  var sub = freeeCardSubByLabel_(row, name);
+  return sub ? sub.name : name;
+}
+
+/** L 列に書く JSON。登録が無いときは空。 */
+function freeeCardSubCardsJson_(subCards) {
+  if (!Array.isArray(subCards) || !subCards.length) return '';
+  return JSON.stringify(subCards.map(function(card) {
+    return {kind: card.kind, name: card.name};
+  }));
+}
+
+/** L1 の見出しがあるか（§4.1）。 */
+function freeeCardNamesHasSubHeader_(header) {
+  var value = header && header[11] !== null && header[11] !== undefined ?
+    String(header[11]) : '';
+  return value === FREEE_CARD_NAMES_SUB_HEADER_;
+}
+
 /** D 列（対応）のオブジェクトを読む（§2.3）。空は `{}`。 */
 function freeeCardNamesParseMappings_(raw, rowNumber) {
   var text = raw === null || raw === undefined ? '' : String(raw);
@@ -175,18 +270,24 @@ function freeeCardNamesParseVersion_(raw, rowNumber) {
  * どの行・どの列かは `detail` に入れる。
  */
 function freeeCardNamesParseRow_(values, rowNumber) {
-  var row = padRowValues_(values, FREEE_CARD_NAMES_WIDTH_);
+  var row = padRowValues_(values, FREEE_CARD_NAMES_TOTAL_WIDTH_);
   var number = Number(rowNumber) || 0;
   var customerId = freeeCardNamesTrim_(row[0]);
   if (!customerId) throw freeeCardNamesRowInvalid_(number, 'A', 'EMPTY');
   var accountNames = freeeCardNamesParseNames_(row[1], number);
-  var candidates = freeeCardNamesParseCandidates_(row[2], accountNames, number);
+  var csvCandidates = freeeCardNamesParseCandidates_(row[2], accountNames, number);
+  var subCards = freeeCardNamesParseSubCards_(row[11], accountNames, number);
+  var candidates = csvCandidates.concat(subCards.map(function(card) {
+    return card.label;
+  }));
   var mappings = freeeCardNamesParseMappings_(row[3], number);
   var version = freeeCardNamesParseVersion_(row[10], number);
   return {
     rowNumber: number,
     customerId: customerId,
     accountNames: accountNames,
+    csvCandidates: csvCandidates,
+    subCards: subCards,
     candidates: candidates,
     mappings: mappings,
     csvFileName: freeeCardNamesTrim_(row[4]),
@@ -213,6 +314,11 @@ function freeeCardNamesAssertHeader_(header) {
     throw freeeCardNamesError_('FREEE_CARD_TABLE_INVALID',
       {row: 1, column: 'A', reason: 'HEADER_MISMATCH'});
   }
+  var subHeader = header && header[11] !== null && header[11] !== undefined ?
+    String(header[11]) : '';
+  if (subHeader !== '' && subHeader !== FREEE_CARD_NAMES_SUB_HEADER_) {
+    throw freeeCardNamesRowInvalid_(1, 'L', 'HEADER_MISMATCH');
+  }
 }
 
 /**
@@ -220,16 +326,17 @@ function freeeCardNamesAssertHeader_(header) {
  * 最後の行番号は、値のあるいちばん下の行（見出しが無ければ 1）。
  */
 function freeeCardNamesReadTable_(sheet) {
+  var wide = Number(sheet.getMaxColumns()) >= FREEE_CARD_NAMES_TOTAL_WIDTH_;
   var values = sheetsReadRanges_(sheet,
-    [quoteSheetName_(sheet.getName()) + '!A1:K'])[0] || [];
-  var header = padRowValues_(values[0] || [], FREEE_CARD_NAMES_WIDTH_);
+    [quoteSheetName_(sheet.getName()) + (wide ? '!A1:L' : '!A1:K')])[0] || [];
+  var header = padRowValues_(values[0] || [], FREEE_CARD_NAMES_TOTAL_WIDTH_);
   var rows = [];
   var lastRowNumber = 1;
   var anyValue = false;
   for (var index = 0; index < values.length; index += 1) {
     if (!anyValue && rowHasAnyValue_(values[index])) anyValue = true;
     if (index === 0) continue;
-    var padded = padRowValues_(values[index] || [], FREEE_CARD_NAMES_WIDTH_);
+    var padded = padRowValues_(values[index] || [], FREEE_CARD_NAMES_TOTAL_WIDTH_);
     if (!rowHasAnyValue_(padded)) continue;
     rows.push({rowNumber: index + 1, values: padded});
     lastRowNumber = index + 1;
@@ -260,7 +367,9 @@ function freeeCardNamesRowFor_(customerId) {
     });
   }
   if (!matches.length) return null;
-  return freeeCardNamesParseRow_(matches[0].values, matches[0].rowNumber);
+  var parsed = freeeCardNamesParseRow_(matches[0].values, matches[0].rowNumber);
+  parsed.hasSubHeader = freeeCardNamesHasSubHeader_(table.header);
+  return parsed;
 }
 
 function freeeCardNamesSameCell_(expected, actual) {
@@ -272,7 +381,7 @@ function freeeCardNamesSameCell_(expected, actual) {
 }
 
 function freeeCardNamesRowMatches_(expected, actual) {
-  for (var index = 0; index < FREEE_CARD_NAMES_WIDTH_; index += 1) {
+  for (var index = 0; index < FREEE_CARD_NAMES_TOTAL_WIDTH_; index += 1) {
     if (index === 10) {
       // K（版）は数値で返ってもよい（§3.2 の 5）。
       if (Number(expected[index]) !== Number(actual[index])) return false;
@@ -309,6 +418,7 @@ function freeeCardNamesWriteRow_(auth, customerId, newRow, existingRow, audit) {
   try {
     var sheet = master.getSheetByName(sheetName);
     var needsHeader = false;
+    var hasSubHeader = false;
     if (!rowNumber) {
       if (!sheet) {
         rowNumber = 2;
@@ -322,21 +432,35 @@ function freeeCardNamesWriteRow_(auth, customerId, newRow, existingRow, audit) {
         } else {
           freeeCardNamesAssertHeader_(table.header);
           rowNumber = table.lastRowNumber + 1;
+          hasSubHeader = freeeCardNamesHasSubHeader_(table.header);
         }
       }
+    } else {
+      hasSubHeader = Boolean(existingRow && existingRow.hasSubHeader === true);
     }
-    var range = quoteSheetName_(sheetName) + '!A' + rowNumber + ':K' + rowNumber;
+    var range = quoteSheetName_(sheetName) + '!A' + rowNumber + ':L' + rowNumber;
     if (!sheet) sheet = master.insertSheet(sheetName);
     if (needsHeader) {
-      ensureSheetWidth_(sheet, FREEE_CARD_NAMES_WIDTH_);
+      ensureSheetWidth_(sheet, FREEE_CARD_NAMES_TOTAL_WIDTH_);
       // 見出しを Sheets API で書く前に、作ったタブを確定させる（監査 M1）。
       SpreadsheetApp.flush();
-      Sheets.Spreadsheets.Values.update({values: [FREEE_CARD_NAMES_HEADERS_.slice()]},
-        masterId, quoteSheetName_(sheetName) + '!A1:K1', {valueInputOption: 'RAW'});
+      var headerRow = FREEE_CARD_NAMES_HEADERS_.slice();
+      headerRow.push(FREEE_CARD_NAMES_SUB_HEADER_);
+      Sheets.Spreadsheets.Values.update({values: [headerRow]},
+        masterId, quoteSheetName_(sheetName) + '!A1:L1', {valueInputOption: 'RAW'});
+    } else if (!hasSubHeader) {
+      ensureSheetWidth_(sheet, FREEE_CARD_NAMES_TOTAL_WIDTH_);
+      // L1 の見出しも、監査の後で行を書く前に書く（§4.1）。
+      SpreadsheetApp.flush();
+      Sheets.Spreadsheets.Values.update({values: [[FREEE_CARD_NAMES_SUB_HEADER_]]},
+        masterId, quoteSheetName_(sheetName) + '!L1', {valueInputOption: 'RAW'});
+    } else if (ensureSheetWidth_(sheet, FREEE_CARD_NAMES_TOTAL_WIDTH_)) {
+      SpreadsheetApp.flush();
     }
     ensureRowExists_(sheet, rowNumber);
     // **RAW で書く。** USER_ENTERED は `001` を数に、`=1+1` を式にする。
-    Sheets.Spreadsheets.Values.update({values: [padRowValues_(newRow, FREEE_CARD_NAMES_WIDTH_)]},
+    Sheets.Spreadsheets.Values.update(
+      {values: [padRowValues_(newRow, FREEE_CARD_NAMES_TOTAL_WIDTH_)]},
       masterId, range, {valueInputOption: 'RAW'});
 
     var verify = sheetsReadWithRetry_(function() {
@@ -355,9 +479,10 @@ function freeeCardNamesWriteRow_(auth, customerId, newRow, existingRow, audit) {
     var readRow = padRowValues_(
       (verify && verify.valueRanges && verify.valueRanges[1] &&
         verify.valueRanges[1].values && verify.valueRanges[1].values[0]) || [],
-      FREEE_CARD_NAMES_WIDTH_);
+      FREEE_CARD_NAMES_TOTAL_WIDTH_);
     if (hits.length !== 1 || hits[0] !== rowNumber ||
-        !freeeCardNamesRowMatches_(padRowValues_(newRow, FREEE_CARD_NAMES_WIDTH_), readRow)) {
+        !freeeCardNamesRowMatches_(
+          padRowValues_(newRow, FREEE_CARD_NAMES_TOTAL_WIDTH_), readRow)) {
       throw freeeCardNamesError_('WRITE_VERIFY_FAILED', {row: rowNumber});
     }
     freeeCardNamesParseRow_(readRow, rowNumber);
@@ -522,7 +647,7 @@ function freeeCardNamesStart_(auth, customer) {
     if (savedAccountName === null) {
       var key = freeeCardNamesNameKey_(folder.folderName);
       var matches = candidates.filter(function(name) {
-        return freeeCardNamesNameKey_(name) === key;
+        return freeeCardNamesNameKey_(freeeCardFolderNameFor_(row, name)) === key;
       });
       if (matches.length === 1) suggestion = matches[0];
     }
@@ -538,12 +663,25 @@ function freeeCardNamesStart_(auth, customer) {
         valid: candidates.indexOf(accountName) >= 0});
     });
   }
+  var subCards = [];
+  if (row) {
+    row.subCards.forEach(function(card) {
+      var folderName = null;
+      Object.keys(row.mappings).forEach(function(key) {
+        if (folderName === null && String(row.mappings[key]) === card.label) {
+          folderName = key;
+        }
+      });
+      subCards.push({kind: card.kind, name: card.name, label: card.label,
+        folderName: folderName});
+    });
+  }
   var csv = row ? {
     fileName: row.csvFileName,
     uploadedAt: row.csvUploadedAt,
     uploadedBy: row.csvUploadedBy,
     accountCount: row.accountNames.length,
-    candidateCount: row.candidates.length
+    candidateCount: row.csvCandidates.length
   } : null;
   return {
     ok: true,
@@ -551,6 +689,9 @@ function freeeCardNamesStart_(auth, customer) {
     customerName: String(customer.customerName),
     csv: csv,
     candidates: candidates,
+    subCards: subCards,
+    subParent: FREEE_CARD_SUB_PARENT_,
+    subParentAvailable: Boolean(row && row.accountNames.indexOf(FREEE_CARD_SUB_PARENT_) >= 0),
     folders: resultFolders,
     orphans: orphans,
     version: row ? row.version : 0
@@ -594,6 +735,17 @@ function freeeCardNamesUploadCsv_(auth, customer, fileName, base64, expectedVers
     var current = freeeCardNamesRowFor_(customerId);
     var currentVersion = current ? current.version : 0;
     if (currentVersion !== expectedVersion) return {ok: false, code: 'STALE'};
+    var currentSubCards = current ? current.subCards : [];
+    for (var subIndex = 0; subIndex < currentSubCards.length; subIndex += 1) {
+      var label = currentSubCards[subIndex].label;
+      if (parsed.accountNames.indexOf(label) >= 0) {
+        return {ok: false, code: 'CSV_SUB_CONFLICT', detail: {name: label}};
+      }
+    }
+    if (currentSubCards.length > 0 &&
+        parsed.accountNames.indexOf(FREEE_CARD_SUB_PARENT_) < 0) {
+      return {ok: false, code: 'CSV_SUB_PARENT_MISSING'};
+    }
     var now = nowIso_();
     var mappings = current ? current.mappings : Object.create(null);
     var newRow = [
@@ -607,12 +759,16 @@ function freeeCardNamesUploadCsv_(auth, customer, fileName, base64, expectedVers
       actor,
       current ? current.mappingUpdatedAt : '',
       current ? current.mappingUpdatedBy : '',
-      currentVersion + 1
+      currentVersion + 1,
+      freeeCardSubCardsJson_(currentSubCards)
     ];
+    var selectable = parsed.candidates.concat(currentSubCards.map(function(card) {
+      return card.label;
+    }));
     var invalidMappings = [];
     Object.keys(mappings).forEach(function(key) {
       var accountName = String(mappings[key]);
-      if (parsed.candidates.indexOf(accountName) < 0) {
+      if (selectable.indexOf(accountName) < 0) {
         invalidMappings.push({folderName: key, accountName: accountName});
       }
     });
@@ -626,7 +782,7 @@ function freeeCardNamesUploadCsv_(auth, customer, fileName, base64, expectedVers
         version: current.version,
         sha256: current.csvSha256,
         accountCount: current.accountNames.length,
-        candidateCount: current.candidates.length
+        candidateCount: current.csvCandidates.length
       } : '',
       after: {
         version: currentVersion + 1,
@@ -772,7 +928,7 @@ function freeeCardNamesSave_(auth, customer, changes, expectedVersion) {
     var newRow = [
       customerId,
       JSON.stringify(current.accountNames),
-      JSON.stringify(current.candidates),
+      JSON.stringify(current.csvCandidates),
       JSON.stringify(next),
       current.csvFileName,
       current.csvSha256,
@@ -780,7 +936,8 @@ function freeeCardNamesSave_(auth, customer, changes, expectedVersion) {
       current.csvUploadedBy,
       now,
       actor,
-      current.version + 1
+      current.version + 1,
+      freeeCardSubCardsJson_(current.subCards)
     ];
     var audit = {
       type: 'FREEE_CARD_MAPPING',
@@ -795,6 +952,121 @@ function freeeCardNamesSave_(auth, customer, changes, expectedVersion) {
     var written = freeeCardNamesWriteRow_(auth, customerId, newRow, current, audit);
     if (!written.ok) return written;
     return {ok: true, version: current.version + 1, changed: changedKeys.length};
+  });
+}
+
+/**
+ * §4.5 補助のカードの一覧を保存する。`subCards` は登録後の全部の一覧。
+ */
+function freeeCardNamesSaveSubCards_(auth, customer, subCards, expectedVersion) {
+  if (!freeeCardNamesVersionOk_(expectedVersion, 1)) {
+    return {ok: false, code: 'STALE'};
+  }
+  if (!Array.isArray(subCards) || subCards.length > FREEE_CARD_SUB_MAX_) {
+    return {ok: false, code: 'SUB_INVALID',
+      detail: {index: null, reason: 'LIST_INVALID'}};
+  }
+  var nextCards = [];
+  var seen = Object.create(null);
+  for (var index = 0; index < subCards.length; index += 1) {
+    var normalized = freeeCardSubNormalize_(subCards[index]);
+    if (!normalized.ok) {
+      return {ok: false, code: 'SUB_INVALID',
+        detail: {index: index, reason: normalized.reason}};
+    }
+    var card = normalized.value;
+    var key = freeeCardNamesNameKey_(card.name);
+    if (seen[key]) {
+      return {ok: false, code: 'SUB_INVALID',
+        detail: {index: index, reason: 'DUPLICATE'}};
+    }
+    seen[key] = true;
+    nextCards.push({kind: card.kind, name: card.name});
+  }
+  var customerId = String(customer.customerId);
+  var actor = auth && auth.userEmail ? String(auth.userEmail) : '';
+
+  return withScriptLock_(function() {
+    var current = freeeCardNamesRowFor_(customerId);
+    if (!current) return {ok: false, code: 'NO_CSV'};
+    if (current.version !== expectedVersion) return {ok: false, code: 'STALE'};
+    if (current.accountNames.indexOf(FREEE_CARD_SUB_PARENT_) < 0) {
+      return {ok: false, code: 'SUB_NO_PARENT'};
+    }
+    var nextLabels = [];
+    for (var checkIndex = 0; checkIndex < nextCards.length; checkIndex += 1) {
+      var label = FREEE_CARD_SUB_PARENT_ + FREEE_CARD_SUB_SEPARATOR_ +
+        nextCards[checkIndex].name;
+      if (current.accountNames.indexOf(label) >= 0) {
+        return {ok: false, code: 'SUB_INVALID',
+          detail: {index: checkIndex, reason: 'CONFLICT'}};
+      }
+      nextLabels.push(label);
+    }
+    var nextLabelSet = Object.create(null);
+    nextLabels.forEach(function(value) { nextLabelSet[value] = true; });
+    var removed = [];
+    current.subCards.forEach(function(existing) {
+      if (!nextLabelSet[existing.label]) removed.push(existing.label);
+    });
+    var mappingKeys = Object.keys(current.mappings);
+    for (var mappingIndex = 0; mappingIndex < mappingKeys.length; mappingIndex += 1) {
+      var folderName = mappingKeys[mappingIndex];
+      var mappedName = String(current.mappings[folderName]);
+      if (removed.indexOf(mappedName) >= 0) {
+        return {ok: false, code: 'SUB_IN_USE',
+          detail: {name: mappedName, folderName: folderName}};
+      }
+    }
+    var same = current.subCards.length === nextCards.length;
+    if (same) {
+      for (var sameIndex = 0; sameIndex < nextCards.length; sameIndex += 1) {
+        if (current.subCards[sameIndex].kind !== nextCards[sameIndex].kind ||
+            current.subCards[sameIndex].name !== nextCards[sameIndex].name) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) {
+      return {ok: true, version: current.version, changed: false};
+    }
+    var json = JSON.stringify(nextCards);
+    if (json.length > FREEE_CARD_NAMES_MAX_JSON_CHARS_) {
+      return {ok: false, code: 'SUB_INVALID',
+        detail: {index: null, reason: 'LIST_INVALID'}};
+    }
+    var newRow = [
+      customerId,
+      JSON.stringify(current.accountNames),
+      JSON.stringify(current.csvCandidates),
+      JSON.stringify(current.mappings),
+      current.csvFileName,
+      current.csvSha256,
+      current.csvUploadedAt,
+      current.csvUploadedBy,
+      current.mappingUpdatedAt,
+      current.mappingUpdatedBy,
+      current.version + 1,
+      json
+    ];
+    var beforeCards = current.subCards.map(function(existing) {
+      return {kind: existing.kind, name: existing.name};
+    });
+    var audit = {
+      type: 'FREEE_CARD_SUB',
+      actor: actor,
+      targetType: 'CUSTOMER',
+      targetId: customerId,
+      customerId: customerId,
+      before: {version: current.version, subCards: beforeCards},
+      after: {version: current.version + 1, subCards: nextCards},
+      reason: 'WEBAPP'
+    };
+    var written = freeeCardNamesWriteRow_(auth, customerId, newRow, current, audit);
+    if (!written.ok) return written;
+    return {ok: true, version: current.version + 1, changed: true,
+      subCardCount: nextCards.length};
   });
 }
 

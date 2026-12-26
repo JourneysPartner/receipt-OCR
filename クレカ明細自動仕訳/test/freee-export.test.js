@@ -1975,4 +1975,331 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(reads, 1, '「1500」を 500 と取り違えてやり直している');
     assert.equal(gas.stubs.getSleepCalls().length, 0);
   });
+
+  // ================= fx 42〜48 の助け（補助科目のカード） =================
+  function seedCardTable(options = {}) {
+    const accounts = options.accountNames || ['未払金', 'テストカード', '架空経費'];
+    const candidates = options.candidates || ['テストカード'];
+    const subCards = options.subCards || [];
+    const mappings = options.mappings || {};
+    const version = options.version === undefined ? 1 : options.version;
+    const sheet = gas.stubs.getSpreadsheet('master').insertSheet('freeeカード科目',
+      {maxRows: 20, maxColumns: 12});
+    sheet.getRange(1, 1, 1, 12).setValues([['顧客ID', '勘定科目', 'カード候補', '対応',
+      'CSVファイル名', 'CSVのSHA-256', 'CSV登録日時', 'CSV登録者', '対応更新日時',
+      '対応更新者', '版', '補助のカード']]);
+    sheet.getRange(2, 1, 1, 12).setValues([[
+      CUSTOMER_ID, JSON.stringify(accounts), JSON.stringify(candidates),
+      JSON.stringify(mappings), '勘定科目.csv', 'a'.repeat(64),
+      '2026-01-01T00:00:00+09:00', 'old@example.com', '', '', version,
+      subCards.length ? JSON.stringify(subCards) : ''
+    ]]);
+    return sheet;
+  }
+
+  function exportValuesOf(world, rowNumber) {
+    return normalizeRow(exportedSheet(world).getRange(rowNumber, 1, 1, 32)
+      .getValues()[0], 32);
+  }
+
+  function expectedValues(spec, changes) {
+    const row = normalizeRow(importRow(spec), 32).map((value) =>
+      isEmpty(value) ? '' : value);
+    Object.keys(changes || {}).forEach((index) => { row[Number(index)] = changes[index]; });
+    return row;
+  }
+
+  function diffIndices(actual, expected) {
+    const result = [];
+    for (let index = 0; index < 32; index += 1) {
+      if (actual[index] !== expected[index]) result.push(index);
+    }
+    return result;
+  }
+
+  // ================= fx 42 =================
+  test('fx 42: 取引先・出金は R＝未払金・U＝カード名、ほかの 30 列は元と同じ（S3）', () => {
+    const label = '未払金／見本カード';
+    const spec = {
+      amount: 1000, date: serial('2026-11-01'), creditAccount: label,
+      debitAccount: '架空経費', debitTax: TAX_10, creditTax: '対象外',
+      note: '架空の摘要', item: '架空品目'
+    };
+    const world = buildWorld({
+      cardName: label,
+      inputRows: [{txId: 'TX-4201', expense: 1000, date: serial('2026-11-01')}],
+      importRows: [spec],
+      txs: [{txId: 'TX-4201', amount: 1000}]
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const result = createExport(world);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const actual = exportValuesOf(world, 2);
+    const original = expectedValues(spec);
+    const expected = expectedValues(spec, {17: '未払金', 20: '見本カード'});
+    assert.deepEqual(actual, expected, '分けた後の 32 セルが違う');
+    assert.deepEqual(diffIndices(actual, original), [17, 20],
+      '変わるセルが 2 セルでない（S3）');
+    assert.equal(actual.filter((value) => value === label).length, 0,
+      '組の名前がセルに残っている（S2）');
+    const audits = auditRows();
+    assert.equal(audits.length, 1);
+    const after = JSON.parse(String(audits[0][10]));
+    assert.equal(after.cardSubKind, 'PARTNER');
+  });
+
+  // ================= fx 43 =================
+  test('fx 43: 取引先・入金は D＝未払金・G＝カード名。品目の出金・入金は X・J', () => {
+    const partnerLabel = '未払金／見本カード';
+    const partnerSpecs = [
+      {amount: 1000, date: serial('2026-11-01'), creditAccount: partnerLabel,
+        debitAccount: '架空経費', debitTax: TAX_10, creditTax: '対象外', note: '出金の摘要'},
+      {amount: 3000, date: serial('2026-11-02'), debitAccount: partnerLabel,
+        creditAccount: '架空売上', debitTax: '対象外', creditTax: TAX_10, note: '入金の摘要'}
+    ];
+    const partnerWorld = buildWorld({
+      cardName: partnerLabel,
+      inputRows: [
+        {txId: 'TX-4301', expense: 1000, date: serial('2026-11-01')},
+        {txId: 'TX-4302', income: 3000, date: serial('2026-11-02')}
+      ],
+      importRows: partnerSpecs,
+      txs: [{txId: 'TX-4301', amount: 1000}, {txId: 'TX-4302', amount: -3000}]
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const partnerResult = createExport(partnerWorld);
+    assert.equal(partnerResult.ok, true, JSON.stringify(partnerResult));
+    const expense = exportValuesOf(partnerWorld, 2);
+    assert.deepEqual(expense, expectedValues(partnerSpecs[0],
+      {17: '未払金', 20: '見本カード'}));
+    assert.deepEqual(diffIndices(expense, expectedValues(partnerSpecs[0])), [17, 20]);
+    const income = exportValuesOf(partnerWorld, 3);
+    assert.deepEqual(income, expectedValues(partnerSpecs[1],
+      {3: '未払金', 6: '見本カード'}));
+    assert.deepEqual(diffIndices(income, expectedValues(partnerSpecs[1])), [3, 6]);
+    assert.equal(JSON.parse(String(auditRows()[0][10])).cardSubKind, 'PARTNER');
+
+    const itemLabel = '未払金／見本備品';
+    const itemSpecs = [
+      {amount: 1000, date: serial('2026-11-01'), creditAccount: itemLabel,
+        debitAccount: '架空経費', debitTax: TAX_10, creditTax: '対象外', note: '品目出金'},
+      {amount: 3000, date: serial('2026-11-02'), debitAccount: itemLabel,
+        creditAccount: '架空売上', debitTax: '対象外', creditTax: TAX_10, note: '品目入金',
+        item: ''}
+    ];
+    const itemWorld = buildWorld({
+      cardName: itemLabel,
+      inputRows: [
+        {txId: 'TX-4311', expense: 1000, date: serial('2026-11-01')},
+        {txId: 'TX-4312', income: 3000, date: serial('2026-11-02')}
+      ],
+      importRows: itemSpecs,
+      txs: [{txId: 'TX-4311', amount: 1000}, {txId: 'TX-4312', amount: -3000}]
+    });
+    seedCardTable({subCards: [{kind: 'ITEM', name: '見本備品'}]});
+    const itemResult = createExport(itemWorld);
+    assert.equal(itemResult.ok, true, JSON.stringify(itemResult));
+    const itemExpense = exportValuesOf(itemWorld, 2);
+    assert.deepEqual(itemExpense, expectedValues(itemSpecs[0],
+      {17: '未払金', 23: '見本備品'}));
+    assert.deepEqual(diffIndices(itemExpense, expectedValues(itemSpecs[0])), [17, 23]);
+    const itemIncome = exportValuesOf(itemWorld, 3);
+    assert.deepEqual(itemIncome, expectedValues(itemSpecs[1],
+      {3: '未払金', 9: '見本備品'}));
+    assert.deepEqual(diffIndices(itemIncome, expectedValues(itemSpecs[1])), [3, 9]);
+    const audits = auditRows();
+    assert.equal(JSON.parse(String(audits[0][10])).cardSubKind, 'ITEM');
+  });
+
+  // ================= fx 44 =================
+  test('fx 44: カード側の欄に値がある・どちら側か分からない・摘要が組の名前なら CARD_SIDE_INVALID で作らない（S2・S4）', () => {
+    const label = '未払金／見本カード';
+    const cases = [
+      {name: '取引先に値がある', expectedReason: 'CARD_TAG_OCCUPIED',
+        mutate: (row) => { row[20] = '既存取引先'; }},
+      {name: 'どちら側か分からない（両方 false）', expectedReason: 'CARD_SIDE_UNCLEAR',
+        mutate: (row) => { row[17] = '架空売上'; }},
+      {name: 'どちら側か分からない（両方 true）', expectedReason: 'CARD_SIDE_UNCLEAR',
+        mutate: (row) => { row[3] = label; }},
+      {name: '摘要に組の名前が残る', expectedReason: 'LABEL_LEFT',
+        mutate: (row) => { row[31] = label; }}
+    ];
+    cases.forEach((item) => {
+      const spec = {
+        amount: 1000, creditAccount: label, debitAccount: '架空経費',
+        debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+      };
+      const world = buildWorld({
+        cardName: label,
+        inputRows: [{txId: 'TX-4401', expense: 1000}],
+        importRows: [spec],
+        txs: [{txId: 'TX-4401', amount: 1000}]
+      });
+      seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+      const row = importRow(spec);
+      item.mutate(row);
+      importSheet(world).getRange(2, 1, 1, 32).setValues([row]);
+      const before = gas.stubs.getSpreadsheetIds().slice().sort();
+      const result = createExport(world);
+      expectStop(result, 'CARD_SIDE_INVALID', 'CONTENT');
+      assert.equal(result.created, false, item.name);
+      assert.equal(result.stops[0].count, 1, item.name);
+      assert.deepEqual(result.stops[0].rows,
+        [{importRow: 2, reason: item.expectedReason}], item.name);
+      assert.equal(gas.stubs.getDriveCreateCount(), 0, item.name + ' で作っている');
+      assert.equal(auditRows().length, 0, item.name + ' で監査を書いている');
+      assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before,
+        item.name + ' で一時ファイルが残っている');
+    });
+  });
+
+  // ================= fx 45 =================
+  test('fx 45: B1 が親の科目だけなら CARD_NAME_NEEDS_SUB、補助が無い顧客は今どおり作れる（S5）', () => {
+    const spec = {
+      amount: 1000, creditAccount: '未払金', debitAccount: '架空経費',
+      debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+    };
+    const world = buildWorld({
+      cardName: '未払金',
+      inputRows: [{txId: 'TX-4501', expense: 1000}],
+      importRows: [spec],
+      txs: [{txId: 'TX-4501', amount: 1000}]
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const refused = createExport(world);
+    expectStop(refused, 'CARD_NAME_NEEDS_SUB', 'CONTENT');
+    assert.equal(gas.stubs.getDriveCreateCount(), 0, 'CARD_NAME_NEEDS_SUB で作っている');
+
+    const plainWorld = buildWorld({
+      cardName: '未払金',
+      inputRows: [{txId: 'TX-4502', expense: 1000}],
+      importRows: [spec],
+      txs: [{txId: 'TX-4502', amount: 1000}]
+    });
+    seedCardTable({subCards: []});
+    const accepted = createExport(plainWorld);
+    assert.equal(accepted.ok, true, '補助の無い顧客で止まっている: ' + JSON.stringify(accepted));
+    assert.deepEqual(exportValuesOf(plainWorld, 2), expectedValues(spec));
+    const after = JSON.parse(String(auditRows()[0][10]));
+    assert.equal(after.cardSubKind, null);
+  });
+
+  // ================= fx 46 =================
+  test('fx 46: 一覧に無い組の名前は CARD_NAME_NOT_IN_FREEE で hasSubCards を付ける（S5）', () => {
+    const missingLabel = '未払金／別カード';
+    const spec = {
+      amount: 1000, creditAccount: 'テストカード', debitAccount: '架空経費',
+      debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+    };
+    const world = buildWorld({
+      cardName: missingLabel,
+      inputRows: [{txId: 'TX-4601', expense: 1000}],
+      importRows: [spec],
+      txs: [{txId: 'TX-4601', amount: 1000}]
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const result = createExport(world);
+    expectStop(result, 'CARD_NAME_NOT_IN_FREEE', 'CONTENT');
+    assert.equal(result.stops[0].cardName, missingLabel);
+    assert.equal(result.stops[0].hasSubCards, true);
+    assert.equal(gas.stubs.getDriveCreateCount(), 0);
+
+    const plainWorld = buildWorld({
+      cardName: missingLabel,
+      inputRows: [{txId: 'TX-4602', expense: 1000}],
+      importRows: [spec],
+      txs: [{txId: 'TX-4602', amount: 1000}]
+    });
+    seedCardTable({subCards: []});
+    const plainResult = createExport(plainWorld);
+    expectStop(plainResult, 'CARD_NAME_NOT_IN_FREEE', 'CONTENT');
+    assert.equal(Object.prototype.hasOwnProperty.call(plainResult.stops[0], 'hasSubCards'), false);
+  });
+
+  // ================= fx 47 =================
+  test('fx 47: 補助のカードがある顧客でも B1 が普通の勘定科目名なら書き出す中身は今と同じ（S1）', () => {
+    const spec = {
+      amount: 1000, creditAccount: 'テストカード', debitAccount: '架空経費',
+      debitTax: TAX_10, creditTax: '対象外', note: '通常の摘要'
+    };
+    const world = buildWorld({
+      cardName: 'テストカード',
+      inputRows: [{txId: 'TX-4701', expense: 1000}],
+      importRows: [spec],
+      txs: [{txId: 'TX-4701', amount: 1000}]
+    });
+    seedCardTable({
+      accountNames: ['未払金', 'テストカード', '架空経費', '架空売上'],
+      candidates: ['テストカード'],
+      subCards: [{kind: 'PARTNER', name: '見本カード'}]
+    });
+    const result = createExport(world);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(exportValuesOf(world, 2), expectedValues(spec));
+    assert.deepEqual(diffIndices(exportValuesOf(world, 2), expectedValues(spec)), []);
+    const after = JSON.parse(String(auditRows()[0][10]));
+    assert.equal(after.cardSubKind, null);
+  });
+
+  // ================= fx 48 =================
+  test('fx 48: freeeSplitCardSide_ は元の dataRows を書き換えず、表の読取は 1 回で、監査に名前を出さない', () => {
+    const label = '未払金／見本カード';
+    const cells = importRow({
+      amount: 1000, creditAccount: label, debitAccount: '架空経費',
+      debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+    });
+    const dataRows = [{importRow: 2, cells: cells.slice()}];
+    const before = plain(dataRows);
+    const split = call('freeeSplitCardSide_',
+      [dataRows, label, {kind: 'PARTNER', name: '見本カード'}]);
+    assert.deepEqual(plain(dataRows), before, '元の dataRows を書き換えている');
+    assert.deepEqual(split.problems, []);
+    assert.equal(split.rows.length, 1);
+    assert.equal(split.rows[0].importRow, 2);
+    assert.equal(split.rows[0].cells[17], '未払金');
+    assert.equal(split.rows[0].cells[20], '見本カード');
+    assert.notEqual(split.rows[0].cells, dataRows[0].cells);
+    assert.equal(dataRows[0].cells[17], label, '元のセルが変わった');
+
+    const spec = {
+      amount: 1000, creditAccount: label, debitAccount: '架空経費',
+      debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+    };
+    const world = buildWorld({
+      cardName: label,
+      inputRows: [{txId: 'TX-4801', expense: 1000}],
+      importRows: [spec],
+      txs: [{txId: 'TX-4801', amount: 1000}]
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const real = gas.context.Sheets.Spreadsheets.Values.batchGet;
+    let tableReads = 0;
+    gas.context.Sheets.Spreadsheets.Values.batchGet = function(spreadsheetId, request) {
+      if (String(spreadsheetId) === 'master' &&
+          ((request && request.ranges) || []).some((range) =>
+            String(range).indexOf('freeeカード科目') >= 0)) {
+        tableReads += 1;
+      }
+      return real.call(this, spreadsheetId, request);
+    };
+    gas.stubs.clearLogs();
+    let result;
+    try {
+      result = createExport(world);
+    } finally {
+      gas.context.Sheets.Spreadsheets.Values.batchGet = real;
+    }
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(tableReads, 1, '表の読取が 1 回でない');
+    const audits = auditRows();
+    assert.equal(audits.length, 1);
+    const after = JSON.parse(String(audits[0][10]));
+    assert.equal(after.cardSubKind, 'PARTNER');
+    const auditText = JSON.stringify(plain(audits[0]));
+    assert.equal(auditText.indexOf(label), -1, '監査に組の名前が出ている');
+    assert.equal(auditText.indexOf('見本カード'), -1, '監査にカード名が出ている');
+    const logs = gas.stubs.getLogs().join('\n');
+    assert.equal(logs.indexOf(label), -1, 'ログに組の名前が出ている');
+    assert.equal(logs.indexOf('見本カード'), -1, 'ログにカード名が出ている');
+  });
 };

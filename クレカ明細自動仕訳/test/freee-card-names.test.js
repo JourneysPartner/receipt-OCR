@@ -842,7 +842,7 @@ module.exports = ({test, assert, gas}) => {
       const ranges = request && request.ranges || [];
       if (response && response.valueRanges && response.valueRanges[1] &&
           response.valueRanges[1].values && response.valueRanges[1].values[0] &&
-          ranges.some((range) => String(range).indexOf('!A2:K2') >= 0)) {
+          ranges.some((range) => String(range).indexOf('!A2:L2') >= 0)) {
         response.valueRanges[1].values[0][4] = 'WRONG';
       }
       return response;
@@ -1505,7 +1505,7 @@ module.exports = ({test, assert, gas}) => {
     const realUpdate = gas.context.Sheets.Spreadsheets.Values.update;
     gas.context.Sheets.Spreadsheets.Values.update = function(body, spreadsheetId, a1, options) {
       if (!failed && String(spreadsheetId) === MASTER &&
-          String(a1).indexOf('!A1:K1') >= 0) {
+          String(a1).indexOf('!A1:L1') >= 0) {
         failed = true;
         const error = new Error('Sheets failure 503');
         error.code = 503;
