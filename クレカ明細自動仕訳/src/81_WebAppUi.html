@@ -578,8 +578,21 @@
           <button id="freee-card-csv-upload" type="button" class="button" disabled>この CSV を登録する</button>
           <div id="freee-card-csv-warning" class="settings-warning" hidden></div>
         </section>
+        <section id="freee-card-folders-section" class="settings-step" aria-labelledby="freee-card-folders-heading" hidden>
+          <h3 id="freee-card-folders-heading" class="subheading">3. カードのフォルダを用意する</h3>
+          <div class="muted">この顧客が使っているカードを選んでください。初期名（〇〇〇カード）のままの空のフォルダは、選んだカードの名前に変えます。足りない分は新しく作ります。「未払金」など、カードでない科目は選ばないでください。</div>
+          <div class="action-row">
+            <button id="freee-card-folders-all" type="button" class="button">すべて選ぶ</button>
+            <button id="freee-card-folders-none" type="button" class="button">すべて外す</button>
+          </div>
+          <div id="freee-card-folders-list" class="settings-list"></div>
+          <div id="freee-card-folders-hint" class="muted"></div>
+          <div class="action-row">
+            <button id="freee-card-folders-run" type="button" class="button primary" disabled>フォルダを用意する</button>
+          </div>
+        </section>
         <section id="freee-card-map-section" class="settings-step" aria-labelledby="freee-card-map-heading" hidden>
-          <h3 id="freee-card-map-heading" class="subheading">3. カードフォルダと freee のカード名</h3>
+          <h3 id="freee-card-map-heading" class="subheading">4. カードフォルダと freee のカード名</h3>
           <div id="freee-card-map" class="table-wrap"></div>
         </section>
         <section id="freee-card-orphans" class="settings-step" aria-labelledby="freee-card-orphans-heading" hidden>
@@ -1047,8 +1060,26 @@
               '」の対応を保存できません（候補に無い名前か、今の明細フォルダに無いカードフォルダです）。顧客を選び直してください。';
           },
           WRITE_VERIFY_FAILED: '保存を確かめられませんでした。顧客を選び直して、保存されたかを見てください。',
-          REQUIRED_LOG_WRITE_FAILED: '監査ログに書けなかったため、保存しませんでした。'
+          REQUIRED_LOG_WRITE_FAILED: '監査ログに書けなかったため、保存しませんでした。',
+          SELECTION_INVALID: '選んだカードを確かめられませんでした。顧客を選び直してください。',
+          NOTHING_TO_DO: '用意するフォルダがありません（選んだカードは、もうフォルダがあるか、作れない名前です）。',
+          CHANGED_SINCE_PREVIEW: '確認の後に明細フォルダの中が変わったため、何も変えませんでした。もう一度押してください。'
         }),
+        folderReason: function(reason, folderName) {
+          var key = String(reason === null || reason === undefined ? '' : reason);
+          if (key === 'AMBIGUOUS_NAME') return 'よく似た名前の勘定科目が 2 つ以上あります';
+          if (key === 'NAME_UNUSABLE') return 'フォルダの名前に使えません';
+          if (key === 'FOLDER_EXISTS') return '同じ名前のフォルダがもうあります';
+          if (key === 'MAPPED_ELSEWHERE') return '「' + freeeCardText(folderName) + '」に対応済みです';
+          if (key === 'TARGET_CHANGED') return 'フォルダの名前が先に変わっていました';
+          if (key === 'NOT_EMPTY') return 'フォルダにファイルが入っていました';
+          if (key === 'FILLED_DURING_RENAME') return '名前を変えている間にファイルが入りました。中を確かめてください';
+          if (key === 'VERIFY_FAILED') return '変わったかを確かめられませんでした';
+          if (key === 'LOCK_BUSY') return 'ほかの処理が動いていました。少し待ってからもう一度押してください';
+          if (key === 'DRIVE_ERROR') return 'Google ドライブの操作に失敗しました';
+          if (key === 'TIME_BUDGET' || key === 'STOPPED') return 'まだ行っていません。もう一度押してください';
+          return 'できませんでした（コード：' + (key || 'UNKNOWN') + '）';
+        },
         codeText: function(code, detail, sentChanges) {
           var key = String(code === null || code === undefined ? '' : code);
           var table = TEXT.freeeCard.codes;
@@ -1496,6 +1527,7 @@
       freeeCardMutating: false,
       freeeCardSelections: {},
       freeeCardRemovals: new Set(),
+      freeeCardFolderPicks: new Set(),
       registrationBusy: false,
       registrationPending: 0,
       registrationGeneration: 0,
@@ -1561,6 +1593,7 @@
     };
 
     var FREEE_POLL_MS = 15000;
+    var FREEE_CARD_FOLDER_PICK_LIMIT = 50;
     var FREEE_POLL_LIMIT_MS = 6 * 3600 * 1000;
     var FREEE_REFRESH_MAX = 20;
     var FREEE_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -1613,6 +1646,9 @@
       , 'freee-card-view', 'freee-card-customer-section', 'freee-card-customer'
       , 'freee-card-csv-section', 'freee-card-csv-status', 'freee-card-csv-file'
       , 'freee-card-csv-upload', 'freee-card-csv-warning'
+      , 'freee-card-folders-section', 'freee-card-folders-heading'
+      , 'freee-card-folders-all', 'freee-card-folders-none', 'freee-card-folders-list'
+      , 'freee-card-folders-hint', 'freee-card-folders-run'
       , 'freee-card-map-section', 'freee-card-map'
       , 'freee-card-orphans', 'freee-card-orphans-list', 'freee-card-save'
       , 'cash-banner', 'mode-switch', 'mode-customer-name', 'mode-card', 'mode-cash', 'mode-cash-note'
@@ -1641,6 +1677,8 @@
         else if (name === 'webAppFreeeCardNamesStart') runner.webAppFreeeCardNamesStart(args[0]);
         else if (name === 'webAppFreeeCardNamesUploadCsv') runner.webAppFreeeCardNamesUploadCsv(args[0], args[1], args[2], args[3]);
         else if (name === 'webAppFreeeCardNamesSave') runner.webAppFreeeCardNamesSave(args[0], args[1], args[2]);
+        else if (name === 'webAppFreeeCardFoldersPreview') runner.webAppFreeeCardFoldersPreview(args[0], args[1], args[2]);
+        else if (name === 'webAppFreeeCardFoldersRun') runner.webAppFreeeCardFoldersRun(args[0], args[1], args[2], args[3]);
         else if (name === 'webAppListFolder') runner.webAppListFolder(args[0], args[1]);
         else if (name === 'webAppListDestinations') runner.webAppListDestinations(args[0], args[1]);
         else if (name === 'webAppListReviews') runner.webAppListReviews(args[0], args[1], args[2]);
@@ -7098,6 +7136,130 @@
       });
     }
 
+    function freeeCardFolderStateFor(name) {
+      var data = state.freeeCard;
+      var folders = data && Array.isArray(data.folders) ? data.folders : [];
+      var wanted = freeeCardText(name);
+      var key = registrationNameKey(wanted).toLowerCase();
+      for (var index = 0; index < folders.length; index += 1) {
+        var folder = folders[index] || {};
+        if (registrationNameKey(folder.folderName).toLowerCase() === key) {
+          return {selectable: false, text: 'フォルダがあります'};
+        }
+      }
+      for (var savedIndex = 0; savedIndex < folders.length; savedIndex += 1) {
+        var savedFolder = folders[savedIndex] || {};
+        if (savedFolder.savedAccountName === wanted) {
+          return {selectable: false,
+            text: '「' + freeeCardText(savedFolder.folderName) + '」に対応済みです'};
+        }
+      }
+      return {selectable: true, text: ''};
+    }
+
+    function freeeCardFolderHasUnsavedTableChanges() {
+      var selections = state.freeeCardSelections;
+      if (selections && typeof selections === 'object' &&
+          Object.keys(selections).length > 0) return true;
+      var removals = state.freeeCardRemovals;
+      return Boolean(removals && typeof removals.size === 'number' && removals.size > 0);
+    }
+
+    function freeeCardFolderSelectedNames() {
+      var data = state.freeeCard;
+      var candidates = data && Array.isArray(data.candidates) ? data.candidates : [];
+      var picks = state.freeeCardFolderPicks;
+      if (!picks || typeof picks.has !== 'function') return [];
+      return candidates.filter(function(name) {
+        return picks.has(name) && freeeCardFolderStateFor(name).selectable;
+      });
+    }
+
+    function renderFreeeCardFolders() {
+      var data = state.freeeCard;
+      var hasCsv = Boolean(data && data.csv);
+      var candidates = data && Array.isArray(data.candidates) ? data.candidates : [];
+      var show = hasCsv && candidates.length > 0;
+      el['freee-card-folders-section'].hidden = !show;
+      el['freee-card-folders-list'].textContent = '';
+      var hint = el['freee-card-folders-hint'];
+      hint.textContent = '';
+      var busy = state.freeeCardBusy > 0 || state.freeeCardMutating === true;
+      if (!show) {
+        el['freee-card-folders-all'].disabled = true;
+        el['freee-card-folders-none'].disabled = true;
+        el['freee-card-folders-run'].disabled = true;
+        return;
+      }
+      var picks = state.freeeCardFolderPicks;
+      candidates.forEach(function(candidate) {
+        var name = freeeCardText(candidate);
+        var rowState = freeeCardFolderStateFor(name);
+        var label = document.createElement('label');
+        var check = document.createElement('input');
+        check.type = 'checkbox';
+        check.checked = rowState.selectable &&
+          Boolean(picks && typeof picks.has === 'function' && picks.has(name));
+        check.disabled = busy || !rowState.selectable;
+        check.addEventListener('change', function() {
+          if (state.freeeCardBusy > 0 || state.freeeCardMutating === true) return;
+          if (!state.freeeCardFolderPicks ||
+              typeof state.freeeCardFolderPicks.add !== 'function') {
+            state.freeeCardFolderPicks = new Set();
+          }
+          if (check.checked) state.freeeCardFolderPicks.add(name);
+          else state.freeeCardFolderPicks.delete(name);
+          renderFreeeCard();
+        });
+        label.appendChild(check);
+        var labelText = document.createElement('span');
+        labelText.textContent = name;
+        label.appendChild(labelText);
+        if (rowState.text) {
+          var note = document.createElement('span');
+          note.className = 'muted';
+          note.textContent = rowState.text;
+          label.appendChild(note);
+        }
+        el['freee-card-folders-list'].appendChild(label);
+      });
+      var count = freeeCardFolderSelectedNames().length;
+      var unsaved = freeeCardFolderHasUnsavedTableChanges();
+      var tooMany = count > FREEE_CARD_FOLDER_PICK_LIMIT;
+      el['freee-card-folders-all'].disabled = busy;
+      el['freee-card-folders-none'].disabled = busy;
+      el['freee-card-folders-run'].disabled = busy || unsaved || count === 0 || tooMany;
+      if (unsaved) {
+        hint.textContent =
+          '下の表に、まだ保存していない変更があります。先に［保存する］を押してください。';
+      } else if (count === 0) {
+        hint.textContent = 'カードを選んでください。';
+      } else if (tooMany) {
+        hint.textContent = '1 回に選べるのは 50 件までです。';
+      } else {
+        hint.textContent = count + ' 件を選んでいます。';
+      }
+    }
+
+    function freeeCardFoldersSelectAll() {
+      if (state.freeeCardBusy > 0 || state.freeeCardMutating === true) return;
+      var data = state.freeeCard;
+      var candidates = data && Array.isArray(data.candidates) ? data.candidates : [];
+      var picks = new Set();
+      candidates.forEach(function(candidate) {
+        var name = freeeCardText(candidate);
+        if (freeeCardFolderStateFor(name).selectable) picks.add(name);
+      });
+      state.freeeCardFolderPicks = picks;
+      renderFreeeCard();
+    }
+
+    function freeeCardFoldersClear() {
+      if (state.freeeCardBusy > 0 || state.freeeCardMutating === true) return;
+      state.freeeCardFolderPicks = new Set();
+      renderFreeeCard();
+    }
+
     function renderFreeeCard() {
       renderSettingsChrome();
       renderFreeeCardCustomerSelect();
@@ -7136,6 +7298,7 @@
       el['freee-card-map-section'].hidden = !hasCsv;
       el['freee-card-map'].textContent = '';
       if (hasCsv) renderFreeeCardMap();
+      renderFreeeCardFolders();
       renderFreeeCardOrphans();
       var changes = freeeCardChanges();
       el['freee-card-save'].disabled = busy || !hasCsv || changes.length === 0;
@@ -7155,6 +7318,7 @@
       state.freeeCardCustomerId = '';
       state.freeeCardSelections = {};
       state.freeeCardRemovals = new Set();
+      state.freeeCardFolderPicks = new Set();
       state.freeeCardLoading = false;
       state.freeeCardMutating = false;
       freeeCardClearFileSelection();
@@ -7358,6 +7522,7 @@
       state.freeeCard = null;
       state.freeeCardSelections = {};
       state.freeeCardRemovals = new Set();
+      state.freeeCardFolderPicks = new Set();
       state.freeeCardLoading = true;
       freeeCardSetBusy(1);
       renderFreeeCard();
@@ -7512,6 +7677,192 @@
         state.freeeCardMutating = false;
         freeeCardSetBusy(-1);
         renderFreeeCard();
+      }
+    }
+
+    function freeeCardFoldersConfirmMessage(result, customerName) {
+      var items = Array.isArray(result.items) ? result.items : [];
+      var renameCount = Number(result.renameCount) || 0;
+      var createCount = Number(result.createCount) || 0;
+      var skipCount = Number(result.skipCount) || 0;
+      var lines = [
+        customerName + 'の明細フォルダを、次のように変えます。顧客にも見えるフォルダです。',
+        ''
+      ];
+      if (renameCount > 0) {
+        lines.push('名前を変える（' + renameCount + ' 件）');
+        items.filter(function(item) { return item && item.action === 'RENAME'; })
+          .forEach(function(item) {
+            lines.push('・' + freeeCardText(item.folderName) + ' → ' +
+              freeeCardText(item.accountName));
+          });
+      }
+      if (createCount > 0) {
+        lines.push('新しく作る（' + createCount + ' 件）');
+        items.filter(function(item) { return item && item.action === 'CREATE'; })
+          .forEach(function(item) {
+            lines.push('・' + freeeCardText(item.accountName));
+          });
+      }
+      if (skipCount > 0) {
+        lines.push('変えない（' + skipCount + ' 件）');
+        items.filter(function(item) { return item && item.action === 'SKIP'; })
+          .forEach(function(item) {
+            lines.push('・' + freeeCardText(item.accountName) + '：' +
+              TEXT.freeeCard.folderReason(item.reason, item.folderName));
+          });
+      }
+      lines.push('');
+      lines.push('freee のカード名の対応も一緒に保存します。');
+      lines.push('初期名のまま残るフォルダ：' + (Number(result.placeholdersLeft) || 0) +
+        ' 個（消しません）');
+      return lines.join('\n');
+    }
+
+    async function prepareFreeeCardFolders() {
+      if (state.freeeCardBusy > 0 || state.freeeCardMutating === true) return;
+      if (freeeCardFolderHasUnsavedTableChanges()) return;
+      var data = state.freeeCard;
+      if (!data || !data.csv) return;
+      var customerId = state.freeeCardCustomerId;
+      var generation = state.freeeCardGeneration;
+      var version = data.version;
+      var customerName = freeeCardText(data.customerName);
+      var names = freeeCardFolderSelectedNames();
+      if (names.length < 1 || names.length > FREEE_CARD_FOLDER_PICK_LIMIT) return;
+
+      var preview = null;
+      var previewError = null;
+      state.freeeCardMutating = true;
+      freeeCardSetBusy(1);
+      renderFreeeCard();
+      try {
+        preview = await gasCall('webAppFreeeCardFoldersPreview',
+          [customerId, names, version]);
+      } catch (error) {
+        previewError = error;
+      } finally {
+        state.freeeCardMutating = false;
+        freeeCardSetBusy(-1);
+        renderFreeeCard();
+      }
+      if (previewError) {
+        if (generation === state.freeeCardGeneration) {
+          showNotice(freeeCardFailureText(previewError), 'error');
+        }
+        return;
+      }
+      if (generation !== state.freeeCardGeneration ||
+          customerId !== state.freeeCardCustomerId) return;
+      if (!preview || preview.ok !== true) {
+        showNotice(TEXT.freeeCard.resultText(preview, names), 'error');
+        return;
+      }
+
+      var token = preview.token;
+      var message = freeeCardFoldersConfirmMessage(preview, customerName);
+      if (!await formatConfirm('カードのフォルダを用意する', message)) {
+        renderFreeeCard();
+        return;
+      }
+      // 窓の間に顧客・世代・版が変わった、またはほかの作業中なら呼ばずにやめる。
+      if (generation !== state.freeeCardGeneration ||
+          customerId !== state.freeeCardCustomerId ||
+          !state.freeeCard ||
+          state.freeeCard.version !== version ||
+          state.freeeCardBusy > 0 || state.freeeCardMutating === true) {
+        renderFreeeCard();
+        return;
+      }
+
+      var runResult = null;
+      var runError = null;
+      state.freeeCardMutating = true;
+      freeeCardSetBusy(1);
+      renderFreeeCard();
+      try {
+        runResult = await gasCall('webAppFreeeCardFoldersRun',
+          [customerId, names, version, token]);
+      } catch (error) {
+        runError = error;
+      } finally {
+        state.freeeCardMutating = false;
+        freeeCardSetBusy(-1);
+        renderFreeeCard();
+      }
+      if (generation !== state.freeeCardGeneration) return;
+
+      if (runError) {
+        var expectedAfterError = state.freeeCardGeneration + 1;
+        await loadFreeeCardStart(customerId);
+        if (state.freeeCardGeneration !== expectedAfterError ||
+            state.freeeCardCustomerId !== customerId) return;
+        var errorReloadText = !state.freeeCard ? el.notice.textContent : '';
+        showNotice(freeeCardFailureText(runError), 'error',
+          errorReloadText ? [errorReloadText] : []);
+        return;
+      }
+      if (!runResult || runResult.ok !== true) {
+        showNotice(TEXT.freeeCard.resultText(runResult, names), 'error');
+        return;
+      }
+
+      var expectedAfterRun = state.freeeCardGeneration + 1;
+      await loadFreeeCardStart(customerId);
+      if (state.freeeCardGeneration !== expectedAfterRun ||
+          state.freeeCardCustomerId !== customerId) return;
+      var reloadFailedText = !state.freeeCard ? el.notice.textContent : '';
+
+      var items = Array.isArray(runResult.items) ? runResult.items : [];
+      var doneRename = 0;
+      var doneCreate = 0;
+      var doneTotal = 0;
+      var failedItems = [];
+      items.forEach(function(item) {
+        var action = item && item.action ? String(item.action) : '';
+        var status = item && item.status ? String(item.status) : '';
+        if (status === 'DONE') {
+          doneTotal += 1;
+          if (action === 'RENAME') doneRename += 1;
+          else if (action === 'CREATE') doneCreate += 1;
+        } else if (status === 'SKIPPED' && action === 'SKIP') {
+          // 計画どおりに変えない件は「できなかったもの」に数えない。
+        } else {
+          failedItems.push(item);
+        }
+      });
+      var mapping = runResult.mapping && typeof runResult.mapping === 'object' ?
+        runResult.mapping : {};
+      var allDone = failedItems.length === 0 && mapping.status === 'SAVED' &&
+        runResult.auditIncomplete !== true;
+      var noticeKind = 'success';
+      var noticeMessage;
+      var noticeDetails = [];
+      if (allDone) {
+        noticeMessage = 'カードのフォルダを用意しました（名前の変更 ' + doneRename +
+          ' 件・新しく作成 ' + doneCreate +
+          ' 件）。freee のカード名の対応も保存しました。';
+      } else {
+        noticeKind = 'warning';
+        noticeMessage = 'カードのフォルダの用意が、途中までになりました（済み ' +
+          doneTotal + ' 件・できなかったもの ' + failedItems.length + ' 件）。';
+        failedItems.forEach(function(item) {
+          noticeDetails.push(freeeCardText(item && item.accountName) + '：' +
+            TEXT.freeeCard.folderReason(item && item.reason, item && item.folderName));
+        });
+        if (mapping.status === 'FAILED') {
+          noticeDetails.push(
+            '対応を保存できませんでした。下の表を確かめて［保存する］を押してください。');
+        }
+        if (runResult.auditIncomplete === true) {
+          noticeDetails.push('監査ログの終わりの記録を書けませんでした。');
+        }
+      }
+      if (reloadFailedText) noticeDetails.push(reloadFailedText);
+      showNotice(noticeMessage, noticeKind, noticeDetails);
+      if (String(state.selectedCustomerId) === customerId &&
+          !customerIsCashOnly(selectedCustomer())) {
+        loadFolders(state.selectedCustomerId, state.viewGeneration);
       }
     }
 
@@ -9301,6 +9652,9 @@
     el['freee-card-csv-file'].addEventListener('change', renderFreeeCard);
     el['freee-card-csv-upload'].addEventListener('click', uploadFreeeCardCsv);
     el['freee-card-save'].addEventListener('click', saveFreeeCardMappings);
+    el['freee-card-folders-all'].addEventListener('click', freeeCardFoldersSelectAll);
+    el['freee-card-folders-none'].addEventListener('click', freeeCardFoldersClear);
+    el['freee-card-folders-run'].addEventListener('click', prepareFreeeCardFolders);
     el['mode-card'].addEventListener('click', function() { chooseCashMode('card'); });
     el['mode-cash'].addEventListener('click', function() { chooseCashMode('cash'); });
     el['cash-refresh'].addEventListener('click', function() {
