@@ -1171,4 +1171,67 @@ module.exports = ({test, assert, gas}) => {
     }]);
     assert.deepEqual(opened.candidates, CANDIDATES.concat([label]));
   });
+
+  // ================= fcs 19 =================
+  test('fcs 19: 未払金／で始まる名前は NAME_HAS_PARENT で書かず、途中の ／・未払金カードは登録できる', () => {
+    buildWorld();
+    seedTable([tableRow({
+      accountNames: ACCOUNTS_PARENT, candidates: CANDIDATES, mappings: {}, version: 1
+    })], {width: 12});
+    const before = tableSnapshot();
+    const auditBefore = auditRows().length;
+    gas.stubs.resetWriteLog();
+    [
+      PARENT + SEP + '見本カード',
+      ' ' + PARENT + SEP + '見本カード',
+      '　' + PARENT + SEP + '見本カード　',
+      PARENT + '/' + '見本カード',
+      ' ' + PARENT + '/' + '見本カード'
+    ].forEach((name) => {
+      const result = saveSubCards([{kind: 'PARTNER', name: name}], 1);
+      assert.equal(result.ok, false, name);
+      assert.equal(result.code, 'SUB_INVALID', name);
+      assert.equal(result.detail.reason, 'NAME_HAS_PARENT', name);
+      assert.equal(result.detail.index, 0, name);
+    });
+    assert.equal(gas.stubs.getWriteLog().length, 0, 'NAME_HAS_PARENT で書いている');
+    assert.equal(auditRows().length, auditBefore, 'NAME_HAS_PARENT で監査を書いている');
+    assert.deepEqual(tableSnapshot(), before);
+
+    const middle = saveSubCards([{kind: 'PARTNER', name: '見本／カード'}], 1);
+    assert.equal(middle.ok, true, JSON.stringify(middle));
+    assert.equal(middle.version, 2);
+    const plainCard = saveSubCards([
+      {kind: 'PARTNER', name: '見本／カード'},
+      {kind: 'PARTNER', name: PARENT + 'カード'}
+    ], 2);
+    assert.equal(plainCard.ok, true, JSON.stringify(plainCard));
+    assert.equal(plainCard.version, 3);
+    assert.deepEqual(JSON.parse(tableRowValues(2)[11]), [
+      {kind: 'PARTNER', name: '見本／カード'},
+      {kind: 'PARTNER', name: PARENT + 'カード'}
+    ]);
+  });
+
+  // ================= fcs 20 =================
+  test('fcs 20: 未払金の無い CSV でも、対応で使っているカードは SUB_IN_USE で外せない', () => {
+    buildWorld();
+    const label = PARENT + SEP + '見本カード';
+    seedTable([tableRow({
+      accountNames: ACCOUNTS, candidates: CANDIDATES,
+      subCards: [{kind: 'PARTNER', name: '見本カード'}],
+      mappings: {'テストカード': label}, version: 1
+    })], {width: 12});
+    const before = tableSnapshot();
+    const auditBefore = auditRows().length;
+    gas.stubs.resetWriteLog();
+
+    const blocked = saveSubCards([], 1);
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'SUB_IN_USE');
+    assert.deepEqual(blocked.detail, {name: label, folderName: 'テストカード'});
+    assert.equal(gas.stubs.getWriteLog().length, 0, '使用中なのに書いている');
+    assert.equal(auditRows().length, auditBefore, '使用中なのに監査を書いている');
+    assert.deepEqual(tableSnapshot(), before);
+  });
 };

@@ -1076,6 +1076,126 @@ module.exports = ({test, assert}) => {
     assert.equal(versioned.ui.state.freeeCardBusy, 0);
     assert.equal(versioned.ui.state.freeeCardMutating, false);
   });
+
+  // fcsu 12
+  asyncTest('fcsu 12: 顧客 A で入力したまま顧客 B を登録して続けて freee のカード名を開くと入力が空で種類が取引先', async () => {
+    const w = world({
+      webAppRegistrationStart: plain({
+        ready: true,
+        missing: [],
+        categories: [{key: 'INDIVIDUAL', label: '個人', enabled: true},
+          {key: 'CORPORATE', label: '法人', enabled: false}],
+        customerFolders: [
+          {folderId: 'reg-folder-2', folderName: '【代※現金シート】架空 花子',
+            displayName: '架空 花子', registered: false}
+        ]
+      }),
+      webAppRegistrationInspect: plain({
+        status: 'READY',
+        path: ['☆資料共有フォルダ', '令和8年分', '経費', 'クレジットカード支払い分'],
+        statementFolderId: 'stmt-2',
+        yearFolderId: 'year-2',
+        reiwaYear: 8,
+        fiscalYear: 2026,
+        cardFolders: ['テストカード'],
+        proposedName: '架空 花子',
+        nameProblem: null,
+        folderProblem: null,
+        contract: {
+          status: 'MATCHED',
+          tabName: 'R8.契約内容',
+          matchedCustomerId: 'K9002',
+          entries: [{customerId: 'K9002', name: '架空 花子', usable: true, problem: null}]
+        }
+      }),
+      webAppRegisterCustomer: plain({
+        ok: true, customerId: 'K9002', customerName: '架空 花子',
+        rowNumber: 4, alreadyRegistered: false
+      }),
+      webAppFreeeCardNamesStart: (customerId) => plain(customerId === 'K9002' ?
+        startReply({customerId: 'K9002', customerName: '架空 花子',
+          candidates: [], subCards: []}) :
+        startReply({subCards: []}))
+    });
+    await w.freee();
+    await w.choose('K9001');
+    w.typeSub('見本カード');
+    await w.chooseSubKind('ITEM');
+    assert.equal(w.ids['freee-card-sub-input'].value, '見本カード');
+    assert.equal(w.ids['freee-card-sub-kind'].value, 'ITEM');
+
+    w.ids['settings-view-registration'].fire('click');
+    await settle();
+    const folderButton = w.ids['registration-folder-list'].children
+      .filter((child) => child.tagName === 'BUTTON')
+      .find((button) => button.textContent.indexOf('架空 花子') >= 0);
+    assert.ok(folderButton, '顧客 B のフォルダが一覧に無い');
+    folderButton.fire('click');
+    await settle();
+    assert.equal(w.ids['registration-submit'].disabled, false, '顧客 B を登録できない');
+    w.ids['registration-submit'].fire('click');
+    await settle();
+    assert.equal(w.ids['confirm-dialog'].open, true, '確認の窓が出ていない');
+    w.ids['confirm-submit'].fire('click');
+    await settle();
+    assert.equal(w.ui.state.registrationNextCustomerId, 'K9002');
+    assert.equal(w.ids['registration-next'].hidden, false);
+    w.ids['registration-next-freee-card'].fire('click');
+    await settle();
+
+    assert.equal(w.ui.state.settingsView, 'freee-card');
+    assert.equal(w.ui.state.freeeCardCustomerId, 'K9002');
+    assert.deepEqual(plain(w.startCalls()[w.startCalls().length - 1].args), ['K9002']);
+    assert.equal(w.ids['freee-card-sub-input'].value, '',
+      '顧客が変わったのに入力欄が残っている');
+    assert.equal(w.ids['freee-card-sub-kind'].value, 'PARTNER',
+      '顧客が変わったのに種類が残っている');
+  });
+
+  // fcsu 13
+  asyncTest('fcsu 13: 入力と品目のまま別のカードを外すと入力と種類が残り、NAME_HAS_PARENT の文を出す', async () => {
+    const base = world();
+    const cardText = base.ui.TEXT.freeeCard;
+    const sent = [{kind: 'PARTNER', name: '見本カード'}];
+    assert.equal(cardText.codeText('SUB_INVALID', {index: 0, reason: 'NAME_HAS_PARENT'}, sent),
+      '「見本カード」は「未払金／」を付けずに、カード名だけを入れてください。');
+    assert.equal(cardText.codeText('SUB_INVALID', {index: 1, reason: 'NAME_HAS_PARENT'}, []),
+      '2 件目は「未払金／」を付けずに、カード名だけを入れてください。');
+
+    let startCount = 0;
+    const w = world({
+      webAppFreeeCardNamesStart: () => {
+        startCount += 1;
+        return plain(startCount === 1 ? startReply({
+          candidates: ['未払金／外すカード', '未払金／残すカード'],
+          subCards: [subCard('PARTNER', '外すカード'), subCard('ITEM', '残すカード')]
+        }) : startReply({
+          candidates: ['未払金／残すカード'],
+          subCards: [subCard('ITEM', '残すカード')],
+          version: 4
+        }));
+      },
+      webAppFreeeCardNamesSaveSubCards: plain({
+        ok: true, version: 4, changed: true, subCardCount: 1
+      })
+    });
+    await w.freee();
+    await w.choose('K9001');
+    w.typeSub('見本カード');
+    await w.chooseSubKind('ITEM');
+    assert.equal(w.ids['freee-card-sub-kind'].value, 'ITEM');
+    w.subRemove('外すカード').fire('click');
+    await settle();
+    assert.equal(w.ids['confirm-dialog'].open, true);
+    await w.submitConfirm();
+    assert.equal(w.subSaveCalls().length, 1);
+    assert.equal(w.startCalls().length, 2, '外した後に読み直していない');
+    assert.equal(w.ids['freee-card-sub-input'].value, '見本カード',
+      '外しただけで入力が消えた');
+    assert.equal(w.ids['freee-card-sub-kind'].value, 'ITEM',
+      '外しただけで種類が戻った');
+    assert.equal(w.ui.state.freeeCardSubKind, 'ITEM');
+  });
 };
 
 if (require.main === module) {

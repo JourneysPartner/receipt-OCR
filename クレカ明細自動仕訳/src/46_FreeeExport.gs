@@ -840,6 +840,7 @@ function freeeCardLabelProblems_(rows, cardRow) {
   var labels = cardRow.subCards.map(function(card) { return card.label; });
   var accountNames = Array.isArray(cardRow.accountNames) ? cardRow.accountNames : [];
   var prefix = FREEE_CARD_SUB_PARENT_ + FREEE_CARD_SUB_SEPARATOR_;
+  var halfPrefix = FREEE_CARD_SUB_PARENT_ + '/';
   (Array.isArray(rows) ? rows : []).forEach(function(row) {
     var cells = row && Array.isArray(row.cells) ? row.cells : [];
     var importRow = row ? row.importRow : 0;
@@ -854,10 +855,13 @@ function freeeCardLabelProblems_(rows, cardRow) {
       var sides = [3, 17];
       for (var sideIndex = 0; sideIndex < sides.length; sideIndex += 1) {
         var value = cells[sides[sideIndex]];
-        if (typeof value === 'string' && value.indexOf(prefix) === 0 &&
-            accountNames.indexOf(value) < 0) {
-          found = true;
-          break;
+        if (typeof value === 'string') {
+          var trimmed = value.trim();
+          if ((trimmed.indexOf(prefix) === 0 || trimmed.indexOf(halfPrefix) === 0) &&
+              accountNames.indexOf(value) < 0) {
+            found = true;
+            break;
+          }
         }
       }
     }

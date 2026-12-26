@@ -2500,4 +2500,154 @@ module.exports = ({test, assert, gas}) => {
       Array.from({length: 30}, (_, index) => index + 2));
     assert.ok(many.stops[0].rows.every((item) => item.reason === 'LABEL_LEFT'));
   });
+
+  // ================= fx 52 =================
+  test('fx 52: 2 つ目のカードの組の名前が D・R 以外にあれば LABEL_LEFT で作らない（L3）', () => {
+    const labelA = '未払金／見本カード';
+    const labelB = '未払金／別カード';
+    const columns = [
+      {name: '相手側の取引先', index: 6},
+      {name: '摘要', index: 31}
+    ];
+    columns.forEach((column) => {
+      const spec = {
+        amount: 1000, creditAccount: labelA, debitAccount: '架空経費',
+        debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+      };
+      const world = buildWorld({
+        cardName: labelA,
+        inputRows: [{txId: 'TX-5201', expense: 1000}],
+        importRows: [spec],
+        txs: [{txId: 'TX-5201', amount: 1000}]
+      });
+      seedCardTable({subCards: [
+        {kind: 'PARTNER', name: '見本カード'},
+        {kind: 'PARTNER', name: '別カード'}
+      ]});
+      const row = importRow(spec);
+      row[column.index] = labelB;
+      importSheet(world).getRange(2, 1, 1, 32).setValues([row]);
+      const before = gas.stubs.getSpreadsheetIds().slice().sort();
+      const result = createExport(world);
+      expectStop(result, 'CARD_SIDE_INVALID', 'CONTENT');
+      assert.equal(result.created, false, column.name);
+      assert.equal(result.stops[0].count, 1, column.name);
+      assert.deepEqual(result.stops[0].rows,
+        [{importRow: 2, reason: 'LABEL_LEFT'}], column.name);
+      assert.equal(gas.stubs.getDriveCreateCount(), 0, column.name + ' で作っている');
+      assert.equal(auditRows().length, 0, column.name + ' で監査を書いている');
+      assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before,
+        column.name + ' で一時ファイルが残っている');
+    });
+  });
+
+  // ================= fx 53 =================
+  test('fx 53: 登録に無い未払金／…・前の空白・半角は止まり、CSV の勘定科目にあるなら止まらない（L1・L3）', () => {
+    const cases = [
+      {name: '登録に無い未払金／… が R', creditAccount: '未払金／知らないカード',
+        debitAccount: 'テストカード'},
+      {name: '前に空白の付いた未払金／… が R', creditAccount: ' 未払金／知らないカード',
+        debitAccount: 'テストカード'},
+      {name: '半角の未払金/… が D', creditAccount: 'テストカード',
+        debitAccount: '未払金/知らないカード'}
+    ];
+    cases.forEach((item, index) => {
+      const spec = {
+        amount: 1000, creditAccount: item.creditAccount, debitAccount: item.debitAccount,
+        debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+      };
+      const world = buildWorld({
+        cardName: 'テストカード',
+        inputRows: [{txId: 'TX-53' + index, expense: 1000}],
+        importRows: [spec],
+        txs: [{txId: 'TX-53' + index, amount: 1000}]
+      });
+      seedCardTable({
+        accountNames: ['未払金', 'テストカード', '架空経費', '架空売上'],
+        candidates: ['テストカード'],
+        subCards: [{kind: 'PARTNER', name: '見本カード'}]
+      });
+      const before = gas.stubs.getSpreadsheetIds().slice().sort();
+      const result = createExport(world);
+      expectStop(result, 'CARD_SIDE_INVALID', 'CONTENT');
+      assert.equal(result.created, false, item.name);
+      assert.equal(result.stops[0].count, 1, item.name);
+      assert.deepEqual(result.stops[0].rows,
+        [{importRow: 2, reason: 'LABEL_LEFT'}], item.name);
+      assert.equal(gas.stubs.getDriveCreateCount(), 0, item.name + ' で作っている');
+      assert.equal(auditRows().length, 0, item.name + ' で監査を書いている');
+      assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before,
+        item.name + ' で一時ファイルが残っている');
+    });
+
+    const fullLabel = '未払金／特別勘定';
+    const halfLabel = '未払金/特別勘定';
+    [
+      {name: 'CSV にある未払金／… が D', creditAccount: 'テストカード',
+        debitAccount: fullLabel, account: fullLabel},
+      {name: 'CSV にある半角の未払金/… が R', creditAccount: halfLabel,
+        debitAccount: 'テストカード', account: halfLabel}
+    ].forEach((item, index) => {
+      const spec = {
+        amount: 1000, creditAccount: item.creditAccount, debitAccount: item.debitAccount,
+        debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+      };
+      const world = buildWorld({
+        cardName: 'テストカード',
+        inputRows: [{txId: 'TX-53' + (index + 10), expense: 1000}],
+        importRows: [spec],
+        txs: [{txId: 'TX-53' + (index + 10), amount: 1000}]
+      });
+      seedCardTable({
+        accountNames: ['未払金', 'テストカード', '架空経費', '架空売上', item.account],
+        candidates: ['テストカード'],
+        subCards: [{kind: 'PARTNER', name: '見本カード'}]
+      });
+      const result = createExport(world);
+      assert.equal(result.ok, true, item.name + ': ' + JSON.stringify(result));
+      assert.deepEqual(exportValuesOf(world, 2), expectedValues(spec), item.name);
+    });
+  });
+
+  // ================= fx 54 =================
+  test('fx 54: 2 行目が LABEL_LEFT・3 行目が分け方の問題なら、rows は 2・3 行目の順で count 2（L3）', () => {
+    const labelA = '未払金／見本カード';
+    const specs = [
+      {amount: 1000, creditAccount: labelA, debitAccount: '架空経費',
+        debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'},
+      {amount: 2000, creditAccount: labelA, debitAccount: '架空経費',
+        debitTax: TAX_10, creditTax: '対象外', note: '別の摘要'}
+    ];
+    const world = buildWorld({
+      cardName: labelA,
+      inputRows: [
+        {txId: 'TX-5401', expense: 1000},
+        {txId: 'TX-5402', expense: 2000}
+      ],
+      importRows: specs,
+      txs: [
+        {txId: 'TX-5401', amount: 1000},
+        {txId: 'TX-5402', amount: 2000}
+      ]
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const row2 = importRow(specs[0]);
+    row2[31] = labelA;
+    const row3 = importRow(specs[1]);
+    row3[20] = '既存取引先';
+    importSheet(world).getRange(2, 1, 2, 32).setValues([row2, row3]);
+    const before = gas.stubs.getSpreadsheetIds().slice().sort();
+    const result = createExport(world);
+    expectStop(result, 'CARD_SIDE_INVALID', 'CONTENT');
+    assert.equal(result.created, false);
+    assert.equal(result.stops[0].count, 2);
+    assert.deepEqual(result.stops[0].rows, [
+      {importRow: 2, reason: 'LABEL_LEFT'},
+      {importRow: 3, reason: 'CARD_TAG_OCCUPIED'}
+    ]);
+    assert.equal(gas.stubs.getDriveCreateCount(), 0, '一時ファイルを作っている');
+    assert.equal(auditRows().length, 0, '監査を書いている');
+    assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before,
+      '一時ファイルが残っている');
+  });
 };

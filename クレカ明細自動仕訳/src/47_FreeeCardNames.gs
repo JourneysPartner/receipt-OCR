@@ -158,6 +158,10 @@ function freeeCardSubNormalize_(entry) {
   if (name.length > FREEE_CARD_SUB_MAX_LENGTH_[kind]) {
     return {ok: false, reason: 'NAME_TOO_LONG'};
   }
+  if (name.indexOf(FREEE_CARD_SUB_PARENT_ + FREEE_CARD_SUB_SEPARATOR_) === 0 ||
+      name.indexOf(FREEE_CARD_SUB_PARENT_ + '/') === 0) {
+    return {ok: false, reason: 'NAME_HAS_PARENT'};
+  }
   if (/[○〇◯]/.test(name) || freeeCardFoldersIsPlaceholder_(name) ||
       isIgnoredSourceFolderName_(name)) {
     return {ok: false, reason: 'NAME_UNUSABLE'};
