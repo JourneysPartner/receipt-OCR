@@ -578,8 +578,21 @@
           <button id="freee-card-csv-upload" type="button" class="button" disabled>この CSV を登録する</button>
           <div id="freee-card-csv-warning" class="settings-warning" hidden></div>
         </section>
+        <section id="freee-card-sub-section" class="settings-step" aria-labelledby="freee-card-sub-heading" hidden>
+          <h3 id="freee-card-sub-heading" class="subheading">3. 補助科目のカード（使っている顧客だけ）</h3>
+          <div class="muted">カード名を、勘定科目ではなく「未払金」の補助科目（freee の取引先か品目）にしている顧客だけ、ここで登録します。</div>
+          <div id="freee-card-sub-list" class="settings-list"></div>
+          <label for="freee-card-sub-input" class="muted">カード名（1 行に 1 つ）</label>
+          <textarea id="freee-card-sub-input" rows="4"></textarea>
+          <label for="freee-card-sub-kind" class="muted">freee での種類</label>
+          <select id="freee-card-sub-kind"></select>
+          <button id="freee-card-sub-save" type="button" class="button" disabled>登録する</button>
+          <div class="muted">freee の取引先（品目）の画面から、名前をそのままコピーして貼ってください。1 文字でも違うと、取り込むときに freee に新しい取引先（品目）ができます。</div>
+          <div id="freee-card-sub-warning" class="settings-warning" hidden></div>
+          <div id="freee-card-sub-hint" class="muted"></div>
+        </section>
         <section id="freee-card-folders-section" class="settings-step" aria-labelledby="freee-card-folders-heading" hidden>
-          <h3 id="freee-card-folders-heading" class="subheading">3. カードのフォルダを用意する</h3>
+          <h3 id="freee-card-folders-heading" class="subheading">4. カードのフォルダを用意する</h3>
           <div class="muted">この顧客が使っているカードを選んでください。初期名（〇〇〇カード）のままの空のフォルダは、選んだカードの名前に変えます。足りない分は新しく作ります。「未払金」など、カードでない科目は選ばないでください。</div>
           <div class="action-row">
             <button id="freee-card-folders-all" type="button" class="button">すべて選ぶ</button>
@@ -592,7 +605,7 @@
           </div>
         </section>
         <section id="freee-card-map-section" class="settings-step" aria-labelledby="freee-card-map-heading" hidden>
-          <h3 id="freee-card-map-heading" class="subheading">4. カードフォルダと freee のカード名</h3>
+          <h3 id="freee-card-map-heading" class="subheading">5. カードフォルダと freee のカード名</h3>
           <div id="freee-card-map" class="table-wrap"></div>
         </section>
         <section id="freee-card-orphans" class="settings-step" aria-labelledby="freee-card-orphans-heading" hidden>
@@ -1059,6 +1072,20 @@
             return '「' + folderName +
               '」の対応を保存できません（候補に無い名前か、今の明細フォルダに無いカードフォルダです）。顧客を選び直してください。';
           },
+          SUB_INVALID: function(detail) {
+            return freeeCardSubInvalidText(detail);
+          },
+          SUB_NO_PARENT: '登録した勘定科目 CSV に「未払金」がないため、登録できません。',
+          SUB_IN_USE: function(detail) {
+            return '「' + freeeCardText(detail && detail.name) + '」は「' +
+              freeeCardText(detail && detail.folderName) +
+              '」で使っています。先に下の表で対応を変えて保存してください。';
+          },
+          CSV_SUB_CONFLICT: function(detail) {
+            return '新しい CSV の勘定科目「' + freeeCardText(detail && detail.name) +
+              '」が、補助科目のカードと同じ名前です。先に補助科目のカードの登録を外してください。';
+          },
+          CSV_SUB_PARENT_MISSING: '新しい CSV に「未払金」がありません。補助科目のカードを使っているため、登録しませんでした。',
           WRITE_VERIFY_FAILED: '保存を確かめられませんでした。顧客を選び直して、保存されたかを見てください。',
           REQUIRED_LOG_WRITE_FAILED: '監査ログに書けなかったため、保存しませんでした。',
           SELECTION_INVALID: '選んだカードを確かめられませんでした。顧客を選び直してください。',
@@ -1171,8 +1198,24 @@
           },
           CARD_NAME_PLACEHOLDER: '入力用シートの B1（カード名）が「○○カード」のままか空です。freee のカードの勘定科目名を入れてください。',
           CARD_NAME_NOT_IN_FREEE: function(stop) {
-            return '入力用シートの B1（カード名）「' + freeeCellText(stop && stop.cardName) +
+            var cardName = freeeCellText(stop && stop.cardName);
+            if (stop && stop.hasSubCards === true) {
+              return '入力用シートの B1（カード名）「' + cardName +
+                '」は、登録した勘定科目 CSV にも補助科目のカードにもありません。freee の名前と同じにしてください（前後の空白・全角半角も同じに）。';
+            }
+            return '入力用シートの B1（カード名）「' + cardName +
               '」は、登録した勘定科目 CSV にありません。freee の勘定科目名と同じにしてください（前後の空白・全角半角も同じに）。';
+          },
+          CARD_NAME_NEEDS_SUB: '入力用シートの B1 が「未払金」だけなので、どのカードか分かりません。「未払金／（カード名）」の形にしてください。',
+          CARD_SIDE_INVALID: function(stop) {
+            var rows = stop && Array.isArray(stop.rows) ? stop.rows : [];
+            var numbers = freeeRowList(rows.map(function(row) {
+              return row && row.importRow !== null && row.importRow !== undefined ?
+                row.importRow : '';
+            }));
+            return 'カードの勘定科目と補助科目を分けられない行が ' +
+              (Number(stop && stop.count) || 0) + ' 件あります（取込用の ' +
+              (numbers || '不明') + ' 行目）。取込用シートの数式が変わっていないか確かめてください。';
           },
           NO_DATA_ROWS: '取り込む行がありません。',
           ROW_PROBLEMS: function(stop) {
@@ -1530,6 +1573,7 @@
       freeeCardRemovals: new Set(),
       freeeCardFolderPicks: new Set(),
       freeeCardFolderPhase: '',
+      freeeCardSubKind: 'PARTNER',
       registrationBusy: false,
       registrationPending: 0,
       registrationGeneration: 0,
@@ -1648,6 +1692,9 @@
       , 'freee-card-view', 'freee-card-customer-section', 'freee-card-customer'
       , 'freee-card-csv-section', 'freee-card-csv-status', 'freee-card-csv-file'
       , 'freee-card-csv-upload', 'freee-card-csv-warning'
+      , 'freee-card-sub-section', 'freee-card-sub-heading', 'freee-card-sub-list'
+      , 'freee-card-sub-input', 'freee-card-sub-kind', 'freee-card-sub-save'
+      , 'freee-card-sub-warning', 'freee-card-sub-hint'
       , 'freee-card-folders-section', 'freee-card-folders-heading'
       , 'freee-card-folders-all', 'freee-card-folders-none', 'freee-card-folders-list'
       , 'freee-card-folders-hint', 'freee-card-folders-run'
@@ -1679,6 +1726,7 @@
         else if (name === 'webAppFreeeCardNamesStart') runner.webAppFreeeCardNamesStart(args[0]);
         else if (name === 'webAppFreeeCardNamesUploadCsv') runner.webAppFreeeCardNamesUploadCsv(args[0], args[1], args[2], args[3]);
         else if (name === 'webAppFreeeCardNamesSave') runner.webAppFreeeCardNamesSave(args[0], args[1], args[2]);
+        else if (name === 'webAppFreeeCardNamesSaveSubCards') runner.webAppFreeeCardNamesSaveSubCards(args[0], args[1], args[2]);
         else if (name === 'webAppFreeeCardFoldersPreview') runner.webAppFreeeCardFoldersPreview(args[0], args[1], args[2]);
         else if (name === 'webAppFreeeCardFoldersRun') runner.webAppFreeeCardFoldersRun(args[0], args[1], args[2], args[3]);
         else if (name === 'webAppListFolder') runner.webAppListFolder(args[0], args[1]);
@@ -6906,9 +6954,57 @@
       return failureMessage(error);
     }
 
+    /** 補助科目のカードの不正（§8.5）。名前は送った一覧から引き、無ければ件数にする。 */
+    function freeeCardSubInvalidText(detail) {
+      var reason = detail && detail.reason ? String(detail.reason) : '';
+      var sent = detail && Array.isArray(detail.sentChanges) ? detail.sentChanges : [];
+      var index = detail ? detail.index : null;
+      var hasIndex = typeof index === 'number' && isFinite(index) && index >= 0;
+      var name = hasIndex && sent[index] ? freeeCardText(sent[index].name) : '';
+      var subject;
+      if (name) subject = '「' + name + '」';
+      else if (hasIndex) subject = String(index + 1) + ' 件目';
+      else return '補助科目のカードを登録できませんでした。';
+      if (reason === 'NAME_INVALID') {
+        return subject + 'の名前が空か、使えない文字を含んでいます。';
+      }
+      if (reason === 'NAME_TOO_LONG') {
+        return subject + 'の名前が長すぎます（取引先 255 文字・品目 30 文字まで）。';
+      }
+      if (reason === 'NAME_UNUSABLE') {
+        return subject + 'の名前は使えません（○を含む名前や、読み飛ばすフォルダと同じ名前）。';
+      }
+      if (reason === 'DUPLICATE') {
+        return subject + 'とよく似た名前が、もう一覧にあります。';
+      }
+      if (reason === 'CONFLICT') {
+        return subject + 'と同じ名前の勘定科目が CSV にあります。';
+      }
+      return '補助科目のカードを登録できませんでした。';
+    }
+
     function freeeCardSetBusy(delta) {
       state.freeeCardBusy = Math.max(0,
         Number(state.freeeCardBusy || 0) + Number(delta || 0));
+    }
+
+    function freeeCardSubCards() {
+      var data = state.freeeCard;
+      return data && Array.isArray(data.subCards) ? data.subCards : [];
+    }
+
+    function freeeCardHasSubCards() {
+      return freeeCardSubCards().length > 0;
+    }
+
+    function freeeCardSubParent() {
+      var data = state.freeeCard;
+      return data && typeof data.subParent === 'string' && data.subParent ?
+        data.subParent : '未払金';
+    }
+
+    function freeeCardSubKindText(kind) {
+      return kind === 'ITEM' ? '品目' : '取引先';
     }
 
     /** 同じ鍵（前後の空白を外した名前）のフォルダを 1 行にまとめる。 */
@@ -6945,6 +7041,9 @@
     function freeeCardStatusFor(group) {
       var first = group.first || {};
       var value = freeeCardSelectionFor(group);
+      if (freeeCardHasSubCards() && value === freeeCardSubParent()) {
+        return 'どのカードか分かりません。「未払金／（カード名）」を選んでください';
+      }
       var saved = typeof first.savedAccountName === 'string' ? first.savedAccountName : null;
       var savedValid = first.savedValid === true;
       var suggestion = typeof first.suggestion === 'string' ? first.suggestion : null;
@@ -6991,6 +7090,284 @@
       var input = el['freee-card-csv-file'];
       input.value = '';
       try { input.files = []; } catch (error) { /* FileList は代入できない環境がある */ }
+    }
+
+    /** 補助科目のカードの節（§8.1・§8.3・§8.4）。 */
+    function renderFreeeCardSub() {
+      var data = state.freeeCard;
+      var hasCsv = Boolean(data && data.csv);
+      var section = el['freee-card-sub-section'];
+      section.hidden = !hasCsv;
+      var listNode = el['freee-card-sub-list'];
+      listNode.textContent = '';
+      var input = el['freee-card-sub-input'];
+      var kindSelect = el['freee-card-sub-kind'];
+      if (kindSelect.options.length === 0) {
+        var partnerOption = document.createElement('option');
+        partnerOption.value = 'PARTNER';
+        partnerOption.textContent = '取引先';
+        kindSelect.appendChild(partnerOption);
+        var itemOption = document.createElement('option');
+        itemOption.value = 'ITEM';
+        itemOption.textContent = '品目';
+        kindSelect.appendChild(itemOption);
+      }
+      kindSelect.value = state.freeeCardSubKind === 'ITEM' ? 'ITEM' : 'PARTNER';
+      var saveButton = el['freee-card-sub-save'];
+      var warning = el['freee-card-sub-warning'];
+      var hint = el['freee-card-sub-hint'];
+      if (!hasCsv) {
+        input.disabled = true;
+        kindSelect.disabled = true;
+        saveButton.disabled = true;
+        warning.hidden = true;
+        warning.textContent = '';
+        hint.textContent = '';
+        return;
+      }
+      var busy = state.freeeCardBusy > 0 || state.freeeCardMutating === true;
+      var unsaved = freeeCardFolderHasUnsavedTableChanges();
+      var parentAvailable = data.subParentAvailable === true;
+      if (!parentAvailable) {
+        warning.hidden = false;
+        warning.textContent = '登録した勘定科目 CSV に「未払金」がないため、使えません。';
+      } else {
+        warning.hidden = true;
+        warning.textContent = '';
+      }
+      hint.textContent = unsaved ?
+        '下の表に、まだ保存していない変更があります。先に［保存する］を押してください。' : '';
+      input.disabled = busy || !parentAvailable;
+      kindSelect.disabled = busy || !parentAvailable;
+      saveButton.disabled = busy || !parentAvailable || unsaved;
+      var cards = freeeCardSubCards();
+      if (!cards.length) {
+        var empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.textContent = '登録はありません。';
+        listNode.appendChild(empty);
+        return;
+      }
+      var table = document.createElement('table');
+      var head = document.createElement('thead');
+      var headRow = document.createElement('tr');
+      ['カード名', 'freee での種類', ''].forEach(function(label) {
+        var th = document.createElement('th');
+        th.textContent = label;
+        headRow.appendChild(th);
+      });
+      head.appendChild(headRow);
+      table.appendChild(head);
+      var body = document.createElement('tbody');
+      cards.forEach(function(card) {
+        var name = freeeCardText(card && card.name);
+        var kind = card && card.kind === 'ITEM' ? 'ITEM' : 'PARTNER';
+        var folderName = card && card.folderName !== null && card.folderName !== undefined ?
+          freeeCardText(card.folderName) : null;
+        var row = document.createElement('tr');
+        var nameCell = document.createElement('td');
+        nameCell.textContent = name;
+        row.appendChild(nameCell);
+        var kindCell = document.createElement('td');
+        kindCell.textContent = freeeCardSubKindText(kind);
+        row.appendChild(kindCell);
+        var actionCell = document.createElement('td');
+        var removeButton = document.createElement('button');
+        removeButton.type = 'button';
+        removeButton.className = 'button';
+        removeButton.textContent = '外す';
+        removeButton.disabled = busy || unsaved || folderName !== null;
+        if (folderName === null) {
+          removeButton.addEventListener('click', function() {
+            return removeFreeeCardSubCard(kind, name);
+          });
+        }
+        actionCell.appendChild(removeButton);
+        if (folderName !== null) {
+          var inUse = document.createElement('span');
+          inUse.className = 'muted';
+          inUse.textContent = '「' + folderName + '」で使用中';
+          actionCell.appendChild(inUse);
+        }
+        row.appendChild(actionCell);
+        body.appendChild(row);
+      });
+      table.appendChild(body);
+      listNode.appendChild(table);
+    }
+
+    function freeeCardSubParseLines(raw) {
+      var text = raw === null || raw === undefined ? '' : String(raw);
+      var names = [];
+      var seen = Object.create(null);
+      text.split(/\r?\n/).forEach(function(line) {
+        var name = String(line).trim();
+        if (!name) return;
+        if (Object.prototype.hasOwnProperty.call(seen, name)) return;
+        seen[name] = true;
+        names.push(name);
+      });
+      return names;
+    }
+
+    async function registerFreeeCardSubCards() {
+      if (state.freeeCardBusy > 0 || state.freeeCardMutating === true) return;
+      var data = state.freeeCard;
+      if (!data || !data.csv) return;
+      if (data.subParentAvailable !== true) return;
+      if (freeeCardFolderHasUnsavedTableChanges()) return;
+      var kindSelect = el['freee-card-sub-kind'];
+      var kind = kindSelect && kindSelect.value === 'ITEM' ? 'ITEM' : 'PARTNER';
+      var names = freeeCardSubParseLines(el['freee-card-sub-input'].value);
+      var existing = freeeCardSubCards();
+      var nextList = existing.map(function(card) {
+        return {kind: card && card.kind === 'ITEM' ? 'ITEM' : 'PARTNER',
+          name: freeeCardText(card && card.name)};
+      });
+      var changed = [];
+      names.forEach(function(name) {
+        var foundIndex = -1;
+        for (var index = 0; index < nextList.length; index += 1) {
+          if (nextList[index].name === name) {
+            foundIndex = index;
+            break;
+          }
+        }
+        if (foundIndex >= 0) {
+          if (nextList[foundIndex].kind !== kind) {
+            nextList[foundIndex] = {kind: kind, name: name};
+            changed.push({kind: kind, name: name});
+          }
+        } else {
+          nextList.push({kind: kind, name: name});
+          changed.push({kind: kind, name: name});
+        }
+      });
+      if (!changed.length) {
+        showNotice('もう登録されています。', 'info');
+        renderFreeeCard();
+        return;
+      }
+      var customerId = state.freeeCardCustomerId;
+      var generation = state.freeeCardGeneration;
+      var version = data.version;
+      var customerName = freeeCardText(data.customerName);
+      var lines = [customerName + 'に、次のカードを登録します。'];
+      changed.forEach(function(card) {
+        lines.push('・' + card.name + '（' + freeeCardSubKindText(card.kind) + '）');
+      });
+      lines.push('freee にある名前と 1 文字も違わないことを確かめてください。');
+      if (!await formatConfirm('補助科目のカード', lines.join('\n'))) {
+        renderFreeeCard();
+        return;
+      }
+      if (generation !== state.freeeCardGeneration ||
+          customerId !== state.freeeCardCustomerId ||
+          !state.freeeCard || state.freeeCard.version !== version ||
+          state.freeeCardBusy > 0 || state.freeeCardMutating === true ||
+          freeeCardFolderHasUnsavedTableChanges()) {
+        renderFreeeCard();
+        return;
+      }
+      await saveFreeeCardSubCards(nextList,
+        '補助科目のカードを登録しました（' + changed.length + ' 件）。',
+        {generation: generation, customerId: customerId, version: version});
+    }
+
+    async function removeFreeeCardSubCard(kind, name) {
+      if (state.freeeCardBusy > 0 || state.freeeCardMutating === true) return;
+      var data = state.freeeCard;
+      if (!data || !data.csv) return;
+      if (freeeCardFolderHasUnsavedTableChanges()) return;
+      var cards = freeeCardSubCards();
+      var target = null;
+      for (var index = 0; index < cards.length; index += 1) {
+        var card = cards[index] || {};
+        if (card.name === name && (card.kind === 'ITEM' ? 'ITEM' : 'PARTNER') === kind) {
+          target = card;
+          break;
+        }
+      }
+      if (!target) return;
+      if (target.folderName !== null && target.folderName !== undefined) return;
+      var nextList = [];
+      var removed = false;
+      cards.forEach(function(card) {
+        var cardKind = card && card.kind === 'ITEM' ? 'ITEM' : 'PARTNER';
+        var cardName = freeeCardText(card && card.name);
+        if (!removed && cardKind === kind && cardName === name) {
+          removed = true;
+          return;
+        }
+        nextList.push({kind: cardKind, name: cardName});
+      });
+      var customerId = state.freeeCardCustomerId;
+      var generation = state.freeeCardGeneration;
+      var version = data.version;
+      if (!await formatConfirm('補助科目のカード',
+          '「' + name + '」の登録を外します。freee の取引先・品目は変わりません。')) {
+        renderFreeeCard();
+        return;
+      }
+      if (generation !== state.freeeCardGeneration ||
+          customerId !== state.freeeCardCustomerId ||
+          !state.freeeCard || state.freeeCard.version !== version ||
+          state.freeeCardBusy > 0 || state.freeeCardMutating === true ||
+          freeeCardFolderHasUnsavedTableChanges()) {
+        renderFreeeCard();
+        return;
+      }
+      await saveFreeeCardSubCards(nextList, '補助科目のカードを外しました。',
+        {generation: generation, customerId: customerId, version: version});
+    }
+
+    /** 補助科目のカードの一覧を全部送って保存する（§8.2）。 */
+    async function saveFreeeCardSubCards(nextList, doneMessage, expected) {
+      if (state.freeeCardBusy > 0 || state.freeeCardMutating === true) return;
+      var data = state.freeeCard;
+      if (!data || !data.csv) return;
+      if (freeeCardFolderHasUnsavedTableChanges()) return;
+      var customerId = state.freeeCardCustomerId;
+      var generation = state.freeeCardGeneration;
+      var version = data.version;
+      if (expected && (expected.generation !== generation ||
+          expected.customerId !== customerId || expected.version !== version)) {
+        renderFreeeCard();
+        return;
+      }
+      var sentList = (Array.isArray(nextList) ? nextList : []).map(function(card) {
+        return {kind: card && card.kind === 'ITEM' ? 'ITEM' : 'PARTNER',
+          name: freeeCardText(card && card.name)};
+      });
+      var customerName = freeeCardText(data.customerName);
+      state.freeeCardMutating = true;
+      freeeCardSetBusy(1);
+      renderFreeeCard();
+      try {
+        var result = await gasCall('webAppFreeeCardNamesSaveSubCards',
+          [customerId, sentList, version]);
+        if (generation !== state.freeeCardGeneration) return;
+        if (result && result.ok === true) {
+          var expectedAfter = state.freeeCardGeneration + 1;
+          await loadFreeeCardStart(customerId);
+          var reloadChanged = state.freeeCardGeneration !== expectedAfter ||
+            state.freeeCardCustomerId !== customerId;
+          var reloadFailedText = !reloadChanged && !state.freeeCard ?
+            el.notice.textContent : '';
+          var message = reloadChanged ? '（' + customerName + '）：' + doneMessage : doneMessage;
+          showNotice(message, 'success', reloadFailedText ? [reloadFailedText] : undefined);
+        } else {
+          showNotice(TEXT.freeeCard.resultText(result, sentList), 'error');
+        }
+      } catch (error) {
+        if (generation === state.freeeCardGeneration) {
+          showNotice(freeeCardFailureText(error), 'error');
+        }
+      } finally {
+        state.freeeCardMutating = false;
+        freeeCardSetBusy(-1);
+        renderFreeeCard();
+      }
     }
 
     function renderSettingsChrome() {
@@ -7142,7 +7519,18 @@
       var data = state.freeeCard;
       var folders = data && Array.isArray(data.folders) ? data.folders : [];
       var wanted = freeeCardText(name);
-      var key = registrationNameKey(wanted).toLowerCase();
+      var subCards = data && Array.isArray(data.subCards) ? data.subCards : [];
+      if (subCards.length > 0 && wanted === freeeCardSubParent()) {
+        return {selectable: false, text: '補助科目のカードがあるので選べません'};
+      }
+      var folderWanted = wanted;
+      for (var subIndex = 0; subIndex < subCards.length; subIndex += 1) {
+        if (subCards[subIndex] && freeeCardText(subCards[subIndex].label) === wanted) {
+          folderWanted = freeeCardText(subCards[subIndex].name);
+          break;
+        }
+      }
+      var key = registrationNameKey(folderWanted).toLowerCase();
       for (var index = 0; index < folders.length; index += 1) {
         var folder = folders[index] || {};
         if (registrationNameKey(folder.folderName).toLowerCase() === key) {
@@ -7318,6 +7706,7 @@
       el['freee-card-map-section'].hidden = !hasCsv;
       el['freee-card-map'].textContent = '';
       if (hasCsv) renderFreeeCardMap();
+      renderFreeeCardSub();
       renderFreeeCardFolders();
       renderFreeeCardOrphans();
       var changes = freeeCardChanges();
@@ -7340,9 +7729,11 @@
       state.freeeCardRemovals = new Set();
       state.freeeCardFolderPicks = new Set();
       state.freeeCardFolderPhase = '';
+      state.freeeCardSubKind = 'PARTNER';
       state.freeeCardLoading = false;
       state.freeeCardMutating = false;
       freeeCardClearFileSelection();
+      el['freee-card-sub-input'].value = '';
       state.freeeCardGeneration += 1;
     }
 
@@ -7539,6 +7930,8 @@
       var wanted = String(customerId);
       var generation = ++state.freeeCardGeneration;
       freeeCardClearFileSelection();
+      el['freee-card-sub-input'].value = '';
+      state.freeeCardSubKind = 'PARTNER';
       state.freeeCardCustomerId = wanted;
       state.freeeCard = null;
       state.freeeCardSelections = {};
@@ -7701,6 +8094,16 @@
       }
     }
 
+    function freeeCardFolderTargetText(item) {
+      var accountName = freeeCardText(item && item.accountName);
+      var newFolderName = item && item.newFolderName !== null && item.newFolderName !== undefined ?
+        freeeCardText(item.newFolderName) : accountName;
+      if (newFolderName !== accountName) {
+        return newFolderName + '（freee：' + accountName + '）';
+      }
+      return newFolderName;
+    }
+
     function freeeCardFoldersConfirmMessage(result, customerName) {
       var items = Array.isArray(result.items) ? result.items : [];
       var renameCount = Number(result.renameCount) || 0;
@@ -7715,14 +8118,14 @@
         items.filter(function(item) { return item && item.action === 'RENAME'; })
           .forEach(function(item) {
             lines.push('・' + freeeCardText(item.folderName) + ' → ' +
-              freeeCardText(item.accountName));
+              freeeCardFolderTargetText(item));
           });
       }
       if (createCount > 0) {
         lines.push('新しく作る（' + createCount + ' 件）');
         items.filter(function(item) { return item && item.action === 'CREATE'; })
           .forEach(function(item) {
-            lines.push('・' + freeeCardText(item.accountName));
+            lines.push('・' + freeeCardFolderTargetText(item));
           });
       }
       if (skipCount > 0) {
@@ -9711,6 +10114,11 @@
     el['freee-card-customer'].addEventListener('change', onFreeeCardCustomerChanged);
     el['freee-card-csv-file'].addEventListener('change', renderFreeeCard);
     el['freee-card-csv-upload'].addEventListener('click', uploadFreeeCardCsv);
+    el['freee-card-sub-save'].addEventListener('click', registerFreeeCardSubCards);
+    el['freee-card-sub-kind'].addEventListener('change', function() {
+      if (state.freeeCardMutating === true) return;
+      state.freeeCardSubKind = el['freee-card-sub-kind'].value === 'ITEM' ? 'ITEM' : 'PARTNER';
+    });
     el['freee-card-save'].addEventListener('click', saveFreeeCardMappings);
     el['freee-card-folders-all'].addEventListener('click', freeeCardFoldersSelectAll);
     el['freee-card-folders-none'].addEventListener('click', freeeCardFoldersClear);

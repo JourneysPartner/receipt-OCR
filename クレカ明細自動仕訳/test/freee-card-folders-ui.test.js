@@ -175,9 +175,9 @@ module.exports = ({test, assert}) => {
     assert.ok(source.indexOf('id="freee-card-folders-list"') >= 0);
     assert.ok(source.indexOf('id="freee-card-folders-hint"') >= 0);
     assert.ok(source.indexOf('id="freee-card-folders-run"') >= 0);
-    assert.ok(source.indexOf('3. カードのフォルダを用意する') >= 0);
-    assert.ok(source.indexOf('4. カードフォルダと freee のカード名') >= 0);
-    assert.equal(source.indexOf('3. カードフォルダと freee のカード名'), -1);
+    assert.ok(source.indexOf('4. カードのフォルダを用意する') >= 0);
+    assert.ok(source.indexOf('5. カードフォルダと freee のカード名') >= 0);
+    assert.equal(source.indexOf('4. カードフォルダと freee のカード名'), -1);
     const csvAt = source.indexOf('id="freee-card-csv-section"');
     const foldersAt = source.indexOf('id="freee-card-folders-section"');
     const mapAt = source.indexOf('id="freee-card-map-section"');
