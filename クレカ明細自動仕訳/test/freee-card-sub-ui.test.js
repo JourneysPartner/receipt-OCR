@@ -847,6 +847,7 @@ module.exports = ({test, assert}) => {
         {importRow: 12, reason: 'CARD_TAG_OCCUPIED'}
       ]
     }), 'カードの勘定科目と補助科目を分けられない行が 3 件あります（取込用の 7・12 行目）。' +
+      '相手の勘定科目に「未払金／（カード名）」が入っていないか、' +
       '取込用シートの数式が変わっていないか確かめてください。');
     assert.equal(stopText({code: 'CARD_NAME_NOT_IN_FREEE', cardName: '見本カード', hasSubCards: true}),
       '入力用シートの B1（カード名）「見本カード」は、登録した勘定科目 CSV にも' +
@@ -854,6 +855,226 @@ module.exports = ({test, assert}) => {
     assert.equal(stopText({code: 'CARD_NAME_NOT_IN_FREEE', cardName: '見本カード'}),
       '入力用シートの B1（カード名）「見本カード」は、登録した勘定科目 CSV にありません。' +
       'freee の勘定科目名と同じにしてください（前後の空白・全角半角も同じに）。');
+  });
+
+  // fcsu 9
+  asyncTest('fcsu 9: 空の入力は「カード名を入れてください。」で、選んで元に戻すと未保存にならない', async () => {
+    const empty = world({
+      webAppFreeeCardNamesStart: plain(startReply({
+        candidates: ['架空カードA', '未払金／見本カード'],
+        subCards: [subCard('PARTNER', '見本カード')]
+      }))
+    });
+    await empty.freee();
+    await empty.choose('K9001');
+    assert.equal(empty.ids['freee-card-sub-save'].disabled, false);
+    await empty.clickSubSave();
+    assert.equal(empty.notice(), 'カード名を入れてください。');
+    assert.equal(empty.noticeKind(), 'info');
+    assert.equal(Boolean(empty.ids['confirm-dialog'].open), false);
+    assert.equal(empty.subSaveCalls().length, 0);
+    empty.typeSub('   \n\n  ');
+    await empty.clickSubSave();
+    assert.equal(empty.notice(), 'カード名を入れてください。');
+    assert.equal(empty.subSaveCalls().length, 0);
+
+    const back = world({
+      webAppFreeeCardNamesStart: plain(startReply({
+        candidates: ['架空カードA', '未払金／見本カード', '未払金／別カード'],
+        subCards: [subCard('PARTNER', '見本カード'), subCard('PARTNER', '別カード')],
+        folders: [
+          {folderId: 'f-1', folderName: 'テストカード',
+            savedAccountName: '架空カードA', savedValid: true, suggestion: null}
+        ]
+      }))
+    });
+    await back.freee();
+    await back.choose('K9001');
+    assert.equal(back.mapSelects()[0].value, '架空カードA');
+    assert.equal(back.ids['freee-card-sub-save'].disabled, false);
+    assert.equal(back.subRemove('見本カード').disabled, false);
+    const backPick = back.folderCheck('未払金／別カード');
+    assert.equal(backPick.disabled, false);
+    backPick.checked = true;
+    backPick.fire('change');
+    await settle();
+    assert.equal(back.ids['freee-card-folders-run'].disabled, false);
+
+    const backSelect = back.mapSelects()[0];
+    backSelect.value = '未払金／見本カード';
+    backSelect.fire('change');
+    await settle();
+    assert.equal(back.ids['freee-card-sub-save'].disabled, true);
+    assert.equal(back.subRemove('見本カード').disabled, true);
+    assert.equal(back.ids['freee-card-folders-run'].disabled, true);
+    const resetSelect = back.mapSelects()[0];
+    resetSelect.value = '架空カードA';
+    resetSelect.fire('change');
+    await settle();
+    assert.equal(back.mapSelects()[0].value, '架空カードA');
+    assert.equal(back.ids['freee-card-sub-save'].disabled, false, '元に戻しただけなのに押せない');
+    assert.equal(back.subRemove('見本カード').disabled, false);
+    assert.equal(back.ids['freee-card-folders-run'].disabled, false, '元に戻しただけなのに押せない');
+    assert.equal(back.ids['freee-card-sub-hint'].textContent, '');
+
+    const suggest = world({
+      webAppFreeeCardNamesStart: plain(startReply({
+        candidates: ['架空カードA', '未払金／見本カード', '未払金／別カード'],
+        subCards: [subCard('PARTNER', '見本カード'), subCard('PARTNER', '別カード')],
+        folders: [
+          {folderId: 'f-1', folderName: 'テストカード',
+            savedAccountName: null, savedValid: false, suggestion: '架空カードA'},
+          {folderId: 'f-2', folderName: '別フォルダ',
+            savedAccountName: null, savedValid: false, suggestion: null}
+        ]
+      }))
+    });
+    await suggest.freee();
+    await suggest.choose('K9001');
+    assert.equal(suggest.mapSelects()[0].value, '架空カードA');
+    assert.equal(suggest.ids['freee-card-sub-save'].disabled, false);
+    assert.equal(suggest.subRemove('見本カード').disabled, false);
+    const suggestPick = suggest.folderCheck('未払金／別カード');
+    suggestPick.checked = true;
+    suggestPick.fire('change');
+    await settle();
+    assert.equal(suggest.ids['freee-card-folders-run'].disabled, false);
+    const suggestSelect = suggest.mapSelects()[0];
+    suggestSelect.value = '';
+    suggestSelect.fire('change');
+    await settle();
+    assert.equal(suggest.ids['freee-card-sub-save'].disabled, false,
+      '提案を（未設定）にしただけで未保存にしている');
+    assert.equal(suggest.subRemove('見本カード').disabled, false);
+    assert.equal(suggest.ids['freee-card-folders-run'].disabled, false);
+    assert.equal(suggest.ids['freee-card-sub-hint'].textContent, '');
+
+    const noParent = world({
+      webAppFreeeCardNamesStart: plain(startReply({
+        subParentAvailable: false,
+        candidates: ['未払金／見本カード'],
+        subCards: [subCard('PARTNER', '見本カード')]
+      }))
+    });
+    await noParent.freee();
+    await noParent.choose('K9001');
+    assert.equal(noParent.ids['freee-card-sub-save'].disabled, true);
+    assert.equal(noParent.subRemove('見本カード').disabled, false,
+      '親の科目が CSV に無いと使っていないカードも外せない');
+  });
+
+  // fcsu 10
+  asyncTest('fcsu 10: 対応の保存・CSV の差し替えの後に入力が残り、顧客を変えたときと登録成功の後は空になる', async () => {
+    const w = world({
+      webAppFreeeCardNamesStart: (customerId) => plain(customerId === 'K9002' ?
+        startReply({customerId: 'K9002', customerName: '架空 花子', candidates: [], subCards: []}) :
+        startReply({
+          candidates: ['架空カードA', '未払金／見本カード'],
+          subCards: [subCard('PARTNER', '見本カード')],
+          folders: [
+            {folderId: 'f-1', folderName: 'テストカード',
+              savedAccountName: null, savedValid: false, suggestion: '架空カードA'}
+          ]
+        }))
+    });
+    await w.freee();
+    await w.choose('K9001');
+    w.typeSub('見本カード');
+    await w.chooseSubKind('ITEM');
+    const select = w.mapSelects()[0];
+    select.value = '未払金／見本カード';
+    select.fire('change');
+    await settle();
+    await w.save();
+    assert.equal(w.saveCalls().length, 1);
+    assert.equal(w.ids['freee-card-sub-input'].value, '見本カード', '対応の保存で入力が消えた');
+    assert.equal(w.ids['freee-card-sub-kind'].value, 'ITEM', '対応の保存で種類が戻った');
+
+    w.ids['freee-card-csv-file'].files = [{
+      name: '新しい勘定科目.csv', size: 32,
+      content: '勘定科目,表示名（決算書）\n架空カードA,未払金\n'
+    }];
+    w.ids['freee-card-csv-file'].fire('change');
+    w.ids['freee-card-csv-upload'].fire('click');
+    await settle();
+    assert.equal(w.ids['confirm-dialog'].open, true);
+    w.ids['confirm-submit'].fire('click');
+    await settle();
+    assert.equal(w.namedCalls('webAppFreeeCardNamesUploadCsv').length, 1);
+    assert.equal(w.ids['freee-card-sub-input'].value, '見本カード', 'CSV の差し替えで入力が消えた');
+    assert.equal(w.ids['freee-card-sub-kind'].value, 'ITEM', 'CSV の差し替えで種類が戻った');
+
+    await w.choose('K9002');
+    assert.equal(w.ids['freee-card-sub-input'].value, '', '顧客を変えても入力が残っている');
+    assert.equal(w.ids['freee-card-sub-kind'].value, 'PARTNER', '顧客を変えても種類が残っている');
+
+    let startCount = 0;
+    const success = world({
+      webAppFreeeCardNamesStart: () => {
+        startCount += 1;
+        return plain(startCount === 1 ? startReply({subCards: []}) : startReply({
+          candidates: ['架空カードA', '未払金／見本カード'],
+          subCards: [subCard('ITEM', '見本カード')],
+          version: 4
+        }));
+      }
+    });
+    await success.freee();
+    await success.choose('K9001');
+    success.typeSub('見本カード');
+    await success.chooseSubKind('ITEM');
+    await success.clickSubSave();
+    await success.submitConfirm();
+    assert.equal(success.subSaveCalls().length, 1);
+    assert.equal(success.ids['freee-card-sub-input'].value, '', '登録の成功後も入力が残っている');
+    assert.equal(success.ids['freee-card-sub-kind'].value, 'PARTNER', '登録の成功後も種類が残っている');
+  });
+
+  // fcsu 11
+  asyncTest('fcsu 11: ［外す］の窓の間に顧客・版が変わったら送らない', async () => {
+    const switched = world({
+      webAppFreeeCardNamesStart: (customerId) => plain(customerId === 'K9002' ?
+        startReply({customerId: 'K9002', customerName: '架空 花子', version: 9,
+          candidates: [], subCards: []}) :
+        startReply({
+          candidates: ['未払金／外すカード'],
+          subCards: [subCard('ITEM', '外すカード')]
+        }))
+    });
+    await switched.freee();
+    await switched.choose('K9001');
+    switched.subRemove('外すカード').fire('click');
+    await settle();
+    assert.equal(switched.ids['confirm-dialog'].open, true);
+    await switched.choose('K9002');
+    await switched.submitConfirm();
+    assert.equal(switched.subSaveCalls().length, 0, '窓の間に顧客が変わったのに外している');
+    assert.equal(switched.ui.state.freeeCardCustomerId, 'K9002');
+    assert.equal(switched.ui.state.freeeCardBusy, 0);
+    assert.equal(switched.ui.state.freeeCardMutating, false);
+
+    let startCount = 0;
+    const versioned = world({
+      webAppFreeeCardNamesStart: () => {
+        startCount += 1;
+        return plain(startReply({
+          version: startCount === 1 ? 3 : 9,
+          candidates: ['未払金／外すカード'],
+          subCards: [subCard('ITEM', '外すカード')]
+        }));
+      }
+    });
+    await versioned.freee();
+    await versioned.choose('K9001');
+    versioned.subRemove('外すカード').fire('click');
+    await settle();
+    assert.equal(versioned.ids['confirm-dialog'].open, true);
+    await versioned.choose('K9001');
+    assert.equal(versioned.ui.state.freeeCard.version, 9);
+    await versioned.submitConfirm();
+    assert.equal(versioned.subSaveCalls().length, 0, '窓の間に版が変わったのに外している');
+    assert.equal(versioned.ui.state.freeeCardBusy, 0);
+    assert.equal(versioned.ui.state.freeeCardMutating, false);
   });
 };
 

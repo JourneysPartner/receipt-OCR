@@ -822,19 +822,68 @@ function freeeSplitCardSide_(dataRows, cardName, sub) {
     } else {
       problems.push({importRow: importRow, reason: 'CARD_TAG_OCCUPIED'});
     }
-    var labelLeft = false;
-    for (var index = 0; index < FREEE_IMPORT_HEADERS_.length; index += 1) {
-      if (cells[index] === cardName) {
-        labelLeft = true;
-        break;
-      }
-    }
-    if (labelLeft) {
-      problems.push({importRow: importRow, reason: 'LABEL_LEFT'});
-    }
     rows.push({importRow: importRow, cells: cells});
   });
   return {rows: rows, problems: problems};
+}
+
+/**
+ * 書き出す行に組の名前が残っていないか（§14.1 の M1、S2）。
+ * 登録済みのどれかの組の名前と同じセル、または CSV に無い `未払金／…` が
+ * 相手の勘定科目（D・R）にあれば、その行を返す（1 行に 1 件）。
+ */
+function freeeCardLabelProblems_(rows, cardRow) {
+  var result = [];
+  if (!cardRow || !Array.isArray(cardRow.subCards) || !cardRow.subCards.length) {
+    return result;
+  }
+  var labels = cardRow.subCards.map(function(card) { return card.label; });
+  var accountNames = Array.isArray(cardRow.accountNames) ? cardRow.accountNames : [];
+  var prefix = FREEE_CARD_SUB_PARENT_ + FREEE_CARD_SUB_SEPARATOR_;
+  (Array.isArray(rows) ? rows : []).forEach(function(row) {
+    var cells = row && Array.isArray(row.cells) ? row.cells : [];
+    var importRow = row ? row.importRow : 0;
+    var found = false;
+    for (var index = 0; index < FREEE_IMPORT_HEADERS_.length; index += 1) {
+      if (labels.indexOf(cells[index]) >= 0) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      var sides = [3, 17];
+      for (var sideIndex = 0; sideIndex < sides.length; sideIndex += 1) {
+        var value = cells[sides[sideIndex]];
+        if (typeof value === 'string' && value.indexOf(prefix) === 0 &&
+            accountNames.indexOf(value) < 0) {
+          found = true;
+          break;
+        }
+      }
+    }
+    if (found) result.push({importRow: importRow, reason: 'LABEL_LEFT'});
+  });
+  return result;
+}
+
+/** CARD_SIDE_INVALID の行を、1 行に 1 件・行番号の順にまとめる（§14.1 の L1）。 */
+function freeeCardSideInvalidRows_(splitProblems, labelProblems) {
+  var byRow = [];
+  var seen = Object.create(null);
+  (splitProblems || []).forEach(function(problem) {
+    if (seen[problem.importRow]) return;
+    seen[problem.importRow] = true;
+    byRow.push(problem);
+  });
+  (labelProblems || []).forEach(function(problem) {
+    if (seen[problem.importRow]) return;
+    seen[problem.importRow] = true;
+    byRow.push(problem);
+  });
+  byRow.sort(function(left, right) {
+    return Number(left.importRow) - Number(right.importRow);
+  });
+  return byRow;
 }
 
 /**
@@ -970,10 +1019,12 @@ function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) 
       var sub = freeeCardSubByLabel_(cardRow, cardText);
       if (sub) {
         cardSplit = freeeSplitCardSide_(dataRows, cardText, sub);
-        if (cardSplit.problems.length) {
+        var splitProblems = freeeCardSideInvalidRows_(cardSplit.problems,
+          freeeCardLabelProblems_(cardSplit.rows, cardRow));
+        if (splitProblems.length) {
           stops.push(freeeStopEntry_('CARD_SIDE_INVALID', {
-            count: cardSplit.problems.length,
-            rows: cardSplit.problems.slice(0, FREEE_EXPORT_MAX_ROW_PROBLEMS_)
+            count: splitProblems.length,
+            rows: splitProblems.slice(0, FREEE_EXPORT_MAX_ROW_PROBLEMS_)
           }));
         } else {
           cardSubKind = sub.kind;
@@ -984,6 +1035,14 @@ function freeeExportCreate_(customer, destinationId, fileIds, acceptUnbalanced) 
         var missingDetail = {cardName: cardText};
         if (cardRow.subCards.length > 0) missingDetail.hasSubCards = true;
         stops.push(freeeStopEntry_('CARD_NAME_NOT_IN_FREEE', missingDetail));
+      } else {
+        var labelProblems = freeeCardLabelProblems_(dataRows, cardRow);
+        if (labelProblems.length) {
+          stops.push(freeeStopEntry_('CARD_SIDE_INVALID', {
+            count: labelProblems.length,
+            rows: labelProblems.slice(0, FREEE_EXPORT_MAX_ROW_PROBLEMS_)
+          }));
+        }
       }
     }
   }

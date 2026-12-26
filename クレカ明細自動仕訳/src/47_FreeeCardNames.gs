@@ -991,7 +991,13 @@ function freeeCardNamesSaveSubCards_(auth, customer, subCards, expectedVersion) 
     if (!current) return {ok: false, code: 'NO_CSV'};
     if (current.version !== expectedVersion) return {ok: false, code: 'STALE'};
     if (current.accountNames.indexOf(FREEE_CARD_SUB_PARENT_) < 0) {
-      return {ok: false, code: 'SUB_NO_PARENT'};
+      // §14.1 の L4: 今の一覧から減らすだけなら、親の科目が無くても外せる。
+      var reducedOnly = nextCards.every(function(card) {
+        return current.subCards.some(function(existing) {
+          return existing.kind === card.kind && existing.name === card.name;
+        });
+      });
+      if (!reducedOnly) return {ok: false, code: 'SUB_NO_PARENT'};
     }
     var nextLabels = [];
     for (var checkIndex = 0; checkIndex < nextCards.length; checkIndex += 1) {

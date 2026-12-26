@@ -950,7 +950,7 @@ module.exports = ({test, assert, gas}) => {
   });
 
   // ================= fcs 14 =================
-  test('fcs 14: ほかの顧客の行と A1〜K1 は変わらず、ログに名前を出さない（S10・S11）', () => {
+  test('fcs 14: ほかの顧客の行と A1〜K1 は変わらず、登録・フォルダの用意・B1 の失敗の後もログに名前を出さない（S10・S11）', () => {
     const world = buildWorld();
     gas.stubs.createFolder('fcs-ph', {name: '○○カード', parentId: SOURCE});
     const other = tableRow({
@@ -963,12 +963,15 @@ module.exports = ({test, assert, gas}) => {
     seedTable([other, target], {width: 11});
     const beforeHeaders = plain(tableSheet().getRange(1, 1, 1, 11).getValues()[0]);
     const beforeOther = plain(tableSheet().getRange(2, 1, 1, 11).getValues()[0]);
+    const labelSample = PARENT + SEP + '見本カード';
+    const labelItem = PARENT + SEP + '見本備品';
 
     const added = saveSubCards([
       {kind: 'PARTNER', name: '見本カード'},
       {kind: 'ITEM', name: '見本備品'}
     ], 1);
     assert.equal(added.ok, true, JSON.stringify(added));
+    assert.equal(gas.stubs.getLogs().length, 0, '登録でログを出している');
     assert.deepEqual(plain(tableSheet().getRange(1, 1, 1, 11).getValues()[0]),
       beforeHeaders, 'A1〜K1 が変わった');
     assert.deepEqual(plain(tableSheet().getRange(2, 1, 1, 11).getValues()[0]),
@@ -977,19 +980,195 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(tableSheet().getRange(1, 12).getValue(), SUB_HEADER);
     assert.equal(tableSheet().getRange(3, 1).getValue(), CUSTOMER_ID);
 
-    gas.stubs.clearLogs();
-    const mapped = saveMappings(
-      [{folderName: 'テストカード', accountName: PARENT + SEP + '見本カード'}], 2);
-    assert.equal(mapped.ok, true, JSON.stringify(mapped));
-    const opened = start();
-    assert.equal(opened.ok, true);
-    const p = preview([PARENT + SEP + '見本カード'], 3);
-    assert.equal(p.ok, false);
-    assert.equal(p.code, 'NOTHING_TO_DO');
+    const p = preview([labelSample, labelItem], 2);
+    assert.equal(p.ok, true, JSON.stringify(p));
+    const prepared = runFolders([labelSample, labelItem], 2, p.token);
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    assert.deepEqual(prepared.items.map((item) => [
+      item.accountName, item.newFolderName, item.status
+    ]), [
+      [labelSample, '見本カード', 'DONE'],
+      [labelItem, '見本備品', 'DONE']
+    ]);
+    assert.equal(gas.stubs.getFolder('fcs-ph').name, '見本カード', 'フォルダが改名されていない');
+    assert.deepEqual(plain(tableSheet().getRange(1, 1, 1, 11).getValues()[0]),
+      beforeHeaders, 'フォルダの用意の後で A1〜K1 が変わった');
+    assert.deepEqual(plain(tableSheet().getRange(2, 1, 1, 11).getValues()[0]),
+      beforeOther, 'フォルダの用意の後でほかの顧客の行が変わった');
+
+    const customer = call('getCustomerById', [CUSTOMER_ID]);
+    gas.stubs.createSpreadsheet('fcs-b1-fail', {
+      sheets: [{name: INPUT_SHEET, values: [['', '○○カード']]}]
+    });
+    const realUpdate = gas.context.Sheets.Spreadsheets.Values.update;
+    gas.context.Sheets.Spreadsheets.Values.update = function(body, spreadsheetId, a1, options) {
+      if (String(spreadsheetId) === 'fcs-b1-fail') {
+        throw new Error('fcs-b1-write-failure');
+      }
+      return realUpdate.call(this, body, spreadsheetId, a1, options);
+    };
+    let writeResult;
+    try {
+      writeResult = call('freeeCardWriteCardName_',
+        [customer, 'fcs-b1-fail', '見本カード']);
+    } finally {
+      gas.context.Sheets.Spreadsheets.Values.update = realUpdate;
+    }
+    assert.equal(writeResult.status, 'FAILED');
     const logs = gas.stubs.getLogs().join('\n');
-    ['見本カード', '見本備品', PARENT + SEP + '見本カード', '架空カードA',
+    assert.ok(logs.indexOf('FREEE_CARD_NAME_WRITE_FAILED') >= 0, 'B1 の失敗のログが無い');
+    ['見本カード', '見本備品', labelSample, labelItem, '架空カードA',
       'テストカード'].forEach((name) => {
       assert.equal(logs.indexOf(name), -1, 'ログに名前が出ている: ' + name);
     });
+
+    const opened = start();
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(opened.version, 3);
+    assert.deepEqual(opened.subCards.map((card) => card.label), [labelSample, labelItem]);
+  });
+
+  // ================= fcs 15 =================
+  test('fcs 15: 未払金の無い CSV でも減らすことはでき、足すこと・種類を変えることは SUB_NO_PARENT', () => {
+    buildWorld();
+    seedTable([tableRow({
+      accountNames: ACCOUNTS,
+      candidates: CANDIDATES,
+      subCards: [
+        {kind: 'PARTNER', name: '見本カード'},
+        {kind: 'ITEM', name: '見本備品'}
+      ],
+      mappings: {}, version: 1
+    })], {width: 12});
+    const opened = start();
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(opened.subParentAvailable, false);
+    assert.equal(opened.subCards.length, 2);
+
+    const reduced = saveSubCards([{kind: 'PARTNER', name: '見本カード'}], 1);
+    assert.equal(reduced.ok, true, JSON.stringify(reduced));
+    assert.equal(reduced.version, 2);
+    assert.equal(reduced.subCardCount, 1);
+    assert.deepEqual(JSON.parse(tableRowValues(2)[11]),
+      [{kind: 'PARTNER', name: '見本カード'}]);
+
+    const added = saveSubCards([
+      {kind: 'PARTNER', name: '見本カード'},
+      {kind: 'ITEM', name: '見本備品'}
+    ], 2);
+    assert.equal(added.ok, false);
+    assert.equal(added.code, 'SUB_NO_PARENT');
+
+    const changedKind = saveSubCards([{kind: 'ITEM', name: '見本カード'}], 2);
+    assert.equal(changedKind.ok, false);
+    assert.equal(changedKind.code, 'SUB_NO_PARENT');
+    assert.equal(tableRowValues(2)[10], 2, 'SUB_NO_PARENT で版が進んでいる');
+
+    const same = saveSubCards([{kind: 'PARTNER', name: '見本カード'}], 2);
+    assert.equal(same.ok, true, JSON.stringify(same));
+    assert.equal(same.changed, false);
+
+    const removedAll = saveSubCards([], 2);
+    assert.equal(removedAll.ok, true, JSON.stringify(removedAll));
+    assert.equal(removedAll.version, 3);
+    assert.equal(removedAll.subCardCount, 0);
+  });
+
+  // ================= fcs 16 =================
+  test('fcs 16: 読み返しの L 列だけが違えば WRITE_VERIFY_FAILED', () => {
+    buildWorld();
+    seedTable([tableRow({mappings: {}, version: 1})], {width: 11});
+    const real = gas.context.Sheets.Spreadsheets.Values.batchGet;
+    gas.context.Sheets.Spreadsheets.Values.batchGet = function(spreadsheetId, request) {
+      const response = real.call(this, spreadsheetId, request);
+      const ranges = (request && request.ranges) || [];
+      if (String(spreadsheetId) === MASTER &&
+          ranges.some((range) => String(range).indexOf('!A2:L2') >= 0) &&
+          response && response.valueRanges && response.valueRanges[1] &&
+          response.valueRanges[1].values && response.valueRanges[1].values[0]) {
+        response.valueRanges[1].values[0][11] =
+          JSON.stringify([{kind: 'ITEM', name: '別カード'}]);
+      }
+      return response;
+    };
+    let result;
+    try {
+      result = saveSubCards([{kind: 'PARTNER', name: '見本カード'}], 1);
+    } finally {
+      gas.context.Sheets.Spreadsheets.Values.batchGet = real;
+    }
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'WRITE_VERIFY_FAILED');
+    const audits = auditOf('FREEE_CARD_SUB');
+    const failed = audits.filter((row) => String(row[11]) === 'WEBAPP_FAILED');
+    assert.equal(failed.length, 1, '失敗の監査が 1 件でない');
+  });
+
+  // ================= fcs 17 =================
+  test('fcs 17: L1 の見出しは書けて行の書込が失敗しても、もう一度の登録で正しくなり見出しは 1 つ', () => {
+    buildWorld();
+    seedTable([tableRow({mappings: {}, version: 1})], {width: 11});
+    let failed = false;
+    const realUpdate = gas.context.Sheets.Spreadsheets.Values.update;
+    gas.context.Sheets.Spreadsheets.Values.update = function(body, spreadsheetId, a1, options) {
+      if (!failed && String(spreadsheetId) === MASTER &&
+          String(a1).indexOf('!A2:L2') >= 0) {
+        failed = true;
+        const error = new Error('fcs-row-write-failure');
+        error.code = 503;
+        throw error;
+      }
+      return realUpdate.call(this, body, spreadsheetId, a1, options);
+    };
+    let first;
+    try {
+      first = saveSubCards([{kind: 'PARTNER', name: '見本カード'}], 1);
+    } finally {
+      gas.context.Sheets.Spreadsheets.Values.update = realUpdate;
+    }
+    assert.equal(first.ok, false);
+    assert.equal(first.code, 'WRITE_VERIFY_FAILED');
+    assert.equal(tableSheet().getRange(1, 12).getValue(), SUB_HEADER,
+      'L1 の見出しが書けていない');
+    assert.equal(tableSheet().getRange(2, 12).getValue(), '', '失敗したのに行の L が入っている');
+
+    gas.stubs.resetWriteLog();
+    const second = saveSubCards([{kind: 'PARTNER', name: '見本カード'}], 1);
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.version, 2);
+    const l1Writes = gas.stubs.getWriteLog().filter((entry) =>
+      String(entry.a1 || '').indexOf('!L1') >= 0);
+    assert.equal(l1Writes.length, 0, 'L1 の見出しをまた書いている');
+    const values = plain(tableSheet().getDataRange().getValues());
+    assert.equal(values.length, 2, '見出しが 2 つある');
+    assert.equal(values[0][11], SUB_HEADER);
+    assert.deepEqual(JSON.parse(values[1][11]), [{kind: 'PARTNER', name: '見本カード'}]);
+    assert.equal(values[1][10], 2);
+  });
+
+  // ================= fcs 18 =================
+  test('fcs 18: 前の版が A〜K だけを書いた後でも補助のカードが読める', () => {
+    buildWorld();
+    const label = PARENT + SEP + '見本カード';
+    seedTable([tableRow({
+      mappings: {}, version: 1,
+      subCards: [{kind: 'PARTNER', name: '見本カード'}]
+    })], {width: 12});
+    const beforeL = tableSheet().getRange(2, 12).getValue();
+    tableSheet().getRange(2, 1, 1, 11).setValues([[
+      CUSTOMER_ID, JSON.stringify(ACCOUNTS_PARENT), JSON.stringify(CANDIDATES),
+      JSON.stringify({'テストカード': label}), '勘定科目.csv', 'a'.repeat(64),
+      '2026-01-01T00:00:00+09:00', 'old@example.com',
+      '2026-01-02T00:00:00+09:00', 'old@example.com', 2
+    ]]);
+    assert.equal(tableSheet().getRange(2, 12).getValue(), beforeL, 'L が変わった');
+
+    const opened = start();
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(opened.version, 2);
+    assert.deepEqual(opened.subCards, [{
+      kind: 'PARTNER', name: '見本カード', label: label, folderName: 'テストカード'
+    }]);
+    assert.deepEqual(opened.candidates, CANDIDATES.concat([label]));
   });
 };

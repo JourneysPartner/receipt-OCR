@@ -1215,7 +1215,7 @@
             }));
             return 'カードの勘定科目と補助科目を分けられない行が ' +
               (Number(stop && stop.count) || 0) + ' 件あります（取込用の ' +
-              (numbers || '不明') + ' 行目）。取込用シートの数式が変わっていないか確かめてください。';
+              (numbers || '不明') + ' 行目）。相手の勘定科目に「未払金／（カード名）」が入っていないか、取込用シートの数式が変わっていないか確かめてください。';
           },
           NO_DATA_ROWS: '取り込む行がありません。',
           ROW_PROBLEMS: function(stop) {
@@ -7219,6 +7219,11 @@
       var kindSelect = el['freee-card-sub-kind'];
       var kind = kindSelect && kindSelect.value === 'ITEM' ? 'ITEM' : 'PARTNER';
       var names = freeeCardSubParseLines(el['freee-card-sub-input'].value);
+      if (!names.length) {
+        showNotice('カード名を入れてください。', 'info');
+        renderFreeeCard();
+        return;
+      }
       var existing = freeeCardSubCards();
       var nextList = existing.map(function(card) {
         return {kind: card && card.kind === 'ITEM' ? 'ITEM' : 'PARTNER',
@@ -7349,6 +7354,9 @@
         if (generation !== state.freeeCardGeneration) return;
         if (result && result.ok === true) {
           var expectedAfter = state.freeeCardGeneration + 1;
+          // §14.2 の L3: 登録に成功したら、入力欄と種類を空に戻す。
+          el['freee-card-sub-input'].value = '';
+          state.freeeCardSubKind = 'PARTNER';
           await loadFreeeCardStart(customerId);
           var reloadChanged = state.freeeCardGeneration !== expectedAfter ||
             state.freeeCardCustomerId !== customerId;
@@ -7548,11 +7556,21 @@
     }
 
     function freeeCardFolderHasUnsavedTableChanges() {
-      var selections = state.freeeCardSelections;
-      if (selections && typeof selections === 'object' &&
-          Object.keys(selections).length > 0) return true;
       var removals = state.freeeCardRemovals;
-      return Boolean(removals && typeof removals.size === 'number' && removals.size > 0);
+      if (removals && typeof removals.size === 'number' && removals.size > 0) return true;
+      var selections = state.freeeCardSelections;
+      if (!selections || typeof selections !== 'object') return false;
+      if (!Object.keys(selections).length) return false;
+      var groups = freeeCardGroups();
+      for (var index = 0; index < groups.length; index += 1) {
+        var group = groups[index];
+        if (!Object.prototype.hasOwnProperty.call(selections, group.key)) continue;
+        var first = group.first || {};
+        var saved = typeof first.savedAccountName === 'string' ? first.savedAccountName : '';
+        var value = String(selections[group.key] || '');
+        if (value !== saved) return true;
+      }
+      return false;
     }
 
     /** 実行の後に読み直した結果に、まだ保存していない自動の提案があるか（§15.2-2）。 */
@@ -7928,10 +7946,15 @@
 
     async function loadFreeeCardStart(customerId) {
       var wanted = String(customerId);
+      var sameCustomer = Boolean(state.freeeCardCustomerId) &&
+        String(state.freeeCardCustomerId) === wanted;
       var generation = ++state.freeeCardGeneration;
       freeeCardClearFileSelection();
-      el['freee-card-sub-input'].value = '';
-      state.freeeCardSubKind = 'PARTNER';
+      // §14.2 の L3: 同じ顧客の読み直しでは、入力欄と種類の選択を残す。
+      if (!sameCustomer) {
+        el['freee-card-sub-input'].value = '';
+        state.freeeCardSubKind = 'PARTNER';
+      }
       state.freeeCardCustomerId = wanted;
       state.freeeCard = null;
       state.freeeCardSelections = {};

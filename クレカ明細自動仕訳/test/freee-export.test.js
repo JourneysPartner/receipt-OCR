@@ -2302,4 +2302,202 @@ module.exports = ({test, assert, gas}) => {
     assert.equal(logs.indexOf(label), -1, 'ログに組の名前が出ている');
     assert.equal(logs.indexOf('見本カード'), -1, 'ログにカード名が出ている');
   });
+
+  // ================= fx 49 =================
+  test('fx 49: B1 がカード A の組で相手の科目がカード B の組なら LABEL_LEFT で作らない（M1）', () => {
+    const labelA = '未払金／見本カード';
+    const labelB = '未払金／別カード';
+    const spec = {
+      amount: 1000, creditAccount: labelA, debitAccount: labelB,
+      debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+    };
+    const world = buildWorld({
+      cardName: labelA,
+      inputRows: [{txId: 'TX-4901', expense: 1000}],
+      importRows: [spec],
+      txs: [{txId: 'TX-4901', amount: 1000}]
+    });
+    seedCardTable({subCards: [
+      {kind: 'PARTNER', name: '見本カード'},
+      {kind: 'PARTNER', name: '別カード'}
+    ]});
+    const before = gas.stubs.getSpreadsheetIds().slice().sort();
+    const result = createExport(world);
+    expectStop(result, 'CARD_SIDE_INVALID', 'CONTENT');
+    assert.equal(result.created, false);
+    assert.equal(result.stops[0].count, 1);
+    assert.deepEqual(result.stops[0].rows, [{importRow: 2, reason: 'LABEL_LEFT'}]);
+    assert.equal(gas.stubs.getDriveCreateCount(), 0, '一時ファイルを作っている');
+    assert.equal(auditRows().length, 0, '監査を書いている');
+    assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before,
+      '一時ファイルが残っている');
+  });
+
+  // ================= fx 50 =================
+  test('fx 50: B1 が普通の勘定科目でも相手に組の名前や登録に無い未払金／…があれば止まる（M1）', () => {
+    const labelB = '未払金／見本カード';
+    const unknownLabel = '未払金／知らないカード';
+    const cases = [
+      {name: '相手が登録済みのカード B の組', counterpart: labelB,
+        mutateSide: (spec, counterpart) => { spec.debitAccount = counterpart; }},
+      {name: '相手が登録に無い未払金／…', counterpart: unknownLabel,
+        mutateSide: (spec, counterpart) => { spec.debitAccount = counterpart; }},
+      {name: '貸方側の相手が登録済みの組', counterpart: labelB,
+        mutateSide: (spec, counterpart) => { spec.debitAccount = 'テストカード';
+          spec.creditAccount = counterpart; }}
+    ];
+    cases.forEach((item, index) => {
+      const spec = {
+        amount: 1000, creditAccount: 'テストカード', debitAccount: '架空経費',
+        debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+      };
+      item.mutateSide(spec, item.counterpart);
+      const world = buildWorld({
+        cardName: 'テストカード',
+        inputRows: [{txId: 'TX-50' + index, expense: 1000}],
+        importRows: [spec],
+        txs: [{txId: 'TX-50' + index, amount: 1000}]
+      });
+      seedCardTable({
+        accountNames: ['未払金', 'テストカード', '架空経費', '架空売上'],
+        candidates: ['テストカード'],
+        subCards: [{kind: 'PARTNER', name: '見本カード'}]
+      });
+      const before = gas.stubs.getSpreadsheetIds().slice().sort();
+      const result = createExport(world);
+      expectStop(result, 'CARD_SIDE_INVALID', 'CONTENT');
+      assert.equal(result.created, false, item.name);
+      assert.equal(result.stops[0].count, 1, item.name);
+      assert.deepEqual(result.stops[0].rows,
+        [{importRow: 2, reason: 'LABEL_LEFT'}], item.name);
+      assert.equal(gas.stubs.getDriveCreateCount(), 0, item.name + ' で作っている');
+      assert.deepEqual(gas.stubs.getSpreadsheetIds().slice().sort(), before,
+        item.name + ' で一時ファイルが残っている');
+    });
+
+    const plainSpec = {
+      amount: 1000, creditAccount: 'テストカード', debitAccount: labelB,
+      debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+    };
+    const plainWorld = buildWorld({
+      cardName: 'テストカード',
+      inputRows: [{txId: 'TX-5011', expense: 1000}],
+      importRows: [plainSpec],
+      txs: [{txId: 'TX-5011', amount: 1000}]
+    });
+    seedCardTable({subCards: []});
+    const plainResult = createExport(plainWorld);
+    assert.equal(plainResult.ok, true,
+      '補助のカードが無い顧客で止まっている: ' + JSON.stringify(plainResult));
+    assert.deepEqual(exportValuesOf(plainWorld, 2), expectedValues(plainSpec));
+
+    const parentSpec = {
+      amount: 1000, creditAccount: 'テストカード', debitAccount: '未払金',
+      debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+    };
+    const parentWorld = buildWorld({
+      cardName: 'テストカード',
+      inputRows: [{txId: 'TX-5012', expense: 1000}],
+      importRows: [parentSpec],
+      txs: [{txId: 'TX-5012', amount: 1000}]
+    });
+    seedCardTable({
+      accountNames: ['未払金', 'テストカード', '架空経費'],
+      candidates: ['テストカード'],
+      subCards: [{kind: 'PARTNER', name: '見本カード'}]
+    });
+    const parentResult = createExport(parentWorld);
+    assert.equal(parentResult.ok, true,
+      '相手が未払金だけの行で止まっている: ' + JSON.stringify(parentResult));
+    assert.deepEqual(exportValuesOf(parentWorld, 2), expectedValues(parentSpec));
+
+    const csvLabel = '未払金／特別勘定';
+    const csvSpec = {
+      amount: 1000, creditAccount: 'テストカード', debitAccount: csvLabel,
+      debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要'
+    };
+    const csvWorld = buildWorld({
+      cardName: 'テストカード',
+      inputRows: [{txId: 'TX-5013', expense: 1000}],
+      importRows: [csvSpec],
+      txs: [{txId: 'TX-5013', amount: 1000}]
+    });
+    seedCardTable({
+      accountNames: ['未払金', 'テストカード', '架空経費', csvLabel],
+      candidates: ['テストカード'],
+      subCards: [{kind: 'PARTNER', name: '見本カード'}]
+    });
+    const csvResult = createExport(csvWorld);
+    assert.equal(csvResult.ok, true,
+      'CSV にある未払金／… の行で止まっている: ' + JSON.stringify(csvResult));
+    assert.deepEqual(exportValuesOf(csvWorld, 2), expectedValues(csvSpec));
+  });
+
+  // ================= fx 51 =================
+  test('fx 51: CARD_SIDE_INVALID は 1 行に 1 件で、31 行は count 31・rows 30 件', () => {
+    const labelA = '未払金／見本カード';
+    const spec = {
+      amount: 1000, creditAccount: labelA, debitAccount: '架空経費',
+      debitTax: TAX_10, creditTax: '対象外', note: labelA
+    };
+    const world = buildWorld({
+      cardName: labelA,
+      inputRows: [{txId: 'TX-5101', expense: 1000}],
+      importRows: [spec],
+      txs: [{txId: 'TX-5101', amount: 1000}]
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const row = importRow(spec);
+    row[20] = '既存取引先';
+    importSheet(world).getRange(2, 1, 1, 32).setValues([row]);
+    const twoProblems = createExport(world);
+    expectStop(twoProblems, 'CARD_SIDE_INVALID', 'CONTENT');
+    assert.equal(twoProblems.stops[0].count, 1, '1 行に 2 つ数えている');
+    assert.deepEqual(twoProblems.stops[0].rows,
+      [{importRow: 2, reason: 'CARD_TAG_OCCUPIED'}]);
+
+    const labelSpec = {
+      amount: 1000, creditAccount: 'テストカード', debitAccount: labelA,
+      debitTax: TAX_10, creditTax: '対象外', note: labelA
+    };
+    const labelWorld = buildWorld({
+      cardName: 'テストカード',
+      inputRows: [{txId: 'TX-5102', expense: 1000}],
+      importRows: [labelSpec],
+      txs: [{txId: 'TX-5102', amount: 1000}]
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const twoLabels = createExport(labelWorld);
+    expectStop(twoLabels, 'CARD_SIDE_INVALID', 'CONTENT');
+    assert.equal(twoLabels.stops[0].count, 1, '1 行に 2 つの LABEL_LEFT を数えている');
+    assert.deepEqual(twoLabels.stops[0].rows,
+      [{importRow: 2, reason: 'LABEL_LEFT'}]);
+
+    const inputRows = [];
+    const importRows = [];
+    const txs = [];
+    for (let index = 0; index < 31; index += 1) {
+      const txId = 'TX-51' + String(index + 10);
+      inputRows.push({txId: txId, expense: 1000});
+      importRows.push({
+        amount: 1000, creditAccount: 'テストカード', debitAccount: labelA,
+        debitTax: TAX_10, creditTax: '対象外', note: '架空の摘要' + index
+      });
+      txs.push({txId: txId, amount: 1000});
+    }
+    const manyWorld = buildWorld({
+      cardName: 'テストカード',
+      inputRows: inputRows,
+      importRows: importRows,
+      txs: txs
+    });
+    seedCardTable({subCards: [{kind: 'PARTNER', name: '見本カード'}]});
+    const many = createExport(manyWorld);
+    expectStop(many, 'CARD_SIDE_INVALID', 'CONTENT');
+    assert.equal(many.stops[0].count, 31);
+    assert.equal(many.stops[0].rows.length, 30);
+    assert.deepEqual(many.stops[0].rows.map((item) => item.importRow),
+      Array.from({length: 30}, (_, index) => index + 2));
+    assert.ok(many.stops[0].rows.every((item) => item.reason === 'LABEL_LEFT'));
+  });
 };
